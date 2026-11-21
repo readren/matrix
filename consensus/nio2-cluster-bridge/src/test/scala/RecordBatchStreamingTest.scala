@@ -381,13 +381,13 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		}
 	}
 
-	test("Per-peer FIFO ordering is preserved across interleaved StagedOnCodecExecutor, StagedOnSequencer, and WithinControlPackage batches under worker jitter") {
+	test("Per-peer FIFO ordering is preserved across interleaved StagedOnCodecExecutor, StagedOnSequencer, and Direct batches under worker jitter") {
 		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		// Select strategy based on batch length:
-		// length == 0 -> WithinControlPackage
-		// length == 1 -> WithinControlPackage
+		// length == 0 -> Direct
+		// length == 1 -> Direct
 		// length == 2 -> StagedOnSequencer
 		// length >= 3 -> StagedOnCodecExecutor
 		val mixedConfig = ClusterBridgeConfig(
@@ -397,8 +397,8 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			stagedBatchInlineThreshold = RingLength(1), // 256-byte inline cap so some staged batches go inline (tag 1) and others go out-of-line (tag 2)
 			batchCodecParallelism = 4,
 			recordBatchEncodingSelector = batch => {
-				if batch.length <= 1 then RecordBatchEncodingStrategy.WithinControlPackage
-				else if batch.length == 2 then RecordBatchEncodingStrategy.StagedOnSequencer
+				if batch.length <= 1 then RecordBatchEncodingStrategy.Direct
+				else if batch.length == 2 then RecordBatchEncodingStrategy.Direct
 				else RecordBatchEncodingStrategy.StagedOnCodecExecutor
 			}
 		)
@@ -467,7 +467,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		}
 	}
 
-	test("Oversized batch exceeding control package capacity succeeds under StagedOnCodecExecutor/StagedOnSequencer and fails fast under WithinControlPackage") {
+	test("Oversized batch exceeding control package capacity succeeds under StagedOnCodecExecutor/StagedOnSequencer and fails fast under Direct") {
 		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
@@ -480,7 +480,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor
 		)
 		val inlineForcedConfig = stagedConfig.copy(
-			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.WithinControlPackage
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.Direct
 		)
 
 		val leaderStaged = new BridgeHarnessNode("leader-staged", schedulerDp, addressMap, stagedConfig)
@@ -514,7 +514,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			assertEquals(follower.receivedAppendBatches.size(), 1)
 			assertEquals(follower.receivedAppendBatches.get(0)._2, oversizedBatch.toSeq)
 
-			// 2. Forced WithinControlPackage fails fast (well under the 10,000ms fastRpcTimeout) via NotDelivered report
+			// 2. Forced Direct fails fast (well under the 10,000ms fastRpcTimeout) via NotDelivered report
 			// First establish connection with an empty batch so we measure only transmission failure time
 			val warmupPromise = Promise[AppendResult]()
 			leaderInline.sequencer.run {

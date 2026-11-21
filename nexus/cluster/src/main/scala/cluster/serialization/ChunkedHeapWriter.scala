@@ -18,7 +18,8 @@ final class ChunkedHeapWriter(
 	require(maxEncodedBytes >= 0L, s"maxEncodedBytes must be non-negative, got $maxEncodedBytes")
 
 	private val completedChunks: ArrayBuffer[ByteBuffer] = new ArrayBuffer[ByteBuffer](4)
-	private var activeBuffer: ByteBuffer = ByteBuffer.allocate(math.min(chunkCapacity.toLong, math.max(Serializer.BUFFER_SIZE_REQUIRED_BY_MOST_DEMANDING_OPERATION.toLong, maxEncodedBytes)).toInt)
+	// Cap initial buffer to maxEncodedBytes so activeBuffer.remaining() never exceeds the total byte budget.
+	private var activeBuffer: ByteBuffer = ByteBuffer.allocate(math.min(chunkCapacity.toLong, maxEncodedBytes).toInt)
 	private var completedBytesCount: Long = 0L
 
 	/** Total number of bytes written to this writer so far across completed chunks and the active buffer. */
@@ -26,6 +27,11 @@ final class ChunkedHeapWriter(
 
 	override def position: Int = math.min(totalBytesWritten, Int.MaxValue.toLong).toInt
 
+	/** Returns the active heap [[ByteBuffer]] with at least `minimumRemaining` bytes available, sealing the current chunk and allocating a new one if needed.
+	 * Enforces [[maxEncodedBytes]] before returning the buffer and caps each chunk's capacity to the remaining byte budget.
+	 * @param minimumRemaining the minimum number of contiguous bytes required by the caller.
+	 * @return a heap [[ByteBuffer]] positioned for writing with at least `minimumRemaining` bytes remaining (never exceeding the remaining [[maxEncodedBytes]] budget).
+	 * @throws Serializer.SerializationException if writing `minimumRemaining` bytes would exceed [[maxEncodedBytes]].*/
 	protected override def getBuffer(minimumRemaining: Int): ByteBuffer = {
 		val currentTotal = totalBytesWritten
 		if currentTotal + minimumRemaining.toLong > maxEncodedBytes then {

@@ -6,7 +6,7 @@ status: "DEFERRED"
 priority: "Post-M-D / Profiling-Driven (non-blocking for M-B, M-C, and M-D)"
 target_modules: ["common", "nexus/cluster", "consensus/nio2-cluster-bridge"]
 prerequisites: ["M-A"]
-timestamp: "2026-11-20T01:40:00Z"
+timestamp: "2026-11-20T16:39:00Z"
 ---
 
 # Transport Optimization & Cleanup Backlog (`common`, `nexus/cluster`, `consensus/nio2-cluster-bridge`)
@@ -17,9 +17,10 @@ This track consolidates optional transport and serialization improvements reloca
 
 ---
 
-## 1. Wire-Format Compactness
+## 1. Wire-Format & Serialization Efficiency
 
 - [ ] `[Efficiency / Wire-Format]` **Anchor + Relative VLQ Delta Wire Format for `StateInfo` and `AppendRecords` (Optimization O7)**: Encode `StateInfo` and `AppendRecords` using full-width anchor terms and record indices (`currentTerm` / `inquirerTerm` and `lastRecordIndex` / `prevLogIndex`) paired with relative VLQ deltas for surrounding terms and indices (tracking the `TODO` markers in `ConsensusProtocolSerializers.scala` and `ClusterWireProtocol.scala`). Increment `ProtocolVersion.OF_THIS_PROJECT` if backward compatibility with `ProtocolVersion(1)` peers is required at the time of implementation.
+- [ ] `[Efficiency / Serialization]` **Leader Broadcast `EncodedRecordBatch` Reuse Across Followers**: Share a single pre-encoded `EncodedRecordBatch` across multiple followers when a leader replicates identical `(prevLogIndex, batch)` slices to peers negotiated at the same `ProtocolVersion` (see [Size-Agnostic Consensus Record-Batch Encoding ADR](../architecture/adr-record-batch-encoding-placement.md)). Because `EncodedRecordBatch` uses a batch-scoped reference-deduplication table and immutable heap chunks (`ChunkedBufferByteSource`), followers at the same `ProtocolVersion` can reuse the same pre-encoded payload without per-follower re-encoding or per-record deduplication maps, while each peer connection still independently places the shared `EncodedRecordBatch` inline (`EncodedInline`, tag `1`) or out-of-line (`EncodedOutOfLine`, tag `2`) according to its own negotiated `maxInlineBatchBytesForPeer` threshold.
 
 ---
 

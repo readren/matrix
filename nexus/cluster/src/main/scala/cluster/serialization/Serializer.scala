@@ -45,7 +45,7 @@ object Serializer {
 		def governingVersion: ProtocolVersion
 
 		/** The implementation must return a [[ByteBuffer]] with at least `minimumRemaining` bytes of remaining space to write.
-		 * The caller must not write more than the provided `minimumRemaining` bytes. */
+		 * The caller can write up to the returned [[ByteBuffer]]'s remaining bytes (before any subsequent getBuffer call). */
 		protected def getBuffer(minimumRemaining: Int): ByteBuffer
 
 		/** The implementation must return the position of the backing buffer.

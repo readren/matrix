@@ -3,13 +3,14 @@ type: "Log"
 title: "Matrix Roadmap Modification Log"
 description: "Changelog recording milestone state transitions, dependency adjustments, and roadmap scope evolutions."
 tags: ["roadmap", "log"]
-timestamp: "2026-11-20T01:40:00Z"
+timestamp: "2026-11-20T16:39:00Z"
 ---
 
 # Matrix Roadmap Modification Log
 
 This log chronicles modifications, status transitions, and scope definitions across the Matrix architectural roadmap.
 
+- 2026-11-20: Added **Leader Broadcast `EncodedRecordBatch` Reuse Across Followers** to `doc/roadmap/backlog-transport-optimizations.md` (`T-OPT`, Section 1) and updated the `T-OPT` summaries in `doc/roadmap/index.md` to track sharing pre-encoded `EncodedRecordBatch` instances across followers at the same `ProtocolVersion` when replicating identical `(prevLogIndex, batch)` slices.
 - 2026-11-19: Relocated deferred post-M-A optimizations (`O3`, `O6`, `O7`, `O8`), the Section 7 elastic streaming pool/governor proposal, and legacy transmitter pair (`SequentialTransmitter`/`Transmitter`) removal evaluation out of Milestone M-A into `doc/roadmap/backlog-transport-optimizations.md` (`T-OPT`, `[DEFERRED]`, non-blocking for M-B, M-C, and M-D), and marked Milestone M-A as `[COMPLETED]` (`100%`) in `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` and `doc/roadmap/index.md`.
 - 2026-11-19: Synchronized `doc/roadmap/index.md` and `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` with completed Category 6 work (adaptive `RecordBatchEncodingStrategy`, isolated batch serialization scopes, handshake `maxInboundControlPackageBytes` negotiation, per-message `envelopeMeasurer`, and `stagedBatchInlineThreshold: RingLength`) and updated Category 3 `RingLength` configuration names (`sizeOfBuffersInRing`, `maxRingLengthForTransmission`, `maxRingLengthForReception`, `transmitterRingMaxLength`, and `receiverRingMaxLength`), advancing Milestone M-A progress to `95%`.
 - 2026-11-18: Updated the Category 3 asymmetric TX/RX buffer configuration item in `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` to reflect the `ClusterBridgeConfig` field renames (`sizeOfRingBuffers`, `maxBuffersPerTxRing`, and `maxBuffersInRxRing`) while preserving `transmitterMaxBuffers` and `receiverMaxBuffers` for `ParticipantService.DelegateConfig`.

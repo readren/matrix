@@ -3,8 +3,23 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-11-19T22:36:00Z"
+timestamp: "2026-11-20T23:34:00Z"
 ---
+
+## [2026-11-20T23:34:00Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Refined Section 1 so `RecordBatchEncodingStrategy` is specified as governing direct-vs-staged encoding and execution context (`Direct`, `StagedOnSequencer`, `StagedOnCodecExecutor`), with isolated batch reference deduplication framed as a secondary consequence of staging independently of the enclosing message.
+
+## [2026-11-20T23:25:00Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Clarified that `RecordBatchEncodingStrategy` governs both encoding mode with deduplication-scope isolation (direct/shared vs. staged/isolated) and execution context (`Direct`, `StagedOnSequencer`, `StagedOnCodecExecutor`), rather than execution thread alone.
+
+## [2026-11-20T14:18:00Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Replaced internal implementation symbols (`batchCodecExecutor`, `RecyclableIdentityIntMap`, `RecyclableObjectBuffer`, `buffersInitialLimit`, `outboundBacklog`, `boundDelegate`, `requireFullyConsumed`) used as explanatory tools with conceptual architectural descriptions, retaining code identifiers only for source correlation.
+
+## [2026-11-20T13:51:00Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Separated each subsection under `Decision` into explicit `Problem`, `Solution`, and `Why This Design Was Chosen` bullets.
+
+## [2026-11-20T13:36:00Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Refocused the former `Options Considered` section into `Decision` (stating each underlying problem and the rationale for the selected design, clarifying why `recordBatchEncodingSelector` is needed and how `RecordBatchEncodingStrategy` relates to wire tags `0`, `1`, and `2`), and renamed the detailed specification section to `Architecture & Detailed Design`.
 
 ## [2026-11-19T22:36:00Z]
 - **Updated** `cluster-serialization.md`: Aligned quiescent pruning signature to `pruneTo(targetLength)` and aligned `ParticipantService.DelegateConfig` field names (`transmitterRingMaxLength` and `receiverRingMaxLength`) in the Aggregate Transport Capacity Invariant.

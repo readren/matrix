@@ -8,13 +8,15 @@ import readren.nexus.cluster.misc.{DualEndedCircularStorage, RingLength}
 import readren.nexus.cluster.serialization.{AllocationLimits, ProtocolVersion}
 import readren.sequencer.MilliDuration
 
-/** Strategy that determines on which thread an outbound record batch is encoded; byte placement (inline vs out-of-line) is determined after encoding from the exact encoded byte size and the connection's negotiated control-package capacity. */
+/** Strategy controlling whether an outbound record batch is serialized directly into the enclosing control package or pre-encoded (staged) before transmission, and in which execution context that serialization occurs. \
+ * Staged batches are subsequently placed inline within the control package or out-of-line as a trailing stream based on their exact encoded byte length; as a secondary consequence of pre-encoding independently of the enclosing message, staged strategies also use an isolated, batch-scoped reference-deduplication table rather than sharing the enclosing message's table. */
 enum RecordBatchEncodingStrategy {
-	/** Encoded directly into the control package by the transmitter's serialization owner, sharing the message's deduplication scope; fails fast if the control package capacity is exceeded. */
-	case WithinControlPackage
-	/** Pre-encoded on the participant's sequencer into an isolated deduplication scope, then placed inline or out-of-line by encoded byte size. */
+	/** Serialized directly into the enclosing control package as [[RecordBatch.Records]] by [[PipelinedTransmitter]]'s serialization owner (the caller—typically the participant's sequencer—when uncontended, or an earlier caller or NIO.2 completion thread if serialization ownership was handed off). \
+	 * Incurs no staging allocation or thread hop, shares the enclosing message's reference-deduplication scope, and never spills to a trailing stream—failing on control-package ring overflow. */
+	case Direct
+	/** Pre-encoded synchronously on the participant's sequencer into an [[EncodedRecordBatch]] (consequently using an isolated, batch-scoped reference-deduplication table), then placed either inline within the control package ([[RecordBatch.EncodedInline]]) or out-of-line as a trailing [[readren.common.ByteSource]] stream ([[RecordBatch.EncodedOutOfLine]]) according to [[ClusterBridgeConfig.maxInlineBatchBytesForPeer]]. */
 	case StagedOnSequencer
-	/** Pre-encoded on the bridge's codec executor into an isolated deduplication scope, then placed inline or out-of-line by encoded byte size. */
+	/** Pre-encoded asynchronously on the bridge's off-sequencer codec executor into an [[EncodedRecordBatch]] (consequently using an isolated, batch-scoped reference-deduplication table), then placed on the sequencer either inline within the control package ([[RecordBatch.EncodedInline]]) or out-of-line as a trailing [[readren.common.ByteSource]] stream ([[RecordBatch.EncodedOutOfLine]]) according to [[ClusterBridgeConfig.maxInlineBatchBytesForPeer]]. */
 	case StagedOnCodecExecutor
 }
 
@@ -38,8 +40,8 @@ enum RecordBatchEncodingStrategy {
  * @param unreachableFollowersRetryDelay backoff delay before retrying replication to unreachable cluster peers.
  * @param retirementDriveRetryDelay backoff delay between subsequent retirement drive attempts.
  * @param replicationLoopRetryDelay delay before retrying failed replication loops on active leaders.
- * @param recordBatchEncodingSelector function selecting the [[RecordBatchEncodingStrategy]] for outbound [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]] batches; empty batches are always normalized to [[RecordBatchEncodingStrategy.WithinControlPackage]].
- * @param stagedBatchInlineThreshold threshold determining whether the batch field of a staged [[ClusterWireProtocol.AppendRecords]] or [[ClusterWireProtocol.InstallSnapshot]] message is wired inline (within the control package) or out-of-line (in the trailing stream) when encoded using [[RecordBatchEncodingStrategy.StagedOnSequencer]] or [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] (batches using [[RecordBatchEncodingStrategy.WithinControlPackage]] are always wired inline). Measured in circular buffers needed in the transmitter ring to hold the entire control package (the whole message except any streamed snapshot byte source of `InstallSnapshot`). A staged batch is wired inline if that control package fits within this many transmitter ring buffers and also within both the local transmitter ring and the remote receiver ring. Values exceeding [[maxRingLengthForTransmission]] are clamped to [[maxRingLengthForTransmission]]. Default is twice the default [[minRingLengthOnIdle]].
+ * @param recordBatchEncodingSelector function selecting the [[RecordBatchEncodingStrategy]] for outbound [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]] batches; empty batches are always normalized to [[RecordBatchEncodingStrategy.Direct]].
+ * @param stagedBatchInlineThreshold threshold determining whether the batch field of a staged [[ClusterWireProtocol.AppendRecords]] or [[ClusterWireProtocol.InstallSnapshot]] message is wired inline (within the control package) or out-of-line (in the trailing stream) when encoded using [[RecordBatchEncodingStrategy.StagedOnSequencer]] or [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] (batches using [[RecordBatchEncodingStrategy.Direct]] are always wired inline). Measured in circular buffers needed in the transmitter ring to hold the entire control package (the whole message except any streamed snapshot byte source of `InstallSnapshot`). A staged batch is wired inline if that control package fits within this many transmitter ring buffers and also within both the local transmitter ring and the remote receiver ring. Values exceeding [[maxRingLengthForTransmission]] are clamped to [[maxRingLengthForTransmission]]. Default is twice the default [[minRingLengthOnIdle]].
  * @param batchCodecParallelism number of worker threads in the bridge's off-sequencer record-batch codec executor.
  * @param inboundStagingAllocator [[ByteSink.Allocator]] provisioned to [[Receiver]] instances for staging inbound out-of-line byte streams.*/
 final case class ClusterBridgeConfig(
@@ -101,9 +103,9 @@ object ClusterBridgeConfig {
 	/** Default transmitter-ring buffer-count threshold for staging pre-encoded batches inline in control packages (`DefaultRingMinLengthOnIdle * 2`). */
 	val DefaultStagedBatchInlineThreshold: RingLength = RingLength(DefaultRingMinLengthOnIdle * 2)
 
-	/** Default selector: [[RecordBatchEncodingStrategy.WithinControlPackage]] for empty batches and [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] for all non-empty batches. */
+	/** Default selector: [[RecordBatchEncodingStrategy.Direct]] for empty batches and [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] for all non-empty batches. */
 	val DefaultRecordBatchEncodingSelector: IArray[Record] => RecordBatchEncodingStrategy =
-		batch => if batch.isEmpty then RecordBatchEncodingStrategy.WithinControlPackage else RecordBatchEncodingStrategy.StagedOnCodecExecutor
+		batch => if batch.isEmpty then RecordBatchEncodingStrategy.Direct else RecordBatchEncodingStrategy.StagedOnCodecExecutor
 
 	/** Default number of worker threads in the off-sequencer batch codec executor. */
 	val DefaultBatchCodecParallelism: Int = math.max(2, Runtime.getRuntime.availableProcessors() / 2)

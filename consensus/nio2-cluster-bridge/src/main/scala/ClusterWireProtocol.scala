@@ -1,8 +1,7 @@
 package readren.consensus
 package nio2
 
-import protocol.*
-import readren.nexus.cluster.channel.{Receiver, TransmissionProtocol}
+import readren.consensus.protocol.*
 import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
 import readren.nexus.cluster.serialization.InvariantIterableFactory.given
@@ -79,16 +78,10 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val sdm: S)(using
 				writer.putUnsignedIntVlq(0)
 				wireRecordBatchArraySerializer.serialize(records, writer)
 			case RecordBatch.EncodedInline(encoded) =>
-				if encoded.byteLength > Int.MaxValue.toLong then {
-					throw new Serializer.SerializationException(writer.position, s"EncodedInline RecordBatch length (${encoded.byteLength}) exceeds Int.MaxValue")
-				}
 				writer.putUnsignedIntVlq(1)
 				writer.putUnsignedIntVlq(encoded.byteLength.toInt)
 				encoded.writeInlineTo(writer)
 			case RecordBatch.EncodedOutOfLine(source) =>
-				if source.size <= 0L then {
-					throw new Serializer.SerializationException(writer.position, s"EncodedOutOfLine RecordBatch source must be non-empty, got size=${source.size}")
-				}
 				writer.putUnsignedIntVlq(2)
 				writer.putByteSource(source)
 		}
@@ -99,7 +92,10 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val sdm: S)(using
 			case 0 =>
 				RecordBatch.Records(wireRecordBatchArrayDeserializer.deserialize(reader))
 			case 1 =>
-				val byteLength = reader.validateArrayLength(reader.readUnsignedIntVlq(), 1, "RecordBatch.EncodedInline")
+				val byteLength = reader.readUnsignedIntVlq()
+				// Validate only sign and remaining control-package bounds: NestedScopeReader streams from reader without allocating a byteLength-sized array.
+				if byteLength < 0 then throw new Deserializer.NegativeLengthException(reader.position, byteLength, "RecordBatch.EncodedInline")
+				if byteLength > reader.remainingContentBytes then throw new Deserializer.LengthExceedsRemainingBytesException(reader.position, byteLength, reader.remainingContentBytes, "RecordBatch.EncodedInline")
 				val nestedReader = new NestedScopeReader(reader, byteLength)
 				val records = wireRecordBatchArrayDeserializer.deserialize(nestedReader)
 				nestedReader.requireFullyConsumed()
