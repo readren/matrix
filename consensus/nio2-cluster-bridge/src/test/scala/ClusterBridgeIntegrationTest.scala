@@ -8,7 +8,6 @@ import readren.nexus.cluster.misc.RingLength
 import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
 import readren.sequencer.SchedulingDoer
-import readren.sequencer.providers.CooperativeThreadDrivenSchedulerDp
 
 import java.net.{InetSocketAddress, SocketAddress}
 import java.nio.ByteBuffer
@@ -24,7 +23,7 @@ import scala.concurrent.duration.*
 import scala.reflect.ClassTag
 import scala.util.{Failure, Success, Try}
 
-class ClusterBridgeIntegrationTest extends FunSuite {
+class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderSuiteSupport {
 
 	override val munitTimeout: Duration = 60.seconds
 
@@ -40,7 +39,7 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 	class TestNode(
 		val nodeId: String,
 		peerAddressLookup: String => SocketAddress,
-		val schedulerDp: CooperativeThreadDrivenSchedulerDp.Impl,
+		val schedulerDp: SchedulingDoerProvider,
 		val initialElectorate: Set[String],
 		val customCompactionThreshold: Int = 1000,
 		val customRetentionAfterSnapshot: Int = 10,
@@ -292,7 +291,7 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 					val tempFile = Files.createTempFile("state-machine-snapshot-", ".bin")
 					tempFile.toFile.deleteOnExit()
 					Files.write(tempFile, bytes)
-					sequencer.Keeper(new FileByteSource(tempFile, deleteOnClose = true))
+					sequencer.Keeper(new FileByteSource(tempFile, size = bytes.length.toLong, deleteOnClose = true))
 				} else {
 					sequencer.Keeper(new BufferByteSource(ByteBuffer.wrap(bytes)))
 				}
@@ -375,13 +374,13 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 	}
 
 	def withCluster(
+		schedulingDoerProvider: SchedulingDoerProvider,
 		nodeIds: List[String],
 		initialElectorate: Set[String],
 		compactionThreshold: Int = 1000,
 		retentionAfterSnapshot: Int = 10,
 		customBridgeConfig: Option[ClusterBridgeConfig] = None
-	)(testBody: (Map[String, TestNode], ConcurrentHashMap[String, SocketAddress], CooperativeThreadDrivenSchedulerDp.Impl) => Unit): Unit = {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	)(testBody: (Map[String, TestNode], ConcurrentHashMap[String, SocketAddress], SchedulingDoerProvider) => Unit): Unit = {
 		val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
 		val peerLookup: String => SocketAddress = id => {
 			val addr = addressRegistry.get(id)
@@ -389,7 +388,7 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 		}
 
 		val nodes = nodeIds.map { id =>
-			id -> new TestNode(id, peerLookup, schedulerDp, initialElectorate, compactionThreshold, retentionAfterSnapshot, customBridgeConfig = customBridgeConfig)
+			id -> new TestNode(id, peerLookup, schedulingDoerProvider, initialElectorate, compactionThreshold, retentionAfterSnapshot, customBridgeConfig = customBridgeConfig)
 		}.toMap
 
 		try {
@@ -401,13 +400,11 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 				node.startParticipant()
 			}
 
-			testBody(nodes, addressRegistry, schedulerDp)
+			testBody(nodes, addressRegistry, schedulingDoerProvider)
 		} finally {
 			for ((_, node) <- nodes) {
 				node.stop()
 			}
-			schedulerDp.shutdown()
-			schedulerDp.awaitTermination(5, TimeUnit.SECONDS)
 		}
 	}
 
@@ -425,9 +422,9 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 	// Planned End-to-End Scenarios
 	// -------------------------------------------------------------------------
 
-	test("Scenario 1 - Multi-node discovery and leader election over loopback TCP") {
+	testWithSchedulingProvider("Scenario 1 - Multi-node discovery and leader election over loopback TCP") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(clusterIds, clusterIds.toSet) { (nodes, _, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, _, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
@@ -457,9 +454,9 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 		}
 	}
 
-	test("Scenario 2 - Linearizable client command replication and follower redirection") {
+	testWithSchedulingProvider("Scenario 2 - Linearizable client command replication and follower redirection") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(clusterIds, clusterIds.toSet) { (nodes, _, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, _, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
@@ -505,9 +502,9 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 		}
 	}
 
-	test("Scenario 3 - Log compaction and streaming InstallSnapshot over TCP") {
+	testWithSchedulingProvider("Scenario 3 - Log compaction and streaming InstallSnapshot over TCP") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(clusterIds, clusterIds.toSet, compactionThreshold = 2, retentionAfterSnapshot = 1) { (nodes, addressRegistry, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet, compactionThreshold = 2, retentionAfterSnapshot = 1) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
@@ -554,9 +551,8 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 		}
 	}
 
-	test("Scenario 4 - Dynamic electorate change and node quiescence over TCP") {
+	testWithSchedulingProvider("Scenario 4 - Dynamic electorate change and node quiescence over TCP") { schedulerDp =>
 		val initialCluster = List("node-1", "node-2", "node-3")
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
 		val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
 		val peerLookup: String => SocketAddress = id => {
 			val addr = addressRegistry.get(id)
@@ -616,14 +612,12 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 			for (node <- allNodes) {
 				node.stop()
 			}
-			schedulerDp.shutdown()
-			schedulerDp.awaitTermination(5, TimeUnit.SECONDS)
 		}
 	}
 
-	test("Scenario 5 - Node disconnect, quorum commit, and reconnect recovery") {
+	testWithSchedulingProvider("Scenario 5 - Node disconnect, quorum commit, and reconnect recovery") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(clusterIds, clusterIds.toSet) { (nodes, addressRegistry, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
@@ -670,7 +664,7 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 		}
 	}
 
-	test("Scenario 6 - Replication of oversized record batches exceeding control package capacity via out-of-line ByteSource streaming") {
+	testWithSchedulingProvider("Scenario 6 - Replication of oversized record batches exceeding control package capacity via out-of-line ByteSource streaming") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
 		// Constrain peer control package capacity to 4 * 4096 = 16 KiB while allowing client submissions up to 64 KiB
 		val constrainedPeerConfig = ClusterBridgeConfig(
@@ -685,7 +679,7 @@ class ClusterBridgeIntegrationTest extends FunSuite {
 			unreachableFollowersRetryDelay = 100L,
 			replicationLoopRetryDelay = 50L
 		)
-		withCluster(clusterIds, clusterIds.toSet, customBridgeConfig = Some(constrainedPeerConfig)) { (nodes, addressRegistry, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet, customBridgeConfig = Some(constrainedPeerConfig)) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")

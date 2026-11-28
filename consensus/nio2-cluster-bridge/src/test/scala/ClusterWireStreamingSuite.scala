@@ -106,7 +106,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 	}
 
 	private def createWriterAndReader(buffer: ByteBuffer): (Serializer.Writer, Deserializer.Reader) = {
-		val writer = new Serializer.Writer {
+		val writer = new Serializer.Writer with ByteSourceWriter {
 			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
 			protected override def getBuffer(minimumRemaining: Int): ByteBuffer = buffer
 			override def position: Int = buffer.position()
@@ -114,6 +114,12 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 				val size = source.size
 				if size < 0 then throw new Serializer.SerializationException(position, s"Negative size ($size)")
 				putUnsignedLongVlq(size)
+			}
+			override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+				sources.foreach { source =>
+					if source.size <= 0L then throw new Serializer.SerializationException(position, s"Deferred size must be positive (${source.size})")
+				}
+				putUnsignedIntVlq(sources.length)
 			}
 		}
 		val reader = new Deserializer.Reader {
@@ -148,7 +154,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 					var offset = 0
 					var isSync = true
 					val alternatingSource = new ByteSource {
-						override def size: Long = rawBytes.length.toLong
+						override val size: Long = rawBytes.length.toLong
 						override def openChannel(): java.nio.channels.ReadableByteChannel = ???
 						override def transferTo(target: java.nio.channels.WritableByteChannel): Long = ???
 						override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -245,9 +251,12 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			VLQ.encodeUnsignedInt(buf1.remaining(), writerSAM)
 			combined.put(buf1)
 			combined.put(PipelinedTransmitter.STREAM_FOLLOWS_SENTINEL_ENCODED)
+			combined.put(PipelinedTransmitter.SUBSTREAM_BEGIN_TAG.toByte)
+			VLQ.encodeUnsignedLong(100L, writerSAM)
 			VLQ.encodeUnsignedInt(100, writerSAM)
 			combined.put(new Array[Byte](100))
 			combined.put(0: Byte)
+			combined.put(PipelinedTransmitter.SUBSTREAM_END_TAG.toByte)
 			VLQ.encodeUnsignedInt(buf2.remaining(), writerSAM)
 			combined.put(buf2)
 			combined.put(0: Byte)
@@ -437,6 +446,8 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			VLQ.encodeUnsignedInt(buf1.remaining(), writerSAM)
 			combined.put(buf1)
 			combined.put(PipelinedTransmitter.STREAM_FOLLOWS_SENTINEL_ENCODED)
+			combined.put(PipelinedTransmitter.SUBSTREAM_BEGIN_TAG.toByte)
+			VLQ.encodeUnsignedLong(snapPayload.size, writerSAM)
 			for _ <- 0 until 7 do combined.put(0x80.toByte)
 			combined.put(0x01.toByte)
 			combined.flip()
@@ -478,6 +489,8 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			VLQ.encodeUnsignedInt(buf1.remaining(), writerSAM)
 			combined.put(buf1)
 			combined.put(PipelinedTransmitter.STREAM_FOLLOWS_SENTINEL_ENCODED)
+			combined.put(PipelinedTransmitter.SUBSTREAM_BEGIN_TAG.toByte)
+			VLQ.encodeUnsignedLong(50L, writerSAM)
 			// Declared size in snapPayload was 50, but chunk header claims 100 bytes:
 			VLQ.encodeUnsignedInt(100, writerSAM)
 			combined.put(new Array[Byte](100))
@@ -535,7 +548,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 		withLoopbackConnection(capacityOfBufferInRing = 4096, streamTransferBufferCapacity = 64) { (transmitter, receiver, _, _) =>
 			var chunkCount = 0
 			val failingSource = new ByteSource {
-				override def size: Long = 500L
+				override val size: Long = 500L
 				override def openChannel(): java.nio.channels.ReadableByteChannel = ???
 				override def transferTo(target: java.nio.channels.WritableByteChannel): Long = ???
 				override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -620,6 +633,8 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			VLQ.encodeUnsignedInt(buf1.remaining(), writerSAM)
 			combined.put(buf1)
 			combined.put(PipelinedTransmitter.STREAM_FOLLOWS_SENTINEL_ENCODED)
+			combined.put(PipelinedTransmitter.SUBSTREAM_BEGIN_TAG.toByte)
+			VLQ.encodeUnsignedLong(snapPayload.size, writerSAM)
 			// Chunk 1: 50 bytes
 			VLQ.encodeUnsignedInt(50, writerSAM)
 			combined.put(new Array[Byte](50))
@@ -653,7 +668,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			val payloadBytes = Array.tabulate[Byte](1024)(i => (i & 0xff).toByte)
 			val slowByteSource = new ByteSource {
 				private var offset = 0
-				override def size: Long = payloadBytes.length.toLong
+				override val size: Long = payloadBytes.length.toLong
 				override def openChannel(): java.nio.channels.ReadableByteChannel = ???
 				override def transferTo(target: java.nio.channels.WritableByteChannel): Long = ???
 				override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -741,8 +756,12 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 
 			transmitter.transmit(appendMsg, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(_ => ())
 			val received = Await.result(p.future, 5.seconds).asInstanceOf[AppendRecords]
-			assertEquals(received.batch.length, 1)
-			val recCmd = received.batch(0).asInstanceOf[CommandRecord[String]]
+			val receivedRecords = received.batch match {
+				case RecordBatch.Records(recs) => recs
+				case other => fail(s"Expected RecordBatch.Records but got $other")
+			}
+			assertEquals(receivedRecords.length, 1)
+			val recCmd = receivedRecords(0).asInstanceOf[CommandRecord[String]]
 			assertEquals(recCmd.command, largePayload)
 		}
 	}
@@ -755,13 +774,13 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 	test("TC-15: Multiple ByteSources per message are streamed sequentially into distinct sinks") {
 		val ser: Serializer[CompositeStreamMessage] = (value: CompositeStreamMessage, writer: Serializer.Writer) => {
 			writer.putLong(value.id)
-			writer.putByteSource(value.sourceA)
-			writer.putByteSource(value.sourceB)
+			ByteSourceWriter.putByteSource(writer, value.sourceA)
+			ByteSourceWriter.putByteSource(writer, value.sourceB)
 		}
 		val deser: Deserializer[CompositeStreamMessage] = (reader: Deserializer.Reader) => {
 			val id = reader.readLong()
-			val sA = reader.readByteSource()
-			val sB = reader.readByteSource()
+			val sA = ByteSourceReader.readByteSource(reader)
+			val sB = ByteSourceReader.readByteSource(reader)
 			CompositeStreamMessage(id, sA, sB)
 		}
 

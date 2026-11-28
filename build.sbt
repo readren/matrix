@@ -3,6 +3,8 @@ ThisBuild / version := "0.1.1-SNAPSHOT"
 
 ThisBuild / scalaVersion := "3.8.4"
 
+ThisBuild / javacOptions ++= Seq("--release", "21")
+
 ThisBuild / libraryDependencies ++= Seq(
 	// "readren" %% "sequencer-core" % "0.3.0-SNAPSHOT",
 
@@ -160,7 +162,7 @@ docker / dockerfile := {
 	val classpathString = classpath.files.map("/app/" + _.getName).mkString(":") + ":" + jarTarget
 	new Dockerfile {
 		// Base image
-		from("amazoncorretto:17-alpine")
+		from("amazoncorretto:21-alpine")
 		// Add all files on the classpath
 		copy(classpath.files, "/app/")
 		// Add the JAR file

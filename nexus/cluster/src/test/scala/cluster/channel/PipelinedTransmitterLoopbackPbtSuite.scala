@@ -4,7 +4,7 @@ package cluster.channel
 import cluster.channel.PipelinedTransmitter.*
 import cluster.misc.{RingLength, VLQ}
 import cluster.serialization.Serializer.SerializationException
-import cluster.serialization.{AllocationLimits, Deserializer, ProtocolVersion, Serializer}
+import cluster.serialization.{AllocationLimits, ByteSourceReader, ByteSourceWriter, Deserializer, ProtocolVersion, Serializer}
 import cluster.service.{ChannelId, ChannelOrigin}
 
 import munit.ScalaCheckSuite
@@ -101,19 +101,19 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 				writer.write(msg.dedupFirst)
 				writer.write(msg.dedupSecond)
 				writer.putUnsignedIntVlq(msg.streams.size)
-				msg.streams.foreach(bs => writer.putByteSource(bs))
+				msg.streams.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 			case SerializationBehavior.ThrowSerExMidway(prefix) =>
 				writer.putBytes(prefix)
 				throw new SerializationException(writer.position, "Injected mid-serialization failure")
 			case SerializationBehavior.ThrowNegativeByteSourceSize(prefix) =>
 				writer.putBytes(prefix)
 				val invalidSource = new ByteSource {
-					override def size: Long = -1L
+					override val size: Long = -1L
 					override def openAsyncReader(): ByteSource.AsyncReader = throw new AssertionError("Should never open invalid size source")
 					override def openChannel(): java.nio.channels.ReadableByteChannel = throw new AssertionError("Should never open invalid size source")
 					override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new AssertionError("Should never transfer invalid size source")
 				}
-				writer.putByteSource(invalidSource)
+				ByteSourceWriter.putByteSource(writer, invalidSource)
 			case SerializationBehavior.ExceedMaxBuffers(overflowBytes) =>
 				val chunk = new Array[Byte](overflowBytes)
 				writer.putBytes(chunk)
@@ -139,7 +139,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 		val builder = List.newBuilder[ByteSource]
 		var i = 0
 		while i < streamCount do {
-			builder.addOne(reader.readByteSource())
+			builder.addOne(ByteSourceReader.readByteSource(reader))
 			i += 1
 		}
 		WireEnvelope(producerId, seq, versionTag, payload, first, second, builder.result())
@@ -215,7 +215,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 						new CommonByteSink {
 							override def byteSource: ByteSource = delegate.byteSource
 							override def expectedSize: Long = delegate.expectedSize
-							override def seal(): Unit = delegate.seal()
+							override def seal[A](attachment: A, handler: CompletionHandler[Void, ? >: A]): Boolean = delegate.seal(attachment, handler)
 							override def discard(): Unit = delegate.discard()
 							override def write[A](src: ByteBuffer, attachment: A, handler: CompletionHandler[Integer, ? >: A]): Int = {
 								val written = delegate.write(src, null, noopIntHandler)
@@ -250,10 +250,10 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 			case StreamSpec.DiskFile(payload) =>
 				val path = Files.createTempFile(tempDir, "ptx-pbt-tx-", ".bin")
 				Files.write(path, payload)
-				new FileByteSource(path, knownSize = payload.length.toLong, deleteOnClose = true)
+				new FileByteSource(path, size = payload.length.toLong, deleteOnClose = true)
 			case StreamSpec.AdversarialAsync(payload, maxChunk, scheduling, cpuYieldNanos) =>
 				new ByteSource {
-					override def size: Long = payload.length.toLong
+					override val size: Long = payload.length.toLong
 					override def openChannel(): java.nio.channels.ReadableByteChannel =
 						BufferByteSource(payload).openChannel()
 					override def transferTo(target: java.nio.channels.WritableByteChannel): Long =
@@ -302,7 +302,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 				}
 			case StreamSpec.AbortingStream(declaredSize, maxChunk, abortKind, seed) =>
 				new ByteSource {
-					override def size: Long = declaredSize.toLong
+					override val size: Long = declaredSize.toLong
 					override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 					override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 					override def openAsyncReader(): ByteSource.AsyncReader = abortKind match {
@@ -1481,7 +1481,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 		closeThrows: Boolean = false,
 		preReturnAsyncWorkerDelay: ExecutorService | Null = null
 	): ByteSource = new ByteSource {
-		override def size: Long = delegate.size
+		override val size: Long = delegate.size
 		override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
 		override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
 		override def close(): Unit = delegate.close()
@@ -1880,14 +1880,24 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 			}
 			val streamBuf = new java.io.ByteArrayOutputStream()
 			if hasStream then {
-				var sDone = false
-				while !sDone do {
-					val cLen = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
-					if cLen == 0L then sDone = true
+				var messageDone = false
+				while !messageDone do {
+					val tag = reader.readByte() & 0xff
+					if tag == PipelinedTransmitter.SUBSTREAM_END_TAG then messageDone = true
+					else if tag == PipelinedTransmitter.SUBSTREAM_ABORT_TAG then messageDone = true
 					else {
-						val n = cLen.toInt
-						streamBuf.write(wire, pos, n)
-						pos += n
+						assertEquals(tag, PipelinedTransmitter.SUBSTREAM_BEGIN_TAG & 0xff)
+						VLQ.decodeUnsignedLong(reader)
+						var sDone = false
+						while !sDone do {
+							val cLen = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
+							if cLen == 0L then sDone = true
+							else {
+								val n = cLen.toInt
+								streamBuf.write(wire, pos, n)
+								pos += n
+							}
+						}
 					}
 				}
 			}
@@ -1986,7 +1996,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 					writer.putUnsignedIntVlq(ctrl.length)
 					if ctrl.nonEmpty then writer.putBytes(ctrl)
 					writer.putUnsignedIntVlq(sources.size)
-					sources.foreach(writer.putByteSource)
+					sources.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 				}
 
 				val openReaderTrackers = new ArrayBuffer[AtomicInteger]()
@@ -2013,13 +2023,19 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 						sOut.toByteArray
 					}
 					val expectedBuf = ByteBuffer.allocate(2048)
-					val bw = new Serializer.Writer(new cluster.serialization.RecyclableIdentityIntMap()) {
+					val bw = new Serializer.Writer(new cluster.serialization.RecyclableIdentityIntMap()) with ByteSourceWriter {
 						override protected def getBuffer(minRem: Int): ByteBuffer = expectedBuf
 						override def governingVersion: ProtocolVersion = ProtocolVersion(1)
 						override def position: Int = expectedBuf.position()
 						override def putByteSource(source: ByteSource): Unit = {
 							if source.size < 0 then throw new SerializationException(position, "neg")
 							putUnsignedLongVlq(source.size)
+						}
+						override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+							sources.foreach { source =>
+								if source.size <= 0L then throw new SerializationException(position, "non-positive")
+							}
+							putUnsignedIntVlq(sources.length)
 						}
 					}
 					bw.putInt(idx)
@@ -2077,6 +2093,84 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 				bgExecutor.shutdownNow()
 				deleteTree(tempDir)
 			}
+		}
+	}
+
+	property("PBT: deferred ByteSource bundles round-trip losslessly alongside FixedSink sources over loopback") {
+		Prop.forAllNoShrink(Gen.chooseNum(1, 5), Gen.chooseNum(0L, 128L)) { (bundleLen, seed) =>
+			val rng = new Random(seed)
+			val payloads = IArray.tabulate(bundleLen) { _ =>
+				val len = rng.nextInt(1500) + 1
+				val arr = new Array[Byte](len)
+				rng.nextBytes(arr)
+				arr
+			}
+			val fixedPayload = {
+				val arr = new Array[Byte](rng.nextInt(512))
+				rng.nextBytes(arr)
+				arr
+			}
+			case class MixedMsg(fixed: ByteSource, bundle: IArray[ByteSource])
+			given Serializer[MixedMsg] = (m, w) => {
+				ByteSourceWriter.putByteSource(w, m.fixed)
+				ByteSourceWriter.putDeferredByteSources(w, m.bundle)
+			}
+			given Deserializer[MixedMsg] = r => {
+				val f = ByteSourceReader.readByteSource(r)
+				val b = ByteSourceReader.readDeferredByteSources(r)
+				MixedMsg(f, b)
+			}
+
+			val group = AsynchronousChannelGroup.withThreadPool(Executors.newFixedThreadPool(2, daemonThreadFactory("pbt-deferred")))
+			val server = AsynchronousServerSocketChannel.open(group).bind(new InetSocketAddress("127.0.0.1", 0))
+			val client = AsynchronousSocketChannel.open(group)
+			try {
+				val acceptFut = server.accept()
+				client.connect(server.getLocalAddress).get(5, TimeUnit.SECONDS)
+				val serverCh = acceptFut.get(5, TimeUnit.SECONDS)
+				try {
+					val txCtx = new PipelinedTransmitter.Context {
+						override def myAddress = client.getLocalAddress
+						override def oPeerAddress = Maybe.some(serverCh.getRemoteAddress)
+						override def channelId = new ChannelId(ChannelOrigin.INITIATED, Maybe.some(client.getLocalAddress))
+					}
+					val rxCtx = new Receiver.Context {
+						override def myAddress = serverCh.getLocalAddress
+						override def oPeerAddress = Maybe.some(client.getRemoteAddress)
+						override def channelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.some(serverCh.getLocalAddress))
+					}
+					val tx = new PipelinedTransmitter[MixedMsg](client, txCtx, capacityOfBufferInRing = 64, ringMaxLength = RingLength(16), streamTransferBufferCapacity = 64)
+					val rx = new Receiver(serverCh, rxCtx, capacityOfBufferInRing = 64, ringMaxLength = RingLength(16), byteSinkAllocator = new CommonByteSink.DefaultAllocator(inMemoryThreshold = 256))
+					val rxPromise = scala.concurrent.Promise[MixedMsg | Receiver.Fault]()
+					val txPromise = scala.concurrent.Promise[PipelinedTransmitter.Report]()
+					rx.receive[MixedMsg](ProtocolVersion.OF_THIS_PROJECT, 5L, TimeUnit.SECONDS)(r => rxPromise.success(r))
+					val msg = MixedMsg(BufferByteSource(fixedPayload), payloads.map(p => BufferByteSource(p): ByteSource))
+					tx.transmit(msg, ProtocolVersion.OF_THIS_PROJECT)(r => txPromise.success(r))
+					assertEquals(scala.concurrent.Await.result(txPromise.future, scala.concurrent.duration.Duration(10, TimeUnit.SECONDS)), PipelinedTransmitter.Delivered)
+					val received = scala.concurrent.Await.result(rxPromise.future, scala.concurrent.duration.Duration(10, TimeUnit.SECONDS)).asInstanceOf[MixedMsg]
+					try {
+						def readAll(bs: ByteSource): Array[Byte] = {
+							val ch = bs.openChannel()
+							val dst = ByteBuffer.allocate(bs.size.toInt)
+							try {
+								while dst.hasRemaining && ch.read(dst) >= 0 do ()
+								dst.array()
+							} finally ch.close()
+						}
+						assertEquals(readAll(received.fixed).toSeq, fixedPayload.toSeq)
+						assertEquals(received.bundle.length, payloads.length)
+						for i <- payloads.indices do assertEquals(readAll(received.bundle(i)).toSeq, payloads(i).toSeq)
+					} finally {
+						received.fixed.close()
+						received.bundle.foreach(_.close())
+					}
+				} finally serverCh.close()
+			} finally {
+				client.close()
+				server.close()
+				group.shutdownNow()
+			}
+			true
 		}
 	}
 }

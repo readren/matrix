@@ -82,13 +82,13 @@ trait ConsensusProtocolSerializers {
 		(record: Record, writer: Serializer.Writer) => {
 			record match {
 				case cr: CommandRecord[C @unchecked] =>
-					writer.putUnsignedIntVlq(0)
+					writer.putUnsignedIntVlq(ConsensusProtocolSerializers.COMMAND_RECORD_DISCRIMINATOR)
 					sCmd.serialize(cr, writer)
 				case lt: LeaderTransition =>
-					writer.putUnsignedIntVlq(1)
+					writer.putUnsignedIntVlq(ConsensusProtocolSerializers.LEADER_TRANSITION_DISCRIMINATOR)
 					sLt.serialize(lt, writer)
 				case ec: ElectorateChange[P @unchecked] =>
-					writer.putUnsignedIntVlq(2)
+					writer.putUnsignedIntVlq(ConsensusProtocolSerializers.ELECTORATE_CHANGE_DISCRIMINATOR)
 					sEc.serialize(ec, writer)
 			}
 		}
@@ -100,9 +100,9 @@ trait ConsensusProtocolSerializers {
 		val dEc = electorateChangeDeserializer[P]
 		(reader: Deserializer.Reader) => {
 			reader.readUnsignedIntVlq() match {
-				case 0 => dCmd.deserialize(reader)
-				case 1 => dLt.deserialize(reader)
-				case 2 => dEc.deserialize(reader)
+				case ConsensusProtocolSerializers.COMMAND_RECORD_DISCRIMINATOR => dCmd.deserialize(reader)
+				case ConsensusProtocolSerializers.LEADER_TRANSITION_DISCRIMINATOR => dLt.deserialize(reader)
+				case ConsensusProtocolSerializers.ELECTORATE_CHANGE_DISCRIMINATOR => dEc.deserialize(reader)
 				case other => throw new Deserializer.InvalidDiscriminatorException(reader.position, other, "Record")
 			}
 		}
@@ -144,4 +144,13 @@ trait ConsensusProtocolSerializers {
 
 }
 
-object ConsensusProtocolSerializers extends ConsensusProtocolSerializers
+object ConsensusProtocolSerializers extends ConsensusProtocolSerializers {
+	/** Wire discriminator (`0`) identifying a [[CommandRecord]] variant of [[Record]].*/
+	inline val COMMAND_RECORD_DISCRIMINATOR = 0
+
+	/** Wire discriminator (`1`) identifying a [[LeaderTransition]] variant of [[Record]].*/
+	inline val LEADER_TRANSITION_DISCRIMINATOR = 1
+
+	/** Wire discriminator (`2`) identifying an [[ElectorateChange]] variant of [[Record]].*/
+	inline val ELECTORATE_CHANGE_DISCRIMINATOR = 2
+}

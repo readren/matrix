@@ -10,7 +10,6 @@ import readren.nexus.cluster.misc.RingLength
 import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
 import readren.sequencer.SchedulingDoer
-import readren.sequencer.providers.CooperativeThreadDrivenSchedulerDp
 
 import java.io.IOException
 import java.net.{InetSocketAddress, SocketAddress}
@@ -25,9 +24,15 @@ import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, Promise}
 
-class RecordBatchStreamingTest extends ScalaCheckSuite {
+class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProviderSuiteSupport {
 
 	override val munitTimeout: Duration = 60.seconds
+
+	private def assertEventuallyDeleted(path: Path, timeoutMillis: Long = 5000L): Unit = {
+		val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+		while Files.exists(path) && System.nanoTime() < deadline do Thread.sleep(5)
+		assert(!Files.exists(path), s"Temporary staging file $path was not asynchronously deleted within ${timeoutMillis}ms")
+	}
 
 	object WireTestSdm extends ConsensusWireTypesCdm {
 		override type ParticipantId = String
@@ -138,11 +143,11 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			writer.putByte(1: Byte)
 		}
 
-		val (chunks, totalBytes) = writer.finish()
-		assertEquals(totalBytes, 30L)
-		val source = new ChunkedBufferByteSource(chunks, totalBytes)
+		val payload = writer.finish()
+		assertEquals(payload.byteLength, 30L)
+		val source = new ChunkedBufferByteSource(payload.chunks, payload.byteLength)
 		val ch = source.openChannel()
-		val reader = new ReadableChannelReader(ch, totalBytes, ProtocolVersion(1), transferBufferCapacity = 7)
+		val reader = new ReadableChannelReader(ch, payload.byteLength, ProtocolVersion(1), transferBufferCapacity = 7)
 		assertEquals(reader.readLong(), 0x0102030405060708L)
 		assertEquals(reader.readLong(), 0x1112131415161718L)
 		assertEquals(reader.readInt(), 0x21222324)
@@ -155,12 +160,12 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		val writer = new ChunkedHeapWriter(ProtocolVersion(1), chunkCapacity = 64)
 		writer.putInt(42)
 		writer.putInt(99)
-		val (chunks, totalBytes) = writer.finish()
-		assertEquals(totalBytes, 8L)
+		val payload = writer.finish()
+		assertEquals(payload.byteLength, 8L)
 
-		val source = new ChunkedBufferByteSource(chunks, totalBytes)
+		val source = new ChunkedBufferByteSource(payload.chunks, payload.byteLength)
 		val ch = source.openChannel()
-		val channelReader = new ReadableChannelReader(ch, totalBytes, ProtocolVersion(1))
+		val channelReader = new ReadableChannelReader(ch, payload.byteLength, ProtocolVersion(1))
 		val nested = new NestedScopeReader(channelReader, byteLength = 4)
 		assertEquals(nested.readInt(), 42)
 		nested.requireFullyConsumed()
@@ -198,9 +203,9 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 	private def syntheticHugeSizeChannel(ch: ReadableByteChannel): ReadableByteChannel = ch
 
-	//// 2. RecordBatch Wire Tags & Deduplication Scope Isolation Tests ////
+	//// 2. RecordBatch Wire Formats & Deduplication Scope Isolation Tests ////
 
-	test("InstallSnapshot with preceding SnapshotData[P] references round-trips losslessly across all three RecordBatch wire tags (0, 1, 2)") {
+	test("InstallSnapshot with preceding SnapshotData[P] references round-trips losslessly across EnclosingInlineArray, IsolatedInlineSlice, and IsolatedOutOfLineStream") {
 		val p1 = new String("node-alpha")
 		val p2 = new String("node-beta")
 		val p3 = new String("node-gamma")
@@ -217,7 +222,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			CommandRecord(term(3), "cmd-after-snap-2")
 		)
 
-		val encodedBatch = RecordBatchCodec.encode(batchRecords, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordBatchArraySerializer)
+		val encodedBatch = RecordBatchCodec.encode(batchRecords, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
 
 		// Placement boundary check
 		val exactInline = RecordBatchCodec.place(encodedBatch, encodedBatch.byteLength.toInt)
@@ -226,9 +231,9 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		assert(oneByteOver.isInstanceOf[RecordBatch.EncodedOutOfLine])
 
 		val variants: List[(String, RecordBatch)] = List(
-			"Tag 0 (Records)" -> RecordBatch.Records(batchRecords),
-			"Tag 1 (EncodedInline)" -> RecordBatch.EncodedInline(encodedBatch),
-			"Tag 2 (EncodedOutOfLine)" -> RecordBatch.EncodedOutOfLine(encodedBatch.toByteSource)
+			"EnclosingInlineArray (RecordBatch.Records)" -> RecordBatch.Records(batchRecords),
+			"IsolatedInlineSlice (RecordBatch.EncodedInline)" -> RecordBatch.EncodedInline(encodedBatch),
+			"IsolatedOutOfLineStream (RecordBatch.EncodedOutOfLine)" -> RecordBatch.EncodedOutOfLine(encodedBatch.toByteSource, encodedBatch.nestedByteSources)
 		)
 
 		for (label, recordBatchVariant) <- variants do {
@@ -249,25 +254,30 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 			val writer = new ChunkedHeapWriter(ProtocolVersion(1))
 			clusterWireMessageSerializer.serialize(msg, writer)
-			val (chunks, totalBytes) = writer.finish()
-			val ch = new ChunkedBufferByteSource(chunks, totalBytes).openChannel()
-			val reader = new ReadableChannelReader(ch, totalBytes, ProtocolVersion(1))
+			val payload = writer.finish()
+			val ch = new ChunkedBufferByteSource(payload.chunks, payload.byteLength).openChannel()
+			val reader = new ReadableChannelReader(ch, payload.byteLength, ProtocolVersion(1), nestedByteSources = payload.nestedByteSources)
 			val decodedMsg = clusterWireMessageDeserializer.deserialize(reader).asInstanceOf[InstallSnapshot]
 			reader.requireFullyConsumed()
 			ch.close()
 
-			assertEquals(decodedMsg.snapshot.latestElectorateChange, snapshotElectorate, s"Snapshot electorate mismatch in $label")
-			val decodedRecords: IArray[Record] = decodedMsg.batch match {
-				case RecordBatch.Records(r) => r
-				case RecordBatch.EncodedOutOfLine(source) =>
-					try {
-						RecordBatchCodec.decodeOutOfLine(source, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordBatchArrayDeserializer)
-					} finally {
-						source.close()
-					}
-				case other => fail(s"Unexpected decoded RecordBatch variant in $label: $other")
+			try {
+				assertEquals(decodedMsg.snapshot.latestElectorateChange, snapshotElectorate, s"Snapshot electorate mismatch in $label")
+				val decodedRecords: IArray[Record] = decodedMsg.batch match {
+					case RecordBatch.Records(r) => r
+					case RecordBatch.EncodedOutOfLine(source, nestedSources) =>
+						try {
+							RecordBatchCodec.decodeOutOfLine(source, nestedSources, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordDeserializer)
+						} finally {
+							nestedSources.foreach(_.close())
+							source.close()
+						}
+					case other => fail(s"Unexpected decoded RecordBatch variant in $label: $other")
+				}
+				assertEquals(decodedRecords.toSeq, batchRecords.toSeq, s"Decoded records mismatch in $label")
+			} finally {
+				decodedMsg.snapshot.stateMachineSnapshot.close()
 			}
-			assertEquals(decodedRecords.toSeq, batchRecords.toSeq, s"Decoded records mismatch in $label")
 		}
 	}
 
@@ -275,7 +285,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 	private class BridgeHarnessNode(
 		val nodeId: String,
-		val schedulerDp: CooperativeThreadDrivenSchedulerDp.Impl,
+		val schedulerDp: SchedulingDoerProvider,
 		val addressMap: ConcurrentHashMap[String, SocketAddress],
 		override val bridgeConfig: ClusterBridgeConfig,
 		val customExecutorFactory: Option[String => ExecutorService] = None
@@ -381,24 +391,23 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		}
 	}
 
-	test("Per-peer FIFO ordering is preserved across interleaved StagedOnCodecExecutor, StagedOnSequencer, and Direct batches under worker jitter") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Per-peer FIFO ordering is preserved across interleaved StagedOnCodecExecutor, StagedOnSequencer, and Unstaged batches under worker jitter") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		// Select strategy based on batch length:
-		// length == 0 -> Direct
-		// length == 1 -> Direct
+		// length == 0 -> Unstaged
+		// length == 1 -> Unstaged
 		// length == 2 -> StagedOnSequencer
 		// length >= 3 -> StagedOnCodecExecutor
 		val mixedConfig = ClusterBridgeConfig(
 			sizeOfBuffersInRing = 256,
 			maxRingLengthForTransmission = RingLength(16),
 			maxRingLengthForReception = RingLength(16),
-			stagedBatchInlineThreshold = RingLength(1), // 256-byte inline cap so some staged batches go inline (tag 1) and others go out-of-line (tag 2)
+			stagedBatchInlineThreshold = RingLength(1), // 256-byte inline cap so some staged batches go inline (IsolatedInlineSlice) and others go out-of-line (IsolatedOutOfLineStream)
 			batchCodecParallelism = 4,
 			recordBatchEncodingSelector = batch => {
-				if batch.length <= 1 then RecordBatchEncodingStrategy.Direct
-				else if batch.length == 2 then RecordBatchEncodingStrategy.Direct
+				if batch.length <= 1 then RecordBatchEncodingStrategy.Unstaged
+				else if batch.length == 2 then RecordBatchEncodingStrategy.Unstaged
 				else RecordBatchEncodingStrategy.StagedOnCodecExecutor
 			}
 		)
@@ -463,12 +472,10 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			leader.stop()
 			follower.stop()
 			jitterPool.shutdownNow()
-			schedulerDp.shutdown()
 		}
 	}
 
-	test("Oversized batch exceeding control package capacity succeeds under StagedOnCodecExecutor/StagedOnSequencer and fails fast under Direct") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Oversized batch exceeding control package capacity succeeds under StagedOnCodecExecutor/StagedOnSequencer and fails fast under Unstaged") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		// Control package capacity = 4 buffers * 4096 bytes = 16 KiB
@@ -480,7 +487,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor
 		)
 		val inlineForcedConfig = stagedConfig.copy(
-			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.Direct
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.Unstaged
 		)
 
 		val leaderStaged = new BridgeHarnessNode("leader-staged", schedulerDp, addressMap, stagedConfig)
@@ -500,7 +507,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 				CommandRecord(term(1), bigCommand)
 			)
 
-			// 1. StagedOnCodecExecutor automatically streams out-of-line (tag 2) and succeeds
+			// 1. StagedOnCodecExecutor automatically streams out-of-line (IsolatedOutOfLineStream) and succeeds
 			val stagedPromise = Promise[AppendResult]()
 			leaderStaged.sequencer.run {
 				import leaderStaged.bridge.*
@@ -514,7 +521,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			assertEquals(follower.receivedAppendBatches.size(), 1)
 			assertEquals(follower.receivedAppendBatches.get(0)._2, oversizedBatch.toSeq)
 
-			// 2. Forced Direct fails fast (well under the 10,000ms fastRpcTimeout) via NotDelivered report
+			// 2. Forced Unstaged fails fast (well under the 10,000ms fastRpcTimeout) via NotDelivered report
 			// First establish connection with an empty batch so we measure only transmission failure time
 			val warmupPromise = Promise[AppendResult]()
 			leaderInline.sequencer.run {
@@ -557,12 +564,10 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			leaderStaged.stop()
 			leaderInline.stop()
 			follower.stop()
-			schedulerDp.shutdown()
 		}
 	}
 
-	test("Handshake maxInboundControlPackageBytes negotiation bounds inline placement by remote receiver capacity and cleans up InstallSnapshot dual streams") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Handshake maxInboundControlPackageBytes negotiation bounds inline placement by remote receiver capacity and cleans up InstallSnapshot dual streams") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		val allocatedStagingFiles = new CopyOnWriteArrayList[Path]()
@@ -599,7 +604,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 			// Send an InstallSnapshot with a 32 KiB stateMachineSnapshot AND a 40 KiB record batch.
 			// 40 KiB is well below leader's local 512 KiB inline limit, but exceeds follower's 16 KiB receiver ring!
-			// Thanks to handshake maxInboundControlPackageBytes advertisement, leader places the 40 KiB batch out-of-line (tag 2).
+			// Thanks to handshake maxInboundControlPackageBytes advertisement, leader places the 40 KiB batch out-of-line (IsolatedOutOfLineStream).
 			val snapBytes = Array.tabulate[Byte](32 * 1024)(i => (i & 0xff).toByte)
 			val batchRecords: IArray[Record] = IArray(
 				CommandRecord(term(2), "A" * (20 * 1024)),
@@ -633,17 +638,15 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			// Both the snapshot staging file and the temporary batch staging file must have been allocated (> 1 KiB) and deleted on close!
 			assertEquals(allocatedStagingFiles.size(), 2, "Expected 2 file-backed staging sinks (snapshot + out-of-line batch)")
 			for path <- allocatedStagingFiles.toArray(new Array[Path](0)) do {
-				assert(!Files.exists(path), s"Temporary staging file $path was not deleted after close()")
+				assertEventuallyDeleted(path)
 			}
 		} finally {
 			leader.stop()
 			follower.stop()
-			schedulerDp.shutdown()
 		}
 	}
 
-	test("Inbound streamed batch violating follower AllocationLimits closes snapshot and batch staging files and tears down connection") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Inbound streamed batch violating follower AllocationLimits closes snapshot and batch staging files and tears down connection") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		val allocatedStagingFiles = new CopyOnWriteArrayList[Path]()
@@ -710,17 +713,15 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 			assertEquals(follower.receivedSnapshots.size(), 0, "Corrupted/over-limit batch must never reach Delegate.onInstallSnapshot")
 			assertEquals(allocatedStagingFiles.size(), 2)
 			for path <- allocatedStagingFiles.toArray(new Array[Path](0)) do {
-				assert(!Files.exists(path), s"Temporary staging file $path leaked on decode failure")
+				assertEventuallyDeleted(path)
 			}
 		} finally {
 			leader.stop()
 			follower.stop()
-			schedulerDp.shutdown()
 		}
 	}
 
-	test("Simultaneous bidirectional connection establishment preserves canonical PeerConnection state and completes all queued RPCs") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Simultaneous bidirectional connection establishment preserves canonical PeerConnection state and completes all queued RPCs") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 		val config = ClusterBridgeConfig(
 			sizeOfBuffersInRing = 128,
@@ -775,12 +776,10 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 		} finally {
 			nodeA.stop()
 			nodeB.stop()
-			schedulerDp.shutdown()
 		}
 	}
 
-	test("Measured envelope headroom forces large-metadata InstallSnapshot batches out-of-line instead of overflowing small control rings") {
-		val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
+	testWithSchedulingProvider("Measured envelope headroom forces large-metadata InstallSnapshot batches out-of-line instead of overflowing small control rings") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 
 		val allocatedStagingFiles = new CopyOnWriteArrayList[Path]()
@@ -814,7 +813,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 			// Construct SnapshotData with ~10 KiB of electorate metadata, leaving ~6 KiB in the 16 KiB ring.
 			// A 7 KiB record batch would have exceeded 16 KiB total under a static capacity/2 (8 KiB) headroom heuristic,
-			// but measured envelope sizing forces the batch out-of-line (tag 2) cleanly.
+			// but measured envelope sizing forces the batch out-of-line (IsolatedOutOfLineStream) cleanly.
 			val largeMembers = (1 to 100).map(i => f"peer-node-identifier-$i%03d-" + ("M" * 80)).toSet
 			val snapBytes = Array.tabulate[Byte](1024)(i => (i & 0xff).toByte)
 			val batchRecords: IArray[Record] = IArray(CommandRecord(term(2), "C" * (7 * 1024)))
@@ -845,12 +844,899 @@ class RecordBatchStreamingTest extends ScalaCheckSuite {
 
 			assertEquals(allocatedStagingFiles.size(), 2, "Expected both snapshot and out-of-line batch to be staged")
 			for path <- allocatedStagingFiles.toArray(new Array[Path](0)) do {
-				assert(!Files.exists(path), s"Temporary staging file $path leaked")
+				assertEventuallyDeleted(path)
 			}
 		} finally {
 			leader.stop()
 			follower.stop()
-			schedulerDp.shutdown()
+		}
+	}
+
+	//// 4. Iteration 1: Zero-Copy Trailing-Stream ByteSource Tests (IsolatedInlineSlice, IsolatedOutOfLineStream, Escaping & Cleanup) ////
+
+	private case class BinaryCommand(tag: String, payload: ByteSource, secondPayload: Option[ByteSource] = None)
+
+	private class BinaryBridgeHarnessNode(
+		val nodeId: String,
+		val schedulerDp: SchedulingDoerProvider,
+		val addressMap: ConcurrentHashMap[String, SocketAddress],
+		override val bridgeConfig: ClusterBridgeConfig,
+		val onClientCmdSerialize: BinaryCommand => Unit = _ => (),
+		val customDeserializer: Option[Deserializer[BinaryCommand]] = None
+	) extends Nio2ClusterBridgeCdm {
+		override type ParticipantId = String
+		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+		override type ClientId = String
+		override type ClientCommand = BinaryCommand
+		override type StateMachineResponse = String
+
+		override val sequencer: SchedulingDoer = schedulerDp.provide(s"bin-seq-$nodeId")
+
+		private val bsSerializer: Serializer[ByteSource] = summon
+		private val bsDeserializer: Deserializer[ByteSource] = summon
+
+		override given participantIdSerializer: Serializer[ParticipantId] = strSerializer
+		override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
+		override given clientCommandSerializer: Serializer[ClientCommand] = (cmd: BinaryCommand, writer: Serializer.Writer) => {
+			onClientCmdSerialize(cmd)
+			strSerializer.serialize(cmd.tag, writer)
+			writer.write(cmd.payload)(using bsSerializer, ValueOrReferenceTest.whenReference)
+			cmd.secondPayload match {
+				case None => writer.putBoolean(false)
+				case Some(extra) =>
+					writer.putBoolean(true)
+					writer.write(extra)(using bsSerializer, ValueOrReferenceTest.whenReference)
+			}
+		}
+		override given clientCommandDeserializer: Deserializer[ClientCommand] = customDeserializer.getOrElse {
+			(reader: Deserializer.Reader) => {
+				val tag = strDeserializer.deserialize(reader)
+				val payload = reader.read[ByteSource](using bsDeserializer, ValueOrReferenceTest.whenReference)
+				val second =
+					if reader.readBoolean() then Some(reader.read[ByteSource](using bsDeserializer, ValueOrReferenceTest.whenReference))
+					else None
+				BinaryCommand(tag, payload, second)
+			}
+		}
+		override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSerializer
+		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
+
+		override def contactAddressOf(id: ParticipantId): SocketAddress =
+			addressMap.getOrDefault(id, new InetSocketAddress("127.0.0.1", 0))
+
+		override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
+
+		val bridge: Nio2ClusterBridge = new Nio2ClusterBridge(nodeId)
+		val receivedAppendBatches: CopyOnWriteArrayList[(Long, Seq[Record])] = new CopyOnWriteArrayList()
+		val receivedSnapshots: CopyOnWriteArrayList[(Long, Array[Byte], Seq[Record])] = new CopyOnWriteArrayList()
+
+		private def readAndCloseSource(bs: ByteSource): Array[Byte] = {
+			val ch = bs.openChannel()
+			val arr = new Array[Byte](bs.size.toInt)
+			try {
+				val dst = ByteBuffer.wrap(arr)
+				while dst.hasRemaining && ch.read(dst) >= 0 do ()
+				arr
+			} finally {
+				ch.close()
+				bs.close()
+			}
+		}
+
+		object StubDelegate extends bridge.Delegate {
+			override def onHowAreYou(inquirerId: String, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
+				sequencer.Keeper(StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
+
+			override def onRequestBallot(inquirerId: String, inquirerInfo: StateInfo): sequencer.Capture[Ballot] =
+				sequencer.Keeper(Ballot(term(1), true, ER_CANDIDATE))
+
+			override def onAppendRecords(
+				inquirerId: String,
+				inquirerTerm: Term,
+				prevLogIndex: RecordIndex,
+				prevLogTerm: Term,
+				batch: IArray[Record],
+				leaderCommit: RecordIndex,
+				termAtLeaderCommit: Term
+			): sequencer.Capture[AppendResult] = {
+				receivedAppendBatches.add((prevLogIndex, batch.toSeq))
+				sequencer.Keeper(new AppendResult_Accepted(inquirerTerm, FOLLOWER))
+			}
+
+			override def onInstallSnapshot(
+				inquirerId: String,
+				inquirerTerm: Term,
+				snapshot: SnapshotData[String],
+				batch: IArray[Record],
+				leaderCommit: RecordIndex,
+				termAtLeaderCommit: Term
+			): sequencer.Capture[AppendResult] = {
+				val snapBytes = readAndCloseSource(snapshot.stateMachineSnapshot)
+				receivedSnapshots.add((snapshot.lastIncludedRecordIndex, snapBytes, batch.toSeq))
+				sequencer.Keeper(new AppendResult_Accepted(inquirerTerm, FOLLOWER))
+			}
+
+			override def onQuiescencePermitted(leaderId: String, indexOfGrantedSec: RecordIndex): Unit = ()
+			override def onCommandFromClient(command: BinaryCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] =
+				sequencer.Keeper(Processed(1L, s"ok:${command.tag}"))
+			override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[String]): sequencer.Capture[ElectorateChangeResponse[String]] =
+				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged)
+		}
+
+		def start(): Unit = {
+			bridge.setBound(StubDelegate)
+			bridge.start()
+			addressMap.put(nodeId, bridge.localAddress)
+		}
+
+		def startUnbound(): Unit = {
+			bridge.start()
+			addressMap.put(nodeId, bridge.localAddress)
+		}
+
+		def stop(): Unit = bridge.close()
+	}
+
+	private def drainAndVerifySource(source: ByteSource, expected: Array[Byte]): Unit = {
+		val ch = source.openChannel()
+		val dst = ByteBuffer.allocate(expected.length)
+		try {
+			while dst.hasRemaining && ch.read(dst) >= 0 do ()
+			assertEquals(ch.read(ByteBuffer.allocate(1)), -1)
+			assertEquals(dst.array().toSeq, expected.toSeq)
+		} finally {
+			ch.close()
+			source.close()
+		}
+	}
+
+	private final class TrackingSenderByteSource(delegate: ByteSource) extends ByteSource {
+		val openChannelCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+		val openAsyncReaderCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+		val transferToCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+		val closeCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+		override val size: Long = delegate.size
+		override def openChannel(): ReadableByteChannel = {
+			openChannelCalls.incrementAndGet()
+			delegate.openChannel()
+		}
+		override def transferTo(target: java.nio.channels.WritableByteChannel): Long = {
+			transferToCalls.incrementAndGet()
+			delegate.transferTo(target)
+		}
+		override def openAsyncReader(): ByteSource.AsyncReader = {
+			openAsyncReaderCalls.incrementAndGet()
+			delegate.openAsyncReader()
+		}
+		override def close(): Unit = {
+			closeCalls.incrementAndGet()
+			delegate.close()
+		}
+	}
+
+	testWithEachSchedulingProvider("Staged AppendRecords and InstallSnapshot (StagedOnSequencer & StagedOnCodecExecutor) stream 0-byte, heap-staged, and FileByteSource commands zero-copy across IsolatedInlineSlice and IsolatedOutOfLineStream") { providerFactory =>
+		val strategies = List(
+			("StagedOnSequencer-IsolatedInlineSlice", RecordBatchEncodingStrategy.StagedOnSequencer, RingLength(16)),
+			("StagedOnCodecExecutor-IsolatedInlineSlice", RecordBatchEncodingStrategy.StagedOnCodecExecutor, RingLength(16)),
+			("StagedOnSequencer-IsolatedOutOfLineStream", RecordBatchEncodingStrategy.StagedOnSequencer, RingLength(1)),
+			("StagedOnCodecExecutor-IsolatedOutOfLineStream", RecordBatchEncodingStrategy.StagedOnCodecExecutor, RingLength(1))
+		)
+
+		for (label, strategy, inlineThreshold) <- strategies do providerFactory.withProvider { schedulerDp =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val diskFile = Files.createTempFile("rbs-sender-", ".bin")
+			val diskBytes = Array.tabulate[Byte](320)(i => ((i * 13) & 0xff).toByte)
+			Files.write(diskFile, diskBytes)
+			val senderFileSource = new TrackingSenderByteSource(new FileByteSource(diskFile, size = diskBytes.length.toLong, deleteOnClose = true))
+			val smallBytes = "small-heap-payload-42".getBytes(StandardCharsets.UTF_8)
+			val allocatedDiskPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = new ByteSink.DefaultAllocator(inMemoryThreshold = 128)
+			val trackingAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => allocatedDiskPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+
+			val limits = AllocationLimits(maxByteSourceBytes = 400L)
+			val config = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				allocationLimits = limits,
+				recordBatchEncodingSelector = _ => strategy,
+				stagedBatchInlineThreshold = inlineThreshold,
+				inboundStagingAllocator = trackingAlloc
+			)
+			val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, config)
+			val follower = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, config)
+			leader.start()
+			follower.start()
+
+			try {
+				// Aggregate nested bytes (320 + 180 = 500) exceeds per-source maxByteSourceBytes (400), while each source <= 400
+				val extraHeapBytes = Array.tabulate[Byte](180)(i => ((i + 5) & 0xff).toByte)
+				val batch = IArray[Record](
+					CommandRecord(term(1), BinaryCommand("zero-" + ("Z" * 260), BufferByteSource(Array.emptyByteArray))),
+					CommandRecord(term(1), BinaryCommand("small", BufferByteSource(smallBytes), Some(BufferByteSource(extraHeapBytes)))),
+					CommandRecord(term(1), BinaryCommand("disk", senderFileSource))
+				)
+
+				val appendPromise = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(
+						res => appendPromise.success(res),
+						err => appendPromise.failure(err)
+					)
+				}
+				val appendRes = Await.result(appendPromise.future, 10.seconds)
+				assert(appendRes.isInstanceOf[AppendResult_Accepted], s"Expected AppendResult_Accepted in $label, got $appendRes")
+				assertEquals(senderFileSource.openChannelCalls.get(), 0, s"Sender staging must never call openChannel in $label")
+				assertEquals(senderFileSource.transferToCalls.get(), 0, s"Sender staging must never call transferTo in $label")
+				assertEquals(senderFileSource.openAsyncReaderCalls.get(), 1, s"Sender channel should be opened once via AsyncReader during socket transmission in $label")
+				assertEquals(senderFileSource.closeCalls.get(), 0, s"Bridge must not close caller-owned ByteSource in $label")
+
+				val (_, receivedRecords) = follower.receivedAppendBatches.get(0)
+				assertEquals(receivedRecords.length, 3)
+				val c0 = receivedRecords(0).asInstanceOf[CommandRecord[BinaryCommand]].command
+				val c1 = receivedRecords(1).asInstanceOf[CommandRecord[BinaryCommand]].command
+				val c2 = receivedRecords(2).asInstanceOf[CommandRecord[BinaryCommand]].command
+				assert(c0.payload.isInstanceOf[BufferByteSource])
+				drainAndVerifySource(c0.payload, Array.emptyByteArray)
+				assert(c1.payload.isInstanceOf[BufferByteSource])
+				drainAndVerifySource(c1.payload, smallBytes)
+				assert(c1.secondPayload.get.isInstanceOf[FileByteSource], s"180B payload > 128B threshold should disk-stage in $label")
+				drainAndVerifySource(c1.secondPayload.get, extraHeapBytes)
+				assert(c2.payload.isInstanceOf[FileByteSource], s"320B payload > 128B threshold should disk-stage in $label")
+				drainAndVerifySource(c2.payload, diskBytes)
+
+				for path <- allocatedDiskPaths.toArray(new Array[Path](0)) do {
+					assertEventuallyDeleted(path)
+				}
+			} finally {
+				senderFileSource.close()
+				leader.stop()
+				follower.stop()
+			}
+		}
+	}
+
+	testWithEachSchedulingProvider("Writer.write deduplication handles ByteSource size == 64 (0x40 back-reference header escaping) and size == 0 across IsolatedInlineSlice and IsolatedOutOfLineStream") { providerFactory =>
+		val sixtyFourBytes = Array.tabulate[Byte](64)(i => (i + 1).toByte)
+		for (label, threshold) <- List(("IsolatedInlineSlice", RingLength(16)), ("IsolatedOutOfLineStream", RingLength(1))) do providerFactory.withProvider { schedulerDp =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val config = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer,
+				stagedBatchInlineThreshold = threshold
+			)
+			val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, config)
+			val follower = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, config)
+			leader.start()
+			follower.start()
+
+			try {
+				val shared64 = new BufferByteSource(ByteBuffer.wrap(sixtyFourBytes))
+				val emptySrc = BufferByteSource(Array.emptyByteArray)
+				// Repeating shared64 tests Writer.write ref dedup + 0x40 leading-byte escaping; fresh64 tests distinct size == 64 without false back-ref
+				val fresh64 = new BufferByteSource(ByteBuffer.wrap(sixtyFourBytes))
+				val batch = IArray[Record](
+					CommandRecord(term(1), BinaryCommand("esc-a-" + ("E" * 260), shared64, Some(shared64))),
+					CommandRecord(term(1), BinaryCommand("esc-b", fresh64, Some(emptySrc)))
+				)
+				val p = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(
+						res => p.success(res),
+						err => p.failure(err)
+					)
+				}
+				assert(Await.result(p.future, 10.seconds).isInstanceOf[AppendResult_Accepted], s"Failed in $label")
+
+				val (_, recs) = follower.receivedAppendBatches.get(0)
+				val cmdA = recs(0).asInstanceOf[CommandRecord[BinaryCommand]].command
+				val cmdB = recs(1).asInstanceOf[CommandRecord[BinaryCommand]].command
+				drainAndVerifySource(cmdA.payload, sixtyFourBytes)
+				assertEquals(cmdA.secondPayload.get.size, 64L)
+				if cmdA.secondPayload.get ne cmdA.payload then drainAndVerifySource(cmdA.secondPayload.get, sixtyFourBytes)
+				drainAndVerifySource(cmdB.payload, sixtyFourBytes)
+				drainAndVerifySource(cmdB.secondPayload.get, Array.emptyByteArray)
+			} finally {
+				leader.stop()
+				follower.stop()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("Disconnect and re-encode/resend preserves caller-owned FileByteSource without closing it") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val senderFile = Files.createTempFile("rbs-resend-", ".bin")
+		val payloadBytes = "re-encode-on-reconnect-payload".getBytes(StandardCharsets.UTF_8)
+		Files.write(senderFile, payloadBytes)
+		val callerSource = new TrackingSenderByteSource(new FileByteSource(senderFile, size = payloadBytes.length.toLong, deleteOnClose = true))
+
+		val config = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 256,
+			maxRingLengthForTransmission = RingLength(16),
+			maxRingLengthForReception = RingLength(16),
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer,
+			stagedBatchInlineThreshold = RingLength(1)
+		)
+		val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, config)
+		val follower1 = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, config)
+		leader.start()
+		follower1.start()
+
+		try {
+			val batch = IArray[Record](CommandRecord(term(1), BinaryCommand("cmd-1-" + ("R" * 260), callerSource)))
+			val p1 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-node".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(
+					res => p1.success(res),
+					err => p1.failure(err)
+				)
+			}
+			assert(Await.result(p1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			drainAndVerifySource(follower1.receivedAppendBatches.get(0)._2.head.asInstanceOf[CommandRecord[BinaryCommand]].command.payload, payloadBytes)
+
+			// Tear down first follower connection and replace it with a fresh follower at a new address
+			follower1.stop()
+			val follower2 = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, config)
+			follower2.start()
+			try {
+				assertEquals(callerSource.closeCalls.get(), 0)
+				val p2 = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".appendRecords(term(1), 1L, term(1), batch, 1L, term(1)).andThen(
+						res => p2.success(res),
+						err => p2.failure(err)
+					)
+				}
+				assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+				assertEquals(callerSource.closeCalls.get(), 0)
+				assertEquals(callerSource.openAsyncReaderCalls.get(), 2)
+				drainAndVerifySource(follower2.receivedAppendBatches.get(0)._2.head.asInstanceOf[CommandRecord[BinaryCommand]].command.payload, payloadBytes)
+			} finally {
+				follower2.stop()
+			}
+		} finally {
+			callerSource.close()
+			leader.stop()
+		}
+	}
+
+	testWithEachSchedulingProvider("Inbound decode failure and unbound delegate deterministically clean up all staged skeleton, nested ByteSource, and snapshot temp files") { providerFactory =>
+		def runCleanupScenario(unbindDelegate: Boolean, injectDecodeFailure: Boolean): Unit = providerFactory.withProvider { schedulerDp =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val stagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = new ByteSink.DefaultAllocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => stagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val failingDeserializer: Option[Deserializer[BinaryCommand]] =
+				if injectDecodeFailure then Some(_ => throw new Deserializer.DeserializationException(0, "injected command decode failure"))
+				else None
+
+			val leaderConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer,
+				stagedBatchInlineThreshold = RingLength(1)
+			)
+			val followerConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer,
+				stagedBatchInlineThreshold = RingLength(1),
+				inboundStagingAllocator = trackAlloc
+			)
+			val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, leaderConfig)
+			val follower = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, followerConfig, customDeserializer = failingDeserializer)
+			leader.start()
+			if unbindDelegate then follower.startUnbound() else follower.start()
+
+			val snapDisk = Files.createTempFile("rbs-cleanup-snap-", ".bin")
+			Files.write(snapDisk, Array.fill[Byte](200)(7: Byte))
+			val cmdDisk = Files.createTempFile("rbs-cleanup-cmd-", ".bin")
+			Files.write(cmdDisk, Array.fill[Byte](200)(9: Byte))
+			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
+			val cmdSource = new FileByteSource(cmdDisk, size = 200L, deleteOnClose = true)
+
+			try {
+				val snap = SnapshotData[String](10L, term(1), SoleElectorateChange[String](term(1), "req", term(1), Set("leader-node"), Set("leader-node", "follower-node")), 9L, snapSource)
+				val batch = IArray[Record](CommandRecord(term(1), BinaryCommand("cleanup-" + ("C" * 260), cmdSource)))
+				val snapResPromise = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".installSnapshot(term(1), snap, batch, 10L, term(1)).andThen(
+						res => snapResPromise.trySuccess(res),
+						err => snapResPromise.tryFailure(err)
+					)
+				}
+				// Wait briefly until staged files have been allocated & pre-adoption cleanup runs
+				val deadline = System.currentTimeMillis() + 5000L
+				while stagedPaths.size() < 3 && System.currentTimeMillis() < deadline do Thread.sleep(10)
+				assert(stagedPaths.size() >= 3, s"Expected snapshot + skeleton + nested command file sinks, got ${stagedPaths.size()}")
+
+				// Wait for the inbound handler/failure response to settle and clean up staging files
+				val cleanupDeadline = System.currentTimeMillis() + 5000L
+				while stagedPaths.toArray(new Array[Path](0)).exists(Files.exists(_)) && System.currentTimeMillis() < cleanupDeadline do {
+					Thread.sleep(20)
+				}
+				for p <- stagedPaths.toArray(new Array[Path](0)) do {
+					assert(!Files.exists(p), s"Inbound staging file $p was not deleted (unbindDelegate=$unbindDelegate, injectDecodeFailure=$injectDecodeFailure)")
+				}
+			} finally {
+				snapSource.close()
+				cmdSource.close()
+				leader.stop()
+				follower.stop()
+			}
+		}
+
+		runCleanupScenario(unbindDelegate = false, injectDecodeFailure = true)
+		runCleanupScenario(unbindDelegate = true, injectDecodeFailure = false)
+	}
+
+	//// 5. Iteration 2: Leader Broadcast Per-Record Pre-Encoded Reuse & Cache Bounds Tests ////
+
+	testWithSchedulingProvider("Overlapping unaligned follower suffixes reuse cached EncodedRecord instances across followers without re-serializing shared records") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val serializeCounts = new ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicInteger]()
+		val onCmdSerialize: BinaryCommand => Unit = cmd =>
+			serializeCounts.computeIfAbsent(cmd.tag, _ => new java.util.concurrent.atomic.AtomicInteger(0)).incrementAndGet()
+
+		val leaderConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer
+		)
+		val followerConfig = ClusterBridgeConfig(sizeOfBuffersInRing = 8192)
+		val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, leaderConfig, onClientCmdSerialize = onCmdSerialize)
+		val follower1 = new BinaryBridgeHarnessNode("follower-1", schedulerDp, addressMap, followerConfig)
+		val follower2 = new BinaryBridgeHarnessNode("follower-2", schedulerDp, addressMap, followerConfig)
+		leader.start()
+		follower1.start()
+		follower2.start()
+
+		try {
+			val records = IArray.tabulate(9)(i => CommandRecord(term(1), BinaryCommand(s"rec-${i + 1}", BufferByteSource(Array.fill[Byte](64)((i + 1).toByte)))))
+			val suffix1 = records.slice(0, 6) // [R1..R6]
+			val suffix2 = records.slice(3, 9) // [R4..R9]
+
+			val p1 = Promise[AppendResult]()
+			val p2 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-1".appendRecords(term(1), 0L, term(0), suffix1, 0L, term(0)).andThen(p1.success, p1.failure)
+				"follower-2".appendRecords(term(1), 3L, term(1), suffix2, 3L, term(1)).andThen(p2.success, p2.failure)
+			}
+			assert(Await.result(p1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+
+			for i <- 1 to 9 do {
+				assertEquals(serializeCounts.get(s"rec-$i").get(), 1, s"Record rec-$i should be serialized exactly once across overlapping suffixes")
+			}
+			assertEquals(follower1.receivedAppendBatches.get(0)._2.length, 6)
+			assertEquals(follower2.receivedAppendBatches.get(0)._2.length, 6)
+			for r <- follower1.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+			for r <- follower2.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+		} finally {
+			leader.stop()
+			follower1.stop()
+			follower2.stop()
+		}
+	}
+
+	testWithSchedulingProvider("Simultaneous StagedOnCodecExecutor broadcasts coalesce via InFlight without redundant serialization") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val serializeCounts = new ConcurrentHashMap[String, java.util.concurrent.atomic.AtomicInteger]()
+		val firstEntered = new CountDownLatch(1)
+		val releaseWorker = new CountDownLatch(1)
+
+		val gatedPool = Executors.newFixedThreadPool(2)
+		val gatedConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor
+		)
+		val followerConfig = ClusterBridgeConfig(sizeOfBuffersInRing = 8192)
+
+		val leader = new BinaryBridgeHarnessNode(
+			"leader-node",
+			schedulerDp,
+			addressMap,
+			gatedConfig,
+			onClientCmdSerialize = cmd => {
+				serializeCounts.computeIfAbsent(cmd.tag, _ => new java.util.concurrent.atomic.AtomicInteger(0)).incrementAndGet()
+				if cmd.tag == "shared-2" then {
+					firstEntered.countDown()
+					releaseWorker.await(5, TimeUnit.SECONDS)
+				}
+			}
+		) {
+			override protected def newBatchCodecExecutor(participantId: String): ExecutorService = gatedPool
+		}
+		val follower1 = new BinaryBridgeHarnessNode("follower-1", schedulerDp, addressMap, followerConfig)
+		val follower2 = new BinaryBridgeHarnessNode("follower-2", schedulerDp, addressMap, followerConfig)
+		leader.start()
+		follower1.start()
+		follower2.start()
+
+		try {
+			val r1 = CommandRecord(term(1), BinaryCommand("shared-1", BufferByteSource(Array[Byte](1, 2))))
+			val r2 = CommandRecord(term(1), BinaryCommand("shared-2", BufferByteSource(Array[Byte](3, 4))))
+			val r3 = CommandRecord(term(1), BinaryCommand("shared-3", BufferByteSource(Array[Byte](5, 6))))
+			val r4 = CommandRecord(term(1), BinaryCommand("shared-4", BufferByteSource(Array[Byte](7, 8))))
+
+			val p1 = Promise[AppendResult]()
+			val p2 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-1".appendRecords(term(1), 0L, term(0), IArray(r1, r2, r3), 0L, term(0)).andThen(p1.success, p1.failure)
+			}
+			assert(firstEntered.await(5, TimeUnit.SECONDS), "Follower-1 async worker should enter serialization of shared-2")
+
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-2".appendRecords(term(1), 1L, term(1), IArray(r2, r3, r4), 1L, term(1)).andThen(p2.success, p2.failure)
+			}
+			// Give sequencer a moment to enqueue follower-2 onto shared InFlight entries, then release worker
+			Thread.sleep(30)
+			releaseWorker.countDown()
+
+			assert(Await.result(p1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+
+			for i <- 1 to 4 do {
+				assertEquals(serializeCounts.get(s"shared-$i").get(), 1, s"Record shared-$i should be serialized once via InFlight coalescing")
+			}
+			for r <- follower1.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+			for r <- follower2.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+		} finally {
+			releaseWorker.countDown()
+			leader.stop()
+			follower1.stop()
+			follower2.stop()
+			gatedPool.shutdownNow()
+		}
+	}
+
+	testWithSchedulingProvider("Originating follower abandonment does not stall second follower awaiting shared InFlight records") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val enteredR1 = new CountDownLatch(1)
+		val releaseR1 = new CountDownLatch(1)
+
+		val executor = Executors.newFixedThreadPool(2)
+		val leaderConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			fastRpcTimeout = 400L,
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor
+		)
+		val leader = new BinaryBridgeHarnessNode(
+			"leader-node",
+			schedulerDp,
+			addressMap,
+			leaderConfig,
+			onClientCmdSerialize = cmd => {
+				if cmd.tag == "abandon-r1" then {
+					enteredR1.countDown()
+					releaseR1.await(5, TimeUnit.SECONDS)
+				}
+			}
+		) {
+			override protected def newBatchCodecExecutor(participantId: String): ExecutorService = executor
+		}
+		val follower1 = new BinaryBridgeHarnessNode("follower-1", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 8192))
+		val follower2 = new BinaryBridgeHarnessNode("follower-2", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 8192))
+		leader.start()
+		follower1.start()
+		follower2.start()
+
+		try {
+			val r1 = CommandRecord(term(1), BinaryCommand("abandon-r1", BufferByteSource(Array[Byte](10, 20))))
+			val r2 = CommandRecord(term(1), BinaryCommand("abandon-r2", BufferByteSource(Array[Byte](30, 40))))
+
+			val p1 = Promise[AppendResult]()
+			val p2 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-1".appendRecords(term(1), 0L, term(0), IArray(r1, r2), 0L, term(0)).andThen(p1.trySuccess, p1.tryFailure)
+			}
+			assert(enteredR1.await(5, TimeUnit.SECONDS))
+
+			// Enqueue follower-2 on the shared InFlight entries, then disconnect/stop follower-1 & let follower-1's RPC time out (abandoning slot)
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-2".appendRecords(term(1), 0L, term(0), IArray(r1, r2), 0L, term(0)).andThen(p2.trySuccess, p2.tryFailure)
+			}
+			follower1.stop()
+			// Wait past fastRpcTimeout so follower-1's outbound slot is marked abandoned before R1 finishes encoding
+			intercept[Throwable] {
+				Await.result(p1.future, 3.seconds)
+			}
+			releaseR1.countDown()
+
+			assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assertEquals(follower2.receivedAppendBatches.get(0)._2.length, 2)
+			for r <- follower2.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+		} finally {
+			releaseR1.countDown()
+			leader.stop()
+			follower1.stop()
+			follower2.stop()
+			executor.shutdownNow()
+		}
+	}
+
+	testWithSchedulingProvider("Same cached EncodedRecords place IsolatedInlineSlice (EncodedInline) for large-ring peer and IsolatedOutOfLineStream (EncodedOutOfLine) for small-ring peer with FileByteSources") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val serializeCounts = new java.util.concurrent.atomic.AtomicInteger(0)
+
+		val leaderConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			maxRingLengthForTransmission = RingLength(16),
+			stagedBatchInlineThreshold = RingLength(4),
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer
+		)
+		// Large receiver accepts IsolatedInlineSlice inline (16 * 8 KiB)
+		val inlineFollowerConfig = ClusterBridgeConfig(sizeOfBuffersInRing = 8192, maxRingLengthForReception = RingLength(16))
+		// Small receiver advertises ~400B max inbound control package, forcing a ~700B skeleton batch onto IsolatedOutOfLineStream (EncodedOutOfLine)
+		val outOfLineFollowerConfig = ClusterBridgeConfig(sizeOfBuffersInRing = 256, maxRingLengthForReception = RingLength(2))
+
+		val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, leaderConfig, onClientCmdSerialize = _ => serializeCounts.incrementAndGet())
+		val inlineFollower = new BinaryBridgeHarnessNode("follower-inline", schedulerDp, addressMap, inlineFollowerConfig)
+		val oolFollower = new BinaryBridgeHarnessNode("follower-ool", schedulerDp, addressMap, outOfLineFollowerConfig)
+		leader.start()
+		inlineFollower.start()
+		oolFollower.start()
+
+		val tempFile = Files.createTempFile("rbs-hetero-", ".bin")
+		val fileBytes = Array.tabulate[Byte](512)(i => ((i * 7) & 0xff).toByte)
+		Files.write(tempFile, fileBytes)
+		val trackedSource = new TrackingSenderByteSource(new FileByteSource(tempFile, size = fileBytes.length.toLong, deleteOnClose = true))
+
+		try {
+			val rec = CommandRecord(term(1), BinaryCommand("hetero-" + ("H" * 700), trackedSource))
+			val batch = IArray[Record](rec)
+
+			val p1 = Promise[AppendResult]()
+			val p2 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-inline".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(p1.success, p1.failure)
+				"follower-ool".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(p2.success, p2.failure)
+			}
+			assert(Await.result(p1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+
+			assertEquals(serializeCounts.get(), 1, "Record should be encoded once and placed into both IsolatedInlineSlice and IsolatedOutOfLineStream")
+			assertEquals(trackedSource.openChannelCalls.get(), 0)
+			assertEquals(trackedSource.transferToCalls.get(), 0)
+			assertEquals(trackedSource.openAsyncReaderCalls.get(), 2, "Nested FileByteSource must be streamed once per peer socket")
+			assertEquals(trackedSource.closeCalls.get(), 0)
+
+			drainAndVerifySource(inlineFollower.receivedAppendBatches.get(0)._2.head.asInstanceOf[CommandRecord[BinaryCommand]].command.payload, fileBytes)
+			drainAndVerifySource(oolFollower.receivedAppendBatches.get(0)._2.head.asInstanceOf[CommandRecord[BinaryCommand]].command.payload, fileBytes)
+		} finally {
+			trackedSource.close()
+			leader.stop()
+			inlineFollower.stop()
+			oolFollower.stop()
+		}
+	}
+
+	testWithSchedulingProvider("InstallSnapshot tail batch reuses per-record cache across StagedOnSequencer and StagedOnCodecExecutor") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val serializeCounts = new java.util.concurrent.atomic.AtomicInteger(0)
+		val strategyRef = new java.util.concurrent.atomic.AtomicReference(RecordBatchEncodingStrategy.StagedOnSequencer)
+
+		val leaderConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			recordBatchEncodingSelector = _ => strategyRef.get()
+		)
+		val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, leaderConfig, onClientCmdSerialize = _ => serializeCounts.incrementAndGet())
+		val f1 = new BinaryBridgeHarnessNode("follower-1", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 8192))
+		val f2 = new BinaryBridgeHarnessNode("follower-2", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 8192))
+		leader.start()
+		f1.start()
+		f2.start()
+
+		try {
+			val r1 = CommandRecord(term(1), BinaryCommand("snap-tail-1", BufferByteSource("tail-a".getBytes(StandardCharsets.UTF_8))))
+			val r2 = CommandRecord(term(1), BinaryCommand("snap-tail-2", BufferByteSource("tail-b".getBytes(StandardCharsets.UTF_8))))
+			val batch = IArray[Record](r1, r2)
+
+			val p1 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-1".appendRecords(term(1), 0L, term(0), batch, 0L, term(0)).andThen(p1.success, p1.failure)
+			}
+			assert(Await.result(p1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assertEquals(serializeCounts.get(), 2)
+
+			strategyRef.set(RecordBatchEncodingStrategy.StagedOnCodecExecutor)
+			val snapData = SnapshotData[String](
+				lastIncludedRecordIndex = 5L,
+				lastIncludedRecordTerm = term(1),
+				latestElectorateChange = SoleElectorateChange[String](term(1), "ec", term(1), Set("leader-node"), Set("leader-node", "follower-2")),
+				latestElectorateChangeIndex = 4L,
+				stateMachineSnapshot = BufferByteSource("snap-state".getBytes(StandardCharsets.UTF_8))
+			)
+			val p2 = Promise[AppendResult]()
+			leader.sequencer.run {
+				import leader.bridge.*
+				"follower-2".installSnapshot(term(1), snapData, batch, 5L, term(1)).andThen(p2.success, p2.failure)
+			}
+			assert(Await.result(p2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			assertEquals(serializeCounts.get(), 2, "StagedOnCodecExecutor InstallSnapshot tail batch must reuse StagedOnSequencer cache entries")
+
+			for r <- f1.receivedAppendBatches.get(0)._2 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+			for r <- f2.receivedSnapshots.get(0)._3 do r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+		} finally {
+			leader.stop()
+			f1.stop()
+			f2.stop()
+		}
+	}
+
+	test("Per-record scoping preserves intra-record reference deduplication while isolating consecutive records across IsolatedInlineSlice and IsolatedOutOfLineStream") {
+		val p1 = new String("node-alpha")
+		val p2 = new String("node-beta")
+		// Within rec1: p1 appears in both previousConfig and newConfig (intra-record deduplication applies).
+		// Across rec1 -> rec2: p1 and p2 appear again in rec2 (must NOT resolve from rec1's deduplication table).
+		val rec1 = JointElectorateChange[String](term(2), "ec-1", Set(p1), Set(p1, p2))
+		val rec2 = SoleElectorateChange[String](term(2), "ec-2", term(1), Set(p1, p2), Set(p2))
+		val records = IArray[Record](rec1, rec2)
+
+		val single1 = RecordBatchCodec.encodeRecord(rec1, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+		val single2 = RecordBatchCodec.encodeRecord(rec2, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+		val assembled = RecordBatchCodec.assemble(IArray(single1, single2), ProtocolVersion(1), AllocationLimits.Default)
+
+		// Check intra-record deduplication: encoding single1 with a fresh vs unique participant pair confirms reference reuse inside rec1
+		val rec1Distinct = JointElectorateChange[String](term(2), "ec-1", Set(new String("node-alpha")), Set(new String("node-alpha-2"), new String("node-beta")))
+		val distinctSize = RecordBatchCodec.encodeRecord(rec1Distinct, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer).byteLength
+		assert(single1.byteLength < distinctSize, s"Expected intra-record deduplication inside rec1 (${single1.byteLength} < $distinctSize)")
+
+		// Verify IsolatedOutOfLineStream decodePerRecordScoped isolation
+		val decodedOol = RecordBatchCodec.decodeOutOfLine(assembled.toByteSource, assembled.nestedByteSources, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordDeserializer)
+		assertEquals(decodedOol.toSeq, records.toSeq)
+		val oolRec1 = decodedOol(0).asInstanceOf[JointElectorateChange[String]]
+		assert(oolRec1.oldParticipants.head.eq(oolRec1.newParticipants.find(_ == "node-alpha").get), "Intra-record deduplication should preserve identity within rec1")
+		val oolRec2 = decodedOol(1).asInstanceOf[SoleElectorateChange[String]]
+		assert(oolRec1.newParticipants.find(_ == "node-beta").get.ne(oolRec2.oldParticipants.find(_ == "node-beta").get), "Inter-record boundary must reset deduplication table")
+
+		// Verify IsolatedInlineSlice (EncodedInline via NestedScopeReader + ClusterWireProtocol) isolation
+		val writer = new ChunkedHeapWriter(ProtocolVersion(1))
+		clusterWireMessageSerializer.serialize(
+			AppendRecords(CorrelationId(1.toShort), term(2), 0L, term(1), RecordBatch.EncodedInline(assembled), 0L, term(1)),
+			writer
+		)
+		val wirePayload = writer.finish()
+		val ch = new ChunkedBufferByteSource(wirePayload.chunks, wirePayload.byteLength).openChannel()
+		val reader = new ReadableChannelReader(ch, wirePayload.byteLength, ProtocolVersion(1), nestedByteSources = wirePayload.nestedByteSources)
+		val decodedInlineMsg = clusterWireMessageDeserializer.deserialize(reader).asInstanceOf[AppendRecords]
+		reader.requireFullyConsumed()
+		ch.close()
+		val inlineRecs = decodedInlineMsg.batch match {
+			case RecordBatch.Records(recs) => recs
+			case other => fail(s"Expected RecordBatch.Records but got $other")
+		}
+		assertEquals(inlineRecs.toSeq, records.toSeq)
+		val inRec1 = inlineRecs(0).asInstanceOf[JointElectorateChange[String]]
+		assert(inRec1.oldParticipants.head.eq(inRec1.newParticipants.find(_ == "node-alpha").get))
+		val inRec2 = inlineRecs(1).asInstanceOf[SoleElectorateChange[String]]
+		assert(inRec1.newParticipants.find(_ == "node-beta").get.ne(inRec2.oldParticipants.find(_ == "node-beta").get))
+	}
+
+	test("EncodedRecordCache enforces LRU eviction, oversized bypass, failure non-caching, and weak-key GC reclamation") {
+		val r1 = CommandRecord(term(1), "small-1-" + ("A" * 100))
+		val r2 = CommandRecord(term(1), "small-2-" + ("B" * 100))
+		val r3 = CommandRecord(term(1), "small-3-" + ("C" * 100))
+		val rBig = CommandRecord(term(1), "oversized-" + ("Z" * 500))
+
+		val e1 = RecordBatchCodec.encodeRecord(r1, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+		val e2 = RecordBatchCodec.encodeRecord(r2, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+		val e3 = RecordBatchCodec.encodeRecord(r3, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+		val eBig = RecordBatchCodec.encodeRecord(rBig, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+
+		// Budget holds 2 small records (each ~115B) cleanly, evicting the 3rd, while rejecting rBig (> max)
+		val budget = e1.byteLength + e2.byteLength + 10L
+		assert(eBig.byteLength > budget)
+		val cache = new EncodedRecordCache(maxSkeletonBytes = budget)
+		cache.putReadyOrCompleteInFlight(r1, ProtocolVersion(1), e1)
+		cache.putReadyOrCompleteInFlight(r2, ProtocolVersion(1), e2)
+		assertEquals(cache.readyEntryCount, 2)
+		assertEquals(cache.currentSkeletonBytes, e1.byteLength + e2.byteLength)
+
+		// Access r1 to make r2 the LRU entry, then insert r3 -> r2 should be evicted while r1 and r3 remain
+		assert(cache.lookupReady(r1, ProtocolVersion(1)) == e1)
+		cache.putReadyOrCompleteInFlight(r3, ProtocolVersion(1), e3)
+		assertEquals(cache.readyEntryCount, 2)
+		assert(cache.lookupReady(r2, ProtocolVersion(1)) == null, "LRU entry r2 should have been evicted")
+		assert(cache.lookupReady(r1, ProtocolVersion(1)) == e1, "MRU entry r1 should be retained")
+		assert(cache.lookupReady(r3, ProtocolVersion(1)) == e3)
+
+		// Oversized record bypasses cache without evicting existing entries
+		cache.putReadyOrCompleteInFlight(rBig, ProtocolVersion(1), eBig)
+		assertEquals(cache.readyEntryCount, 2)
+		assert(cache.lookupReady(rBig, ProtocolVersion(1)) == null)
+		assert(cache.lookupReady(r1, ProtocolVersion(1)) == e1)
+
+		// Failure non-caching removes InFlight and permits subsequent retry
+		val rFail = CommandRecord(term(1), "failing-rec")
+		val miss = cache.lookupOrRegister(rFail, ProtocolVersion(1)).asInstanceOf[EncodedRecordCache.LookupResult.RegisteredMiss]
+		var waiterSawFailure = false
+		miss.entry.addWaiter(t => waiterSawFailure = t.isFailure)
+		cache.completeInFlight(miss.entry, scala.util.Failure(new RuntimeException("boom")))
+		assert(waiterSawFailure)
+		assert(cache.lookupReady(rFail, ProtocolVersion(1)) == null)
+		assert(cache.lookupOrRegister(rFail, ProtocolVersion(1)).isInstanceOf[EncodedRecordCache.LookupResult.RegisteredMiss])
+
+		// Weak-key GC reclamation reclaims skeleton bytes when record becomes unreachable
+		val weakCache = new EncodedRecordCache(1024L * 1024L)
+		def insertEphemeral(): Unit = {
+			val ephem = CommandRecord(term(1), "ephemeral-" + ("W" * 120))
+			val encEphem = RecordBatchCodec.encodeRecord(ephem, ProtocolVersion(1), AllocationLimits.Default)(using wireRecordSerializer)
+			weakCache.putReadyOrCompleteInFlight(ephem, ProtocolVersion(1), encEphem)
+			assertEquals(weakCache.readyEntryCount, 1)
+		}
+		insertEphemeral()
+		var attempts = 0
+		while weakCache.readyEntryCount > 0 && attempts < 60 do {
+			System.gc()
+			System.runFinalization()
+			Thread.sleep(25)
+			attempts += 1
+		}
+		assertEquals(weakCache.readyEntryCount, 0, "GC'd ephemeral record key should be reclaimed via ReferenceQueue")
+		assertEquals(weakCache.currentSkeletonBytes, 0L)
+	}
+
+	testWithSchedulingProvider("EncodedRecordCache 0L disablement bypasses caching end-to-end through Nio2ClusterBridge") { schedulerDp =>
+		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+		val zeroCacheSerializeCount = new java.util.concurrent.atomic.AtomicInteger(0)
+		val zeroConfig = ClusterBridgeConfig(
+			sizeOfBuffersInRing = 8192,
+			encodedRecordCacheMaxBytes = 0L,
+			recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnSequencer
+		)
+		val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, zeroConfig, onClientCmdSerialize = _ => zeroCacheSerializeCount.incrementAndGet())
+		val follower = new BinaryBridgeHarnessNode("follower-1", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 8192))
+		leader.start()
+		follower.start()
+		try {
+			val rec = CommandRecord(term(1), BinaryCommand("no-cache", BufferByteSource(Array[Byte](1, 2, 3))))
+			val batch = IArray[Record](rec)
+			for i <- 0 to 1 do {
+				val p = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-1".appendRecords(term(1), i.toLong, if i == 0 then term(0) else term(1), batch, 0L, term(0)).andThen(p.success, p.failure)
+				}
+				assert(Await.result(p.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+			}
+			assertEquals(zeroCacheSerializeCount.get(), 2, "0L encodedRecordCacheMaxBytes must disable caching cleanly")
+			assertEquals(leader.bridge.encodedRecordCache.readyEntryCount, 0)
+			for idx <- 0 until follower.receivedAppendBatches.size(); r <- follower.receivedAppendBatches.get(idx)._2 do {
+				r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
+			}
+		} finally {
+			leader.stop()
+			follower.stop()
 		}
 	}
 }

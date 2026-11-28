@@ -6,10 +6,9 @@ import java.nio.channels.{ClosedChannelException, CompletionHandler, ReadableByt
 /** An immutable, in-memory [[ByteSource]] implementation backed by a sequence of heap or direct [[ByteBuffer]] chunks.
  * Multi-session extraction independence is achieved by duplicating the underlying chunk buffers on each session creation, preserving independent cursors across concurrent readers and allowing total stream sizes exceeding [[Int.MaxValue]] bytes.
  * @param chunks the immutable sequence of buffers containing the source bytes between each buffer's current position and limit.
- * @param totalSize the exact total byte count across all [[chunks]].*/
-final class ChunkedBufferByteSource(val chunks: IArray[ByteBuffer], val totalSize: Long) extends ByteSource {
-
-	override def size: Long = totalSize
+ * @param size the exact total byte count across all [[chunks]]. */
+final class ChunkedBufferByteSource(val chunks: IArray[ByteBuffer], override val size: Long) extends ByteSource {
+	require(size >= 0L, s"ChunkedBufferByteSource size must be non-negative, got $size")
 
 	override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
 		private val duplicatedChunks: Array[ByteBuffer] = Array.tabulate(chunks.length)(index => chunks(index).duplicate())

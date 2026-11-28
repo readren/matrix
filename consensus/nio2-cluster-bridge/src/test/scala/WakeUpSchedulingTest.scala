@@ -6,27 +6,25 @@ import readren.consensus.protocol.*
 import readren.nexus.cluster.serialization.CommonSerializers
 import readren.nexus.cluster.serialization.CommonSerializers.given
 import readren.sequencer.SchedulingDoer
-import readren.sequencer.providers.CooperativeThreadDrivenSchedulerDp
 
 import java.net.{InetSocketAddress, SocketAddress}
 import java.util.Comparator
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.reflect.ClassTag
 
-class WakeUpSchedulingTest extends FunSuite {
+class WakeUpSchedulingTest extends FunSuite with SchedulingDoerProviderSuiteSupport {
 
-	val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
 	private val strSer: readren.nexus.cluster.serialization.Serializer[String] = summon
 	private val strDeser: readren.nexus.cluster.serialization.Deserializer[String] = summon
 
-	object SdmInstance extends Nio2ClusterBridgeCdm {
+	private class TestSdm(schedulingDoerProvider: SchedulingDoerProvider) extends Nio2ClusterBridgeCdm {
 		override type ParticipantId = String
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = String
 		override type StateMachineResponse = String
 
-		override val sequencer: SchedulingDoer = schedulerDp.provide("test-sequencer")
+		override val sequencer: SchedulingDoer = schedulingDoerProvider.provide("test-sequencer")
 
 		override given participantIdSerializer: readren.nexus.cluster.serialization.Serializer[ParticipantId] = strSer
 		override given participantIdDeserializer: readren.nexus.cluster.serialization.Deserializer[ParticipantId] = strDeser
@@ -44,38 +42,48 @@ class WakeUpSchedulingTest extends FunSuite {
 		)
 	}
 
-	test("requestWakeUp triggers callback within sequencer after configured delay") {
-		val bridge = new SdmInstance.Nio2ClusterBridge("node-1")
-		val latch = new CountDownLatch(1)
-		var executedInSequence = false
+	testWithSchedulingProvider("requestWakeUp triggers callback within sequencer after configured delay") { schedulingDoerProvider =>
+		val sdm = new TestSdm(schedulingDoerProvider)
+		val bridge = new sdm.Nio2ClusterBridge("node-1")
+		try {
+			val latch = new CountDownLatch(1)
+			var executedInSequence = false
 
-		SdmInstance.sequencer.run {
-			bridge.requestWakeUp(WakeUpReason.ReplicationLoopRetry, 0, () => {
-				executedInSequence = SdmInstance.sequencer.isInSequence
-				latch.countDown()
-			})
+			sdm.sequencer.run {
+				bridge.requestWakeUp(WakeUpReason.ReplicationLoopRetry, 0, () => {
+					executedInSequence = sdm.sequencer.isInSequence
+					latch.countDown()
+				})
+			}
+
+			val triggered = latch.await(2, TimeUnit.SECONDS)
+			assert(triggered, "Wake-up callback was not triggered within timeout")
+			assert(executedInSequence, "Wake-up callback was not executed within sequencer thread")
+		} finally {
+			bridge.close()
 		}
-
-		val triggered = latch.await(2, TimeUnit.SECONDS)
-		assert(triggered, "Wake-up callback was not triggered within timeout")
-		assert(executedInSequence, "Wake-up callback was not executed within sequencer thread")
 	}
 
-	test("requestWakeUp token cancels pending callback") {
-		val bridge = new SdmInstance.Nio2ClusterBridge("node-1")
-		val latch = new CountDownLatch(1)
-		var wasExecuted = false
+	testWithSchedulingProvider("requestWakeUp token cancels pending callback") { schedulingDoerProvider =>
+		val sdm = new TestSdm(schedulingDoerProvider)
+		val bridge = new sdm.Nio2ClusterBridge("node-1")
+		try {
+			val latch = new CountDownLatch(1)
+			var wasExecuted = false
 
-		SdmInstance.sequencer.run {
-			val token = bridge.requestWakeUp(WakeUpReason.UnreachableFollowersRetry, 0, () => {
-				wasExecuted = true
-				latch.countDown()
-			})
-			token.cancel()
+			sdm.sequencer.run {
+				val token = bridge.requestWakeUp(WakeUpReason.UnreachableFollowersRetry, 0, () => {
+					wasExecuted = true
+					latch.countDown()
+				})
+				token.cancel()
+			}
+
+			val triggered = latch.await(500, TimeUnit.MILLISECONDS)
+			assert(!triggered, "Cancelled wake-up callback should not have been triggered")
+			assert(!wasExecuted, "wasExecuted should remain false after token cancellation")
+		} finally {
+			bridge.close()
 		}
-
-		val triggered = latch.await(500, TimeUnit.MILLISECONDS)
-		assert(!triggered, "Cancelled wake-up callback should not have been triggered")
-		assert(!wasExecuted, "wasExecuted should remain false after token cancellation")
 	}
 }

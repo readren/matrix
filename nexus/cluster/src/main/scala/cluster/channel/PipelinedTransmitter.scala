@@ -4,16 +4,16 @@ package cluster.channel
 import cluster.channel.PipelinedTransmitter.*
 import cluster.misc.{DualEndedCircularStorage, RingLength, VLQ}
 import cluster.serialization.Serializer.{SerializationException, Writer}
-import cluster.serialization.{ProtocolVersion, RecyclableIdentityIntMap, Serializer}
+import cluster.serialization.{ByteSourceWriter, InlineStagedByteSourceWriter, ProtocolVersion, RecyclableIdentityIntMap, Serializer}
 
-import readren.common.ByteSource
+import readren.common.{ByteSource, Maybe}
 
 import java.lang.invoke.VarHandle
 import java.nio.ByteBuffer
 import java.nio.channels.{AsynchronousSocketChannel, CompletionHandler}
 import java.util as util
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
-import java.util.concurrent.{ConcurrentLinkedQueue, RejectedExecutionException, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, Executor, RejectedExecutionException, TimeUnit}
 import scala.util.control.NonFatal
 
 /** Companion object of [[PipelinedTransmitter]] exporting shared protocol definitions from [[TransmissionProtocol]] and defining internal bit-packed state layout helpers. */
@@ -184,6 +184,8 @@ object PipelinedTransmitter {
 
 /** A thread-safe pipelined capability for sequentially serializing and transmitting messages over an [[java.nio.channels.AsynchronousSocketChannel]].
  *
+ * Upholds the "Never Block the Sequencer" invariant: when [[serializationExecutor]] is provided, all control-package serialization, bulk buffer copies, Case C queue draining, and initial [[java.nio.channels.AsynchronousSocketChannel.write]] submissions are dispatched onto [[serializationExecutor]] so callers (such as a consensus `sequencer`) perform only lock-free state transitions and queue reservations.
+ *
  * In the serialization stage, the thread holding serialization ownership encodes a message's complete control package into an isolated [[cluster.misc.DualEndedCircularStorage]] ring ([[serializationStorage]]) before any bytes of that message are written to the socket, guaranteeing that control serialization failures never taint the wire. In the transmission stage, the active transmission chain (initiated on the handoff thread and driven through NIO.2 and [[readren.common.ByteSource.AsyncReader]] completion callbacks) writes a previously serialized control package as a single protocol frame using bounded gathering writes, followed by any out-of-line [[readren.common.ByteSource]] trailing streams. Because the two stages operate on swapped, isolated state compartments coordinated by [[coordinationState]], a serialization thread can serialize message `N+1` concurrently while NIO.2 socket I/O transmits message `N`, and additional submissions wait in a lock-free FIFO queue.
  *
  * @param channel The channel over which the messages will be transmitted.
@@ -193,6 +195,8 @@ object PipelinedTransmitter {
  * @param ringMinLengthOnIdle The minimum number of buffers retained per stage on idle transitions.
  * @param streamTransferBufferCapacity The capacity of the direct buffer lazily allocated to transfer streaming chunks.
  * @param maxGatheringBuffers The maximum number of [[java.nio.ByteBuffer]] entries submitted per gathering socket write call.
+ * @param serializationExecutor Optional [[Executor]] onto which serialization-stage work (control serialization and idle socket-write initiation) is offloaded; when [[Maybe.empty]], serialization runs on the claiming thread.
+ * @param socketWriteObserver Connection-scoped observer notified of physical socket write lifecycle events for external coarse watchdog monitoring (defaults to [[SocketWriteObserver.NoOp]]).
  * @tparam M The type of messages transmitted by this instance. */
 class PipelinedTransmitter[M](
 	channel: AsynchronousSocketChannel,
@@ -201,7 +205,9 @@ class PipelinedTransmitter[M](
 	val ringMaxLength: RingLength = DEFAULT_RING_MAX_LENGTH,
 	val ringMinLengthOnIdle: RingLength = DEFAULT_RING_MIN_LENGTH_ON_IDLE,
 	val streamTransferBufferCapacity: Int = DEFAULT_STREAM_TRANSFER_BUFFER_CAPACITY,
-	val maxGatheringBuffers: Int = DEFAULT_MAX_GATHERING_BUFFERS
+	val maxGatheringBuffers: Int = DEFAULT_MAX_GATHERING_BUFFERS,
+	val serializationExecutor: Maybe[Executor] = Maybe.empty,
+	val socketWriteObserver: SocketWriteObserver = SocketWriteObserver.NoOp
 ) {
 	assert(capacityOfBufferInRing >= Serializer.BUFFER_SIZE_REQUIRED_BY_MOST_DEMANDING_OPERATION)
 	require(streamTransferBufferCapacity > 0, s"streamTransferBufferCapacity must be positive, got $streamTransferBufferCapacity")
@@ -313,9 +319,9 @@ class PipelinedTransmitter[M](
 	 * Allocated on demand in [[ensureStreamTransferBuffer]] when the first message with a trailing stream enters transmission, and released (`null`) when the pipeline transitions to idle or [[pruneTo]] executes. */
 	private var streamTransferBuffer: ByteBuffer | Null = null
 
-	/** Dedicated 5-byte buffer holding the VLQ-encoded chunk length header (or terminal `0x00` / [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL_ENCODED]] sentinel) for trailing stream writes.
+	/** Dedicated 17-byte buffer holding coalesced substream boundary/size headers and VLQ-encoded chunk length headers (or terminal boundary/abort sentinels) for trailing stream writes (`[0x00?, SUBSTREAM_BEGIN_TAG, VLQ64(size), VLQ32(chunkLen)]` or abort sentinel).
 	 * Mutated by trailing stream methods (including [[trailingStreamTransmissionHandler.putByte]]) on the thread initiating the stream or on NIO.2 / [[readren.common.ByteSource.AsyncReader]] completion threads. */
-	private val streamChunkHeaderBuffer: ByteBuffer = ByteBuffer.allocate(VLQ.INT_MAX_LENGTH)
+	private val streamChunkHeaderBuffer: ByteBuffer = ByteBuffer.allocate(2 + VLQ.LONG_MAX_LENGTH + VLQ.INT_MAX_LENGTH)
 
 	/** Two-element buffer array (`Array(streamChunkHeaderBuffer, streamTransferBuffer)`) used for gathering writes of trailing stream chunks.
 	 * Slot `0` permanently points to [[streamChunkHeaderBuffer]]; slot `1` is bound to [[streamTransferBuffer]] in [[startTrailingStream]] and cleared to `null` when idle. */
@@ -389,9 +395,17 @@ class PipelinedTransmitter[M](
 	 * Written before transitioning [[transmissionStreamStep]] to [[PipelinedTransmitter.STREAM_STEP_READ_FAILED]] or [[PipelinedTransmitter.STREAM_STEP_WRITE_FAILED]] and consumed in [[stepTrailingStream]]. */
 	@volatile private var transmissionStreamFailure: Throwable | Null = null
 
-	/** Tracks whether the active trailing stream socket write is transmitting a terminal sentinel (`0x00` or [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL_ENCODED]]) rather than a data chunk.
+	/** Tracks whether the active trailing stream socket write is transmitting a terminal sentinel (`SUBSTREAM_END_TAG`, `SUBSTREAM_ABORT_TAG`, or [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL_ENCODED]]) rather than a data chunk.
 	 * Mutated exclusively inside [[stepTrailingStream]] (and helpers called by it) under [[transmissionStreamWorkPermits]] ownership. */
 	private var transmissionWritingSentinel: Boolean = false
+
+	/** Tracks whether the prior substream completed at verified EOF and still needs its `0x00` chunk-terminator byte coalesced ahead of the next substream header or terminal boundary tag.
+	 * Mutated exclusively under [[transmissionStreamWorkPermits]] ownership. */
+	private var pendingSubstreamEndByte: Boolean = false
+
+	/** Tracks whether the active [[currentStreamByteSource]] has not yet emitted its [[TransmissionProtocol.SUBSTREAM_BEGIN_TAG]] and `VLQ64(size)` header on the wire.
+	 * Mutated exclusively under [[transmissionStreamWorkPermits]] ownership. */
+	private var substreamHeaderPending: Boolean = false
 
 	// ====================================================================================================
 	// Public API
@@ -401,22 +415,22 @@ class PipelinedTransmitter[M](
 	 * May be called concurrently from any thread. Passes `onComplete` directly as the attachment to [[transmitWithAttachment]] via [[PipelinedTransmitter.invokeWithoutAttachment]] to avoid allocating a wrapper closure per message.
 	 * @param message The message to transmit.
 	 * @param msgVersion The protocol version governing serialization of the message.
-	 * @param timeout The maximum time to wait for each socket write operation.
-	 * @param timeUnit The unit of time for the `timeout` parameter.
+	 * @param timeout The maximum time to wait for each socket write operation (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onComplete A callback invoked in FIFO submission order when transmission completes or fails.
 	 * @param serializer The serializer used to encode the message into outgoing bytes.
 	 * @throws java.util.concurrent.RejectedExecutionException if serialization ownership is occupied and the wait queue has reached [[PipelinedTransmitter.MaxQueuedCount]]. */
-	def transmit(message: M, msgVersion: ProtocolVersion, timeout: Long = 1, timeUnit: TimeUnit = TimeUnit.SECONDS)(onComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
+	def transmit(message: M, msgVersion: ProtocolVersion, timeout: Long = 0L, timeUnit: TimeUnit = TimeUnit.MILLISECONDS)(onComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
 		transmitWithAttachment[Report => Unit](message, msgVersion, onComplete, timeout, timeUnit)(invokeWithoutAttachment)
 	}
 
-	/** Enqueues or immediately serializes and transmits a message through [[channel]] with a user-supplied attachment passed through to the completion callback.
-	 * May be called concurrently from any thread. If [[JointStageState]] is [[JointStageState.Idle]] or [[JointStageState.TransmittingOnly]], the calling thread atomically claims serialization ownership by transitioning to [[JointStageState.SerializingOnly]] or [[JointStageState.Pipelined]] respectively and serializes `message` immediately on the calling thread via [[runSerializationLoop]] (and also initiates socket transmission via [[initiateTransmission]] if no prior transmission is active when serialization finishes). Otherwise (in [[JointStageState.SerializingOnly]], [[JointStageState.Pipelined]], [[JointStageState.HandoffPending]], or [[JointStageState.Pruning]]), the calling thread atomically increments `queuedCount` in [[coordinationState]], appends a [[PipelinedTransmitter.MsgSubmission]] to [[transmissionQueue]], and returns immediately without blocking.
+	/** Enqueues or immediately dispatches serialization and transmission of a message through [[channel]] with a user-supplied attachment passed through to the completion callback.
+	 * May be called concurrently from any thread. If [[JointStageState]] is [[JointStageState.Idle]] or [[JointStageState.TransmittingOnly]], the calling thread atomically claims serialization ownership by transitioning to [[JointStageState.SerializingOnly]] or [[JointStageState.Pipelined]] respectively and either executes [[runSerializationLoop]] directly or dispatches it to [[serializationExecutor]] when configured. Otherwise (in [[JointStageState.SerializingOnly]], [[JointStageState.Pipelined]], [[JointStageState.HandoffPending]], or [[JointStageState.Pruning]]), the calling thread atomically increments `queuedCount` in [[coordinationState]], appends a [[PipelinedTransmitter.MsgSubmission]] to [[transmissionQueue]], and returns immediately without blocking.
 	 * @param message The message to transmit.
 	 * @param msgVersion The protocol version governing serialization of the message.
 	 * @param attachment An arbitrary attachment passed through to `onComplete`.
-	 * @param timeout The maximum time to wait for each socket write operation.
-	 * @param timeUnit The unit of time for the `timeout` parameter.
+	 * @param timeout The maximum time to wait for each socket write operation (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onComplete A callback invoked in FIFO submission order with a [[PipelinedTransmitter.Report]] and `attachment`.
 	 * @param serializer The serializer used to encode the message into outgoing bytes.
 	 * @tparam A The type of the attachment passed through.
@@ -425,8 +439,8 @@ class PipelinedTransmitter[M](
 		message: M,
 		msgVersion: ProtocolVersion,
 		attachment: A,
-		timeout: Long = 1,
-		timeUnit: TimeUnit = TimeUnit.SECONDS
+		timeout: Long = 0L,
+		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
 	)(
 		onComplete: (Report, A) => Unit
 	)(using serializer: Serializer[M]): Unit = {
@@ -441,8 +455,8 @@ class PipelinedTransmitter[M](
 				val nextStageState = if stageState == JointStageState.Idle then JointStageState.SerializingOnly else JointStageState.Pipelined
 				if coordinationState.compareAndSetCoordinationState(cur, cur.withJointStageState(nextStageState)) then {
 					wasStateChangedConcurrently = false
-					// Fast path: serialization ownership was free; serialize immediately on the caller thread.
-					runSerializationLoop(
+					// Fast path: serialization ownership was free; dispatch onto serializationExecutor when configured or run inline.
+					dispatchSerializationLoop(
 						message,
 						msgVersion,
 						timeout,
@@ -520,7 +534,7 @@ class PipelinedTransmitter[M](
 			if becameIdle then onIdleHandler.getAndSet(noOpIdle)()
 			if nextMsgSubmission ne null then {
 				val t = nextMsgSubmission.nn
-				runSerializationLoop(t.message, t.msgVersion, t.timeout, t.timeUnit, t.attachment, t.onComplete, t.serializer)
+				dispatchSerializationLoop(t.message, t.msgVersion, t.timeout, t.timeUnit, t.attachment, t.onComplete, t.serializer)
 			}
 			retained
 		} else {
@@ -536,16 +550,8 @@ class PipelinedTransmitter[M](
 	// Pipeline Stage Orchestrators
 	// ====================================================================================================
 
-	/** Executes control-package serialization iteratively while the current thread retains serialization ownership (under [[JointStageState.SerializingOnly]] or [[JointStageState.Pipelined]]).
-	 * Executed either by a caller thread (when [[transmitWithAttachment]] claims serialization ownership from [[JointStageState.Idle]] or [[JointStageState.TransmittingOnly]], or when [[pruneTo]] drains a concurrently queued message submission into [[JointStageState.SerializingOnly]]) or by an NIO.2 completion thread (at the end of [[onTransmissionFinished]] after draining a [[JointStageState.HandoffPending]] package while claiming a queued message submission into [[JointStageState.Pipelined]]).
-	 * @param initialMessage The first message to serialize in this serialization loop.
-	 * @param initialVersion The protocol version for `initialMessage`.
-	 * @param initialTimeout The socket write timeout for `initialMessage`.
-	 * @param initialTimeUnit The time unit for `initialTimeout`.
-	 * @param initialAttachment The callback attachment for `initialMessage`.
-	 * @param initialOnComplete The completion callback for `initialMessage`.
-	 * @param initialSerializer The serializer for `initialMessage`. */
-	private def runSerializationLoop(
+	/** Dispatches [[runSerializationLoop]] onto [[serializationExecutor]] when defined, or executes it inline when [[serializationExecutor]] is [[Maybe.empty]]. If `execute` rejects or throws, routes the submission through [[runSerializationLoop]] with `preFailedCause` so the pipeline drains `TransmissionFailure` in strict FIFO order without invoking [[Serializer.serialize]] or [[AsynchronousSocketChannel.write]]. */
+	private def dispatchSerializationLoop(
 		initialMessage: Any,
 		initialVersion: ProtocolVersion,
 		initialTimeout: Long,
@@ -553,6 +559,40 @@ class PipelinedTransmitter[M](
 		initialAttachment: Any,
 		initialOnComplete: (Report, Any) => Unit,
 		initialSerializer: Serializer[Any]
+	): Unit = {
+		if serializationExecutor.isEmpty then {
+			runSerializationLoop(initialMessage, initialVersion, initialTimeout, initialTimeUnit, initialAttachment, initialOnComplete, initialSerializer, preFailedCause = null)
+		} else {
+			try {
+				serializationExecutor.get.execute(() =>
+					runSerializationLoop(initialMessage, initialVersion, initialTimeout, initialTimeUnit, initialAttachment, initialOnComplete, initialSerializer, preFailedCause = null)
+				)
+			} catch {
+				case NonFatal(e) =>
+					runSerializationLoop(initialMessage, initialVersion, initialTimeout, initialTimeUnit, initialAttachment, initialOnComplete, initialSerializer, preFailedCause = e)
+			}
+		}
+	}
+
+	/** Executes control-package serialization iteratively while the current thread retains serialization ownership (under [[JointStageState.SerializingOnly]] or [[JointStageState.Pipelined]]).
+	 * Executed either by a caller thread (or [[serializationExecutor]] worker when configured) or by an NIO.2 completion thread when [[serializationExecutor]] is `null`.
+	 * @param initialMessage The first message to serialize in this serialization loop.
+	 * @param initialVersion The protocol version for `initialMessage`.
+	 * @param initialTimeout The socket write timeout for `initialMessage`.
+	 * @param initialTimeUnit The time unit for `initialTimeout`.
+	 * @param initialAttachment The callback attachment for `initialMessage`.
+	 * @param initialOnComplete The completion callback for `initialMessage`.
+	 * @param initialSerializer The serializer for `initialMessage`.
+	 * @param preFailedCause Non-null when [[serializationExecutor]] rejected dispatch, causing this loop to fail `initialMessage` and any drained queue items with [[TransmissionProtocol.TransmissionFailure]] without invoking serialization or socket writes. */
+	private def runSerializationLoop(
+		initialMessage: Any,
+		initialVersion: ProtocolVersion,
+		initialTimeout: Long,
+		initialTimeUnit: TimeUnit,
+		initialAttachment: Any,
+		initialOnComplete: (Report, Any) => Unit,
+		initialSerializer: Serializer[Any],
+		preFailedCause: Throwable | Null
 	): Unit = {
 		var msg = initialMessage
 		var ver = initialVersion
@@ -569,37 +609,42 @@ class PipelinedTransmitter[M](
 			serializationTotalControlBytes = 0
 			serializationNeedsSeparateSentinel = false
 			serializationByteSources.clear()
-			serializationWriter.prepare(ver)
 
-			// Serialize the message completely into serializationStorage before any bytes of this message are sent to the socket.
 			var failureReport: NotDelivered | Null = null
-			try {
-				ser.serialize(msg, serializationWriter)
-			} catch {
-				case se: SerializationException =>
-					failureReport = SerializationProblem(msg, se)
-				case NonFatal(e) =>
-					failureReport = TransmissionFailure(msg, e)
-			}
-
-			if failureReport ne null then {
-				// Serialization failed before touching the wire: discard any buffers written into `serializationStorage` and prune it back to `ringMinLengthOnIdle`.
-				while serializationStorage.advanceReadEnd() do ()
-				serializationStorage.writeEnd.clear()
-				serializationByteSources.clear()
-				serializationStorage.pruneTo(ringMinLengthOnIdle)
+			if preFailedCause ne null then {
+				failureReport = TransmissionFailure(msg, preFailedCause.nn)
 			} else {
-				// Serialization succeeded: flip the final write-end buffer and inline or flag the package sentinel.
-				serializationWriter.finishControlPackage(!serializationByteSources.isEmpty)
+				serializationWriter.prepare(ver)
+
+				// Serialize the message completely into serializationStorage before any bytes of this message are sent to the socket.
+				try {
+					ser.serialize(msg, serializationWriter)
+				} catch {
+					case se: SerializationException =>
+						failureReport = SerializationProblem(msg, se)
+					case NonFatal(e) =>
+						failureReport = TransmissionFailure(msg, e)
+				}
+
+				if failureReport ne null then {
+					// Serialization failed before touching the wire: discard any buffers written into `serializationStorage` and prune it back to `ringMinLengthOnIdle`.
+					while serializationStorage.advanceReadEnd() do ()
+					serializationStorage.writeEnd.clear()
+					serializationByteSources.clear()
+					serializationStorage.pruneTo(ringMinLengthOnIdle)
+				} else {
+					// Serialization succeeded: flip the final write-end buffer and inline or flag the package sentinel.
+					serializationWriter.finishControlPackage(!serializationByteSources.isEmpty)
+				}
 			}
 
 			// Record the prepared package (or failure report) in serialization-stage slots. Routing failureReport through the standard serialization -> transmission handoff ensures callbacks always fire in strict FIFO submission order.
-			serializationFailureReport = failureReport
-			serializationMessage = msg
-			serializationTimeout = timeout
-			serializationTimeUnit = timeUnit
-			serializationAttachment = att
-			serializationOnComplete = onComplete
+			this.serializationFailureReport = failureReport
+			this.serializationMessage = msg
+			this.serializationTimeout = timeout
+			this.serializationTimeUnit = timeUnit
+			this.serializationAttachment = att
+			this.serializationOnComplete = onComplete
 
 			var nextMsgSubmission: MsgSubmission | Null = null
 			var mustTriggerTransmission = false
@@ -789,7 +834,7 @@ class PipelinedTransmitter[M](
 		} finally {
 			if nextMsgSubmission ne null then {
 				val t = nextMsgSubmission.nn
-				runSerializationLoop(t.message, t.msgVersion, t.timeout, t.timeUnit, t.attachment, t.onComplete, t.serializer)
+				dispatchSerializationLoop(t.message, t.msgVersion, t.timeout, t.timeUnit, t.attachment, t.onComplete, t.serializer)
 			}
 		}
 	}
@@ -800,7 +845,7 @@ class PipelinedTransmitter[M](
 
 	/** Reusable [[cluster.serialization.Serializer.Writer]] bound to [[serializationStorage]] and [[serializationByteSources]].
 	 * All methods on this object are executed exclusively by the thread currently holding serialization ownership inside [[runSerializationLoop]]. */
-	private object serializationWriter extends Writer(deduplicationMap) {
+	private object serializationWriter extends Writer(deduplicationMap), ByteSourceWriter, InlineStagedByteSourceWriter {
 		/** Protocol version governing the current serialization pass.
 		 * Set by the serialization thread in [[prepare]]. */
 		private var currentMsgVersion: ProtocolVersion = ProtocolVersion.NOT_SPECIFIED
@@ -819,15 +864,46 @@ class PipelinedTransmitter[M](
 			writeEndBuffer.clear()
 		}
 
-		/** Serializes an out-of-line [[readren.common.ByteSource]] by writing its declared byte size inline as an unsigned VLQ long and enqueueing non-empty sources into [[serializationByteSources]] for trailing stream transmission.
-		 * Executed by the serialization thread during [[cluster.serialization.Serializer.serialize]].
-		 * @param source The [[readren.common.ByteSource]] encountered in the message graph.
-		 * @throws cluster.serialization.Serializer.SerializationException if [[readren.common.ByteSource.size]] is negative. */
+		/** @inheritdoc */
 		override def putByteSource(source: ByteSource): Unit = {
 			val size = source.size
 			if size < 0 then throw new SerializationException(writeEndBuffer.position(), s"ByteSource size cannot be negative ($size)")
 			putUnsignedLongVlq(size)
 			if size > 0 then serializationByteSources.add(source)
+		}
+
+		/** @inheritdoc */
+		override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+			var index = 0
+			while index < sources.length do {
+				val source = sources(index)
+				if source.size <= 0L then {
+					throw new SerializationException(writeEndBuffer.position(), s"Deferred ByteSource at index $index must have positive size, got ${source.size}")
+				}
+				index += 1
+			}
+			putUnsignedIntVlq(sources.length)
+			index = 0
+			while index < sources.length do {
+				serializationByteSources.add(sources(index))
+				index += 1
+			}
+		}
+
+		private[cluster] override def enqueueOutOfLineByteSources(sources: IArray[ByteSource]): Unit = {
+			var index = 0
+			while index < sources.length do {
+				val source = sources(index)
+				if source.size <= 0L then {
+					throw new SerializationException(writeEndBuffer.position(), s"Out-of-line ByteSource at index $index must have positive size, got ${source.size}")
+				}
+				index += 1
+			}
+			index = 0
+			while index < sources.length do {
+				serializationByteSources.add(sources(index))
+				index += 1
+			}
 		}
 
 		/** Obtains a [[java.nio.ByteBuffer]] having at least `minimumRemaining` bytes available, flipping full buffers, accumulating [[serializationTotalControlBytes]], and advancing [[serializationStorage]] via [[cluster.misc.DualEndedCircularStorage.advanceWriteEnd]] when needed.
@@ -906,12 +982,14 @@ class PipelinedTransmitter[M](
 		batchLimit = idx
 		assert(batchLimit > 0)
 		scribe.trace(s"Transmission progress of message `$transmissionMessage` from `${context.myAddress}` to `${context.showPeerAddress}`: sending gathering batch of $batchLimit buffers (controlBytes=$transmissionTotalControlBytes, hasMoreStorage=$transmissionHasUnreadStorageBuffers, separateSentinelPending=$transmissionSeparateSentinelPending)")
+		socketWriteObserver.onSocketWriteStarted()
 		try {
 			channel.write(gatheringBatch, 0, batchLimit, transmissionTimeout, transmissionTimeUnit, null, transmissionControlWriteHandler)
 		} catch {
 			case NonFatal(e) =>
+				val translated = socketWriteObserver.onSocketWriteFailed(e)
 				clearBatchReferences()
-				onTransmissionFinished(TransmissionFailure(transmissionMessage, e))
+				onTransmissionFinished(TransmissionFailure(transmissionMessage, translated))
 		}
 	}
 
@@ -928,6 +1006,7 @@ class PipelinedTransmitter[M](
 		 * @param bytesWritten The number of bytes written to [[channel]] during the completed write call.
 		 * @param att Unused attachment (`null`). */
 		override def completed(bytesWritten: java.lang.Long, att: Null): Unit = {
+			socketWriteObserver.onSocketWriteCompleted()
 			// Advance batchOffset past all buffers in the current batch that were completely drained by the OS socket write.
 			while batchOffset < batchLimit && !gatheringBatch(batchOffset).hasRemaining do {
 				gatheringBatch(batchOffset) = null
@@ -935,12 +1014,14 @@ class PipelinedTransmitter[M](
 			}
 			if batchOffset < batchLimit then {
 				// Partial gathering write: the OS send buffer accepted only a prefix of the current batch; re-submit the remaining slice of gatheringBatch.
+				socketWriteObserver.onSocketWriteStarted()
 				try {
 					channel.write(gatheringBatch, batchOffset, batchLimit - batchOffset, transmissionTimeout, transmissionTimeUnit, null, this)
 				} catch {
 					case NonFatal(e) =>
+						val translated = socketWriteObserver.onSocketWriteFailed(e)
 						clearBatchReferences()
-						onTransmissionFinished(TransmissionFailure(transmissionMessage, e))
+						onTransmissionFinished(TransmissionFailure(transmissionMessage, translated))
 				}
 			} else {
 				// Current batch of buffers is completely written.
@@ -964,8 +1045,9 @@ class PipelinedTransmitter[M](
 		 * @param exc The I/O exception reported by [[channel]].
 		 * @param att Unused attachment (`null`). */
 		override def failed(exc: Throwable, att: Null): Unit = {
+			val translated = socketWriteObserver.onSocketWriteFailed(exc)
 			clearBatchReferences()
-			onTransmissionFinished(TransmissionFailure(transmissionMessage, exc))
+			onTransmissionFinished(TransmissionFailure(transmissionMessage, translated))
 		}
 	}
 
@@ -980,6 +1062,8 @@ class PipelinedTransmitter[M](
 		transmissionCompletedReadBytes = 0
 		transmissionStreamFailure = null
 		transmissionWritingSentinel = false
+		pendingSubstreamEndByte = false
+		substreamHeaderPending = false
 		transmissionStreamStep = STREAM_STEP_NEXT_SOURCE
 		streamChunkBuffers(1) = ensureStreamTransferBuffer()
 		transmissionStreamWorkPermits.set(0)
@@ -1012,9 +1096,13 @@ class PipelinedTransmitter[M](
 		(transmissionStreamStep: @scala.annotation.switch) match {
 			case STREAM_STEP_NEXT_SOURCE =>
 				if transmissionByteSources.isEmpty then {
-					// All queued ByteSources have been completely streamed; write the terminal 0-length chunk header (0x00).
+					// All queued ByteSources have been completely streamed; write any pending substream 0x00 chunk terminator and the trailing SUBSTREAM_END_TAG.
 					streamChunkHeaderBuffer.clear()
-					streamChunkHeaderBuffer.put(0: Byte)
+					if pendingSubstreamEndByte then {
+						streamChunkHeaderBuffer.put(0: Byte)
+						pendingSubstreamEndByte = false
+					}
+					streamChunkHeaderBuffer.put(SUBSTREAM_END_TAG)
 					streamChunkHeaderBuffer.flip()
 					sendStreamWrite(streamChunkBuffers, 0, 1, sentinelIsWritten = true)
 				} else {
@@ -1023,6 +1111,7 @@ class PipelinedTransmitter[M](
 					currentStreamByteSource = source
 					currentStreamDeclaredSize = source.size
 					currentStreamBytesRead = 0L
+					substreamHeaderPending = true
 					var readerOpened = false
 					try {
 						currentAsyncReader = source.openAsyncReader()
@@ -1111,37 +1200,54 @@ class PipelinedTransmitter[M](
 		if readBytes > 0 then {
 			currentStreamBytesRead += readBytes
 			if currentStreamBytesRead > currentStreamDeclaredSize then {
-				// The ByteSource produced more bytes than its declared size in the control package; abort cleanly with CORRUPTED_PACKAGE_SENTINEL.
+				// The ByteSource produced more bytes than its declared size; abort cleanly at the current boundary.
 				abortTrailingStream(new java.io.IOException(s"ByteSource size drift: read $currentStreamBytesRead bytes exceeding declared $currentStreamDeclaredSize"))
 			} else {
-				// Flip the transfer buffer, encode the chunk length as a VLQ header, and write both buffers in a 2-buffer gathering write.
+				// Flip the transfer buffer, encode any pending substream header + chunk length as VLQs, and write both buffers in a 2-buffer gathering write.
 				streamTransferBuffer.nn.flip()
 				streamChunkHeaderBuffer.clear()
+				if substreamHeaderPending then {
+					substreamHeaderPending = false
+					if pendingSubstreamEndByte then {
+						streamChunkHeaderBuffer.put(0: Byte)
+						pendingSubstreamEndByte = false
+					}
+					streamChunkHeaderBuffer.put(SUBSTREAM_BEGIN_TAG)
+					VLQ.encodeUnsignedLong(currentStreamDeclaredSize, trailingStreamTransmissionHandler)
+				}
 				VLQ.encodeUnsignedInt(readBytes, trailingStreamTransmissionHandler)
 				streamChunkHeaderBuffer.flip()
 				sendStreamWrite(streamChunkBuffers, 0, 2, sentinelIsWritten = false)
 			}
 		} else {
-			// Reached EOF on currentAsyncReader; verify that the total bytes read match the exact size declared in the control package.
+			// Reached EOF on currentAsyncReader; verify that the total bytes read match the exact declared size.
 			cleanupCurrentReader()
 			if currentStreamBytesRead != currentStreamDeclaredSize then {
 				abortTrailingStream(new java.io.EOFException(s"Premature EOF for ByteSource: expected $currentStreamDeclaredSize bytes, got $currentStreamBytesRead"))
 			} else {
 				currentStreamByteSource = null
+				pendingSubstreamEndByte = true
 				transmissionStreamStep = STREAM_STEP_NEXT_SOURCE
 				transmissionStreamWorkPermits.incrementAndGet()
 			}
 		}
 	}
 
-	/** Aborts the active trailing stream at a clean chunk boundary by closing the reader, recording a [[TransmissionProtocol.ByteSourceProblem]], and writing [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL_ENCODED]] in place of the next chunk length header.
-	 * Executed exclusively by the trampoline owner thread inside [[stepTrailingStream]]. Because the sentinel is emitted at a chunk header boundary, the remote [[Receiver]] can discard its staging sinks and skip the aborted package without closing the socket channel.
+	/** Aborts the active trailing stream cleanly at the current substream or chunk boundary by closing the reader, recording a [[TransmissionProtocol.ByteSourceProblem]], and writing either `[0x00?, SUBSTREAM_ABORT_TAG]` (when the substream header was not yet written) or [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL_ENCODED]] (when inside an active substream).
+	 * Executed exclusively by the trampoline owner thread inside [[stepTrailingStream]]. Because the abort marker is emitted at a clean framing boundary, the remote [[Receiver]] can discard its staging sinks and skip the aborted package without closing the socket channel.
 	 * @param cause The exception encountered while opening or reading from [[currentStreamByteSource]]. */
 	private def abortTrailingStream(cause: Throwable): Unit = {
+		val hadPendingEnd = pendingSubstreamEndByte
+		val headerPending = substreamHeaderPending
 		cleanupStream()
 		streamCancellationReason = ByteSourceProblem(transmissionMessage, cause)
 		streamChunkHeaderBuffer.clear()
-		streamChunkHeaderBuffer.put(CORRUPTED_PACKAGE_SENTINEL_ENCODED)
+		if headerPending then {
+			if hadPendingEnd then streamChunkHeaderBuffer.put(0: Byte)
+			streamChunkHeaderBuffer.put(SUBSTREAM_ABORT_TAG)
+		} else {
+			streamChunkHeaderBuffer.put(CORRUPTED_PACKAGE_SENTINEL_ENCODED)
+		}
 		streamChunkHeaderBuffer.flip()
 		sendStreamWrite(streamChunkBuffers, 0, 1, sentinelIsWritten = true)
 	}
@@ -1155,11 +1261,12 @@ class PipelinedTransmitter[M](
 	private def sendStreamWrite(buffers: Array[ByteBuffer], offset: Int, length: Int, sentinelIsWritten: Boolean): Unit = {
 		transmissionWritingSentinel = sentinelIsWritten
 		transmissionStreamStep = STREAM_STEP_AWAITING_WRITE
+		socketWriteObserver.onSocketWriteStarted()
 		try {
 			channel.write(buffers, offset, length, transmissionTimeout, transmissionTimeUnit, sentinelIsWritten, trailingStreamTransmissionHandler)
 		} catch {
 			case NonFatal(e) =>
-				transmissionStreamFailure = e
+				transmissionStreamFailure = socketWriteObserver.onSocketWriteFailed(e)
 				transmissionStreamStep = STREAM_STEP_WRITE_FAILED
 				transmissionStreamWorkPermits.incrementAndGet()
 		}
@@ -1202,6 +1309,7 @@ class PipelinedTransmitter[M](
 		 * @param bytesWritten The number of bytes written to [[channel]] during the completed write operation.
 		 * @param sentinelIsWritten `true` if this write operation was transmitting the terminal stream sentinel (`0x00` or abort sentinel); `false` if transmitting a data chunk. */
 		override def completed(bytesWritten: java.lang.Long, sentinelIsWritten: Boolean): Unit = {
+			socketWriteObserver.onSocketWriteCompleted()
 			transmissionStreamStep = STREAM_STEP_PROCESS_WRITE
 			runTrailingStreamLoop()
 		}
@@ -1211,7 +1319,7 @@ class PipelinedTransmitter[M](
 		 * @param exc The network I/O exception reported by [[channel]].
 		 * @param sentinelIsWritten Whether the failed write was attempting to send a terminal sentinel. */
 		override def failed(exc: Throwable, sentinelIsWritten: Boolean): Unit = {
-			transmissionStreamFailure = exc
+			transmissionStreamFailure = socketWriteObserver.onSocketWriteFailed(exc)
 			transmissionStreamStep = STREAM_STEP_WRITE_FAILED
 			runTrailingStreamLoop()
 		}
@@ -1290,6 +1398,8 @@ class PipelinedTransmitter[M](
 	private def cleanupStream(): Unit = {
 		cleanupCurrentReader()
 		currentStreamByteSource = null
+		pendingSubstreamEndByte = false
+		substreamHeaderPending = false
 		transmissionByteSources.clear()
 	}
 

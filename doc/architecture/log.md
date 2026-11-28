@@ -3,8 +3,50 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-11-20T23:34:00Z"
+timestamp: "2026-11-28T18:10:00Z"
 ---
+
+## [2026-11-28T18:10:00Z]
+
+- Updated [cluster-serialization.md](cluster-serialization.md) Section 8 to document bounded per-client inbound RPC pipelining backpressure (`maxInFlightClientRequestsPerConnection`), re-entrancy-safe connection teardown ordering (detaching and removing failed peer connections before trapping pending promises), and active-electorate-aware retention of probable cluster participants across transient channel faults.
+
+## [2026-11-27T01:35:00Z]
+
+- Updated [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md) and [cluster-serialization.md](cluster-serialization.md) to document that the bridge's single coarse periodic watchdog (`SchedulingExtension` + `CoarseClock`) also governs outbound peer RPC timeouts (`fastRpcTimeout` and `snapshotRpcTimeout`) via a non-allocating `sequencer` scan with `ceil(timeoutMs / tickMs) + 1` tick bounds and turn-isolated failure dispatch, eliminating per-RPC timer allocations while keeping `requestWakeUp` retry scheduling on `SchedulingExtension`.
+
+## [2026-11-26T19:40:00Z]
+
+- Updated [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md) to align with the revised `RecordBatchEncodingStrategy` semantics: clarified offloaded `PipelinedTransmitter` control serialization and embedded command `ByteSource` streaming for `Unstaged`, replaced stale batch-scoped deduplication phrasing with isolated per-record reference-deduplication scopes, and documented per-record caching separately from the core strategy variants.
+
+## [2026-11-26T17:20:00Z]
+
+- Updated [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md) to replace `RecordBatchEncodingStrategy.Direct` with `RecordBatchEncodingStrategy.Unstaged` and replace numeric wire tag references (`0`/`1`/`2`) with the named `RecordBatch` wire discriminators `ENCLOSING_INLINE_ARRAY_DISCRIMINATOR`, `ISOLATED_INLINE_SLICE_DISCRIMINATOR`, and `ISOLATED_OUT_OF_LINE_STREAM_DISCRIMINATOR`.
+
+## [2026-11-24T23:25:00Z]
+
+- Updated [cluster-serialization.md](cluster-serialization.md), [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md), and [coding-guidelines.md](coding-guidelines.md) to document the connection-scoped `SocketReadObserver` / `SocketWriteObserver` abstractions and `ChannelIoWatchdogMonitor`, factoring `CoarseClock`, timeout state, and monotonic `lastWriteActivityTick` outbound-progress correlation out of `Receiver`, `PipelinedTransmitter`, `Transmitter`, and `SequentialTransmitter`.
+
+## [2026-11-24T13:45:00Z]
+
+- Updated [coding-guidelines.md](coding-guidelines.md) and [byte-streaming-primitives.md](byte-streaming-primitives.md) to formalize `BlockingIoExecutor`'s three category-specific dispatch semantics: `executeAlways(preferredExecutor, ...)` with single-tier fallback to `BlockingIoExecutor.Default` for mandatory cleanup and teardown, `executeStrictly(requiredExecutor, ...)` with explicit submission-failure rollback and propagation for forward-progress I/O, and `tryExecute(requiredExecutor, ...)` for droppable periodic maintenance such as coarse watchdog sweeps.
+
+## [2026-11-24T01:45:00Z]
+
+Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable channel-group lifecycle codified across OKF documentation:
+- Updated [coding-guidelines.md](coding-guidelines.md) to codify **Never Block NIO.2 Socket Threads** alongside **Never Block the Sequencer**, document offloading all blocking filesystem and socket teardown operations onto `BlockingIoExecutor`, recommend `readren.common.Maybe` over `scala.Option` in core/transport layers, and mandate coarse periodic watchdogs (`SchedulingExtension` + `CoarseClock`) in place of per-operation NIO.2 timers.
+- Updated [byte-streaming-primitives.md](byte-streaming-primitives.md), [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md), [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md), [cluster-serialization.md](cluster-serialization.md), and [cluster-serialization-guide.md](cluster-serialization-guide.md) to reflect pure in-memory `DefaultAllocator` path generation, `FileChannel` operations on `BlockingIoExecutor` with lazy `CREATE_NEW` + POSIX `0600` creation, dual-mode async `ByteSink.seal(attachment, handler): Boolean`, coordinated pre-flush `discard()`, lazy `FileByteSource.openAsyncReader()`, widened `openChannel(): ReadableByteChannel`, active-handle refcounted Windows-safe deletion, offloaded `Receiver` fault closes with hoisted single-flight handlers, `timeout = 0` + coarse watchdog enforcement with `ceil(timeoutMs / tickMs) + 1` bounds and DNS handshake registration, and configurable fixed-pool `AsynchronousChannelGroup` ownership.
+
+## [2026-11-23T16:15:00Z]
+- **Updated** `sequencer-core.md`, `coding-guidelines.md`, `byte-streaming-primitives.md`, `adr-trailing-stream-bulk-byte-source-transfer.md`, `cluster-serialization.md`, and `adr-record-batch-encoding-placement.md`: Codified the "Never Block the Sequencer" invariant across core sequencer semantics and contributor guidelines; specified non-blocking `FileByteSource.close()` via `Cleaner` disarming and `BlockingIoExecutor` offload with daemon fallback on `RejectedExecutionException`; documented `Receiver.pipelinedContinuationExecutor` with zero-hop idle fast path and iterative $O(1)$ framing/`TAINTED`/`streamAbortedByPeer` trampolining; documented `PipelinedTransmitter.serializationExecutor` offloading and FIFO failure draining; specified `Nio2ClusterBridge` off-sequencer DNS/socket lifecycle isolation, immutable per-generation `AttachedTransport` handles, `EncodedRecordCache.drainReferenceQueue` batch hoisting, and per-follower `sequencer` turn yielding for multi-follower `RecordBatchCodec.assemble`; and corrected `adr-record-batch-encoding-placement.md` (`Consequences` and `Invariants`) to remove the unreachable `FileByteSink.seal()` tail-flush claim from `Receiver` and distinguish NIO.2 socket completion threads, `batchCodecExecutor`, and `AsynchronousFileChannel`'s JDK file worker pool.
+
+## [2026-11-22T18:11:41Z]
+- **Updated** `adr-record-batch-encoding-placement.md`: Rewrote the `Consequences` section into `What Never Occurs`, `Negative Outcomes (What Occurs When)`, and `Positive Outcomes (What Occurs When)` conditioned strictly on observable situations and configurations without numeric wire tags, clarifying strategy-independent non-blocking behavior vs. strategy-dependent codec stalling, NIO.2 thread deserialization and blocking filesystem staging operations, `AllocationLimits` bounds, heap retention vs. temporary disk-spill lifetimes, and cross-follower cache reuse.
+
+## [2026-11-21T23:44:08Z]
+- **Updated** `cluster-serialization.md` and `cluster-serialization-guide.md`: Specified the strict out-of-line `ByteSource` capability sub-trait model (`ByteSourceWriter` / `ByteSourceReader` and `private[cluster]` `InlineStagedByteSourceWriter` / `InlineStagedByteSourceReader`), the self-framed substream wire grammar (`SUBSTREAM_BEGIN_TAG`, `SUBSTREAM_END_TAG`, `SUBSTREAM_ABORT_TAG`), fail-fast `Receiver` teardown on control faults without draining trailing streams, `DynamicBundle` allocation guards, and `ChunkedHeapWriter` geometric chunk ramping and final-chunk trimming.
+- **Updated** `adr-trailing-stream-bulk-byte-source-transfer.md`: Aligned the decision and invariants with removal of base inline `ByteSource` fallbacks, capability sub-trait contracts, self-framed substream framing, deferred bundle staging, and fail-fast fault teardown.
+- **Updated** `adr-record-batch-encoding-placement.md` and `backlog-transport-optimizations.md`: Specified zero-copy nested `ByteSource` streaming across `EncodedInline` (tag `1`) and deferred substream bundles across `EncodedOutOfLine` (tag `2`), per-record isolated reference deduplication (`RecordBatchCodec` / `EncodedRecord`), zero-copy batch assembly, and the sequencer-confined `EncodedRecordCache` (weak-identity keys with `ReferenceQueue`, LRU byte budget, and single-flight coalescing across unaligned follower suffixes); marked the backlog item completed.
+- **Updated** `byte-streaming-primitives.md`: Specified `ByteSource.size` as an immutable `val`, explicit exact `size` on `FileByteSource`, immutable `ChunkedBufferByteSource`, and lazy `AsynchronousFileChannel` opening in `FileByteSink`.
 
 ## [2026-11-20T23:34:00Z]
 - **Updated** `adr-record-batch-encoding-placement.md`: Refined Section 1 so `RecordBatchEncodingStrategy` is specified as governing direct-vs-staged encoding and execution context (`Direct`, `StagedOnSequencer`, `StagedOnCodecExecutor`), with isolated batch reference deduplication framed as a secondary consequence of staging independently of the enclosing message.

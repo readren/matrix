@@ -10,7 +10,7 @@ import cluster.service.Protocol.CommunicationStatus.{CONNECTED, HANDSHOOK}
 import cluster.service.Protocol.IncommunicabilityReason.IS_CONNECTING_AS_CLIENT
 import cluster.service.behavior.MembershipScopedBehavior
 
-import readren.common.Maybe
+import readren.common.{BlockingIoExecutor, Maybe}
 import readren.sequencer.MilliDuration
 
 import java.net.SocketAddress
@@ -356,15 +356,17 @@ class CommunicableDelegate(
 		onReceptionCompleted.set { () =>
 			// Reception completed, now wait for transmission to be idle
 			transmitterToPeer.triggerOnIdle { () =>
-							// Both reception and transmission are now idle, safe to close
-			scribe.trace(s"${owner.myAddress}: Both reception and transmission are idle, closing channel $channelId to `$peerContactAddress`.")
-				try {
-					channel.shutdownInput()
-					channel.close()
-				} catch {
-					case NonFatal(e) =>
-						scribe.warn(s"${owner.myAddress}: Exception while closing channel $channelId to `$peerContactAddress`:", e)
-				}
+				// Both reception and transmission are now idle; offload socket teardown onto BlockingIoExecutor.
+				scribe.trace(s"${owner.myAddress}: Both reception and transmission are idle, closing channel $channelId to `$peerContactAddress`.")
+				BlockingIoExecutor.Default.execute(() => {
+					try {
+						channel.shutdownInput()
+						channel.close()
+					} catch {
+						case NonFatal(e) =>
+							scribe.warn(s"${owner.myAddress}: Exception while closing channel $channelId to `$peerContactAddress`:", e)
+					}
+				})
 			}
 		}
 

@@ -11,7 +11,7 @@ import cluster.service.Protocol.CommunicationStatus.HANDSHOOK
 import cluster.service.Protocol.IncommunicabilityReason.IS_CONNECTING_AS_CLIENT
 import cluster.service.behavior.*
 
-import readren.common.Maybe
+import readren.common.{BlockingIoExecutor, Maybe}
 import readren.sequencer.{Doer, MilliDuration, SchedulingDoer, SchedulingExtension}
 
 import java.net.SocketOption
@@ -372,7 +372,10 @@ class ParticipantService private(val sequencer: SchedulingDoer, val clock: Clock
 
 			override def failed(exc: Throwable, attemptNumber: Integer): Unit = {
 				if attemptNumber <= config.connectionRetryMaxAttempts then {
-					if channel.isOpen then channel.close() // TODO Is this line necessary?
+					val obsoleteChannel = channel
+					if obsoleteChannel.isOpen then {
+						BlockingIoExecutor.Default.execute(() => try obsoleteChannel.close() catch { case NonFatal(_) => () })
+					}
 					channel = null
 					val retryDelay = config.connectionRetryMinDelay * attemptNumber * attemptNumber
 					val schedule: sequencer.Schedule = sequencer.newDelaySchedule(math.max(config.connectionRetryMaxDelay, retryDelay))
@@ -449,10 +452,12 @@ class ParticipantService private(val sequencer: SchedulingDoer, val clock: Clock
 		transmitter.transmit(ChannelDiscarded, ProtocolVersion.OF_THIS_PROJECT, config.participantDelegatesConfig.transmitterTimeout, config.participantDelegatesConfig.timeUnit) {
 			case failure: PipelinedTransmitter.NotDelivered =>
 				scribe.trace(s"$myAddress: The transmission of the $ChannelDiscarded message to ${transmitter.context.showPeerAddress} failed with `$failure`. Closing the channel immediately.")
-				discardedChannel.close()
+				BlockingIoExecutor.Default.execute(() => try discardedChannel.close() catch { case NonFatal(_) => () })
 			case PipelinedTransmitter.Delivered =>
-				discardedChannel.shutdownOutput()
-				sequencer.schedule(sequencer.newDelaySchedule(config.participantDelegatesConfig.closeDelay)) { _ => discardedChannel.close() }
+				BlockingIoExecutor.Default.execute(() => try discardedChannel.shutdownOutput() catch { case NonFatal(_) => () })
+				sequencer.schedule(sequencer.newDelaySchedule(config.participantDelegatesConfig.closeDelay)) { _ =>
+					BlockingIoExecutor.Default.execute(() => try discardedChannel.close() catch { case NonFatal(_) => () })
+				}
 		}
 	}
 
@@ -460,7 +465,7 @@ class ParticipantService private(val sequencer: SchedulingDoer, val clock: Clock
 		sequencer.run {
 			_isShutDown = true
 			notifyListenersThat(IAmGoingToCloseAllChannels())
-			serverChannel.close()
+			BlockingIoExecutor.Default.execute(() => try serverChannel.close() catch { case NonFatal(_) => () })
 			for case communicableDelegate: CommunicableDelegate <- delegateByAddress.valuesIterator do {
 				communicableDelegate.completeChannelClosing()
 			}

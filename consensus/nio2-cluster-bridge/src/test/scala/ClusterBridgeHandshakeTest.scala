@@ -9,7 +9,6 @@ import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
 import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
 import readren.sequencer.SchedulingDoer
-import readren.sequencer.providers.CooperativeThreadDrivenSchedulerDp
 
 import java.net.{InetSocketAddress, SocketAddress}
 import java.nio.channels.AsynchronousSocketChannel
@@ -19,20 +18,19 @@ import scala.concurrent.duration.*
 import scala.concurrent.{Await, Promise}
 import scala.reflect.ClassTag
 
-class ClusterBridgeHandshakeTest extends FunSuite {
+class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSuiteSupport {
 
-	val schedulerDp = new CooperativeThreadDrivenSchedulerDp.Impl(unhandledExceptionReporter = (_, e) => e.printStackTrace())
 	private val strSer: Serializer[String] = summon
 	private val strDeser: Deserializer[String] = summon
 
-	class TestSdm(val nodeId: String, val bindAddress: SocketAddress, val peerAddressMap: Map[String, SocketAddress] = Map.empty) extends Nio2ClusterBridgeCdm {
+	class TestSdm(val nodeId: String, val bindAddress: SocketAddress, schedulingDoerProvider: SchedulingDoerProvider, val peerAddressMap: Map[String, SocketAddress] = Map.empty) extends Nio2ClusterBridgeCdm {
 		override type ParticipantId = String
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = String
 		override type StateMachineResponse = String
 
-		override val sequencer: SchedulingDoer = schedulerDp.provide(s"sequencer-$nodeId")
+		override val sequencer: SchedulingDoer = schedulingDoerProvider.provide(s"sequencer-$nodeId")
 
 		override given participantIdSerializer: Serializer[ParticipantId] = strSer
 		override given participantIdDeserializer: Deserializer[ParticipantId] = strDeser
@@ -45,8 +43,8 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		override def localBindAddress: SocketAddress = bindAddress
 	}
 
-	test("Server returns HandshakeAck upon valid PeerHandshake") {
-		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0))
+	testWithSchedulingProvider("Server returns HandshakeAck upon valid PeerHandshake") { schedulingDoerProvider =>
+		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider)
 		val bridge = new sdm.Nio2ClusterBridge("server-node")
 		bridge.start()
 
@@ -92,8 +90,8 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		}
 	}
 
-	test("Server returns HandshakeReject upon incompatible protocol version") {
-		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0))
+	testWithSchedulingProvider("Server returns HandshakeReject upon incompatible protocol version") { schedulingDoerProvider =>
+		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider)
 		val bridge = new sdm.Nio2ClusterBridge("server-node")
 		bridge.start()
 
@@ -138,8 +136,8 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		}
 	}
 
-	test("ClusterClient establishes connection via ClientHandshake") {
-		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0))
+	testWithSchedulingProvider("ClusterClient establishes connection via ClientHandshake") { schedulingDoerProvider =>
+		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider)
 		val bridge = new sdm.Nio2ClusterBridge("server-node")
 		bridge.start()
 
@@ -153,8 +151,8 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		}
 	}
 
-	test("Server selects highest common protocol version") {
-		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0)) {
+	testWithSchedulingProvider("Server selects highest common protocol version") { schedulingDoerProvider =>
+		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider) {
 			override val bridgeConfig: ClusterBridgeConfig = ClusterBridgeConfig(
 				supportedVersions = Set(ProtocolVersion(1), ProtocolVersion(2))
 			)
@@ -204,8 +202,8 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		}
 	}
 
-	test("Server rejects client when no common protocol version exists") {
-		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0)) {
+	testWithSchedulingProvider("Server rejects client when no common protocol version exists") { schedulingDoerProvider =>
+		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider) {
 			override val bridgeConfig: ClusterBridgeConfig = ClusterBridgeConfig(
 				supportedVersions = Set(ProtocolVersion(2))
 			)
@@ -268,6 +266,24 @@ class ClusterBridgeHandshakeTest extends FunSuite {
 		}
 		intercept[IllegalArgumentException] {
 			ClusterBridgeConfig(maxGatheringBuffers = 1)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(fastRpcTimeout = 0L)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(fastRpcTimeout = -1L)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(snapshotRpcTimeout = 0L)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(snapshotRpcTimeout = -1L)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(maxInFlightClientRequestsPerConnection = 0)
+		}
+		intercept[IllegalArgumentException] {
+			ClusterBridgeConfig(maxInFlightClientRequestsPerConnection = -1)
 		}
 		intercept[IllegalArgumentException] {
 			RingLength(0)

@@ -3,7 +3,7 @@ type: "Guideline"
 title: "Coding Guidelines"
 description: "Repository conventions for Scala 3 syntax, formatting, Scaladoc structure, and semantic naming patterns."
 tags: ["contributor-guide", "guideline"]
-timestamp: "2026-10-29T20:34:00Z"
+timestamp: "2026-11-24T23:25:00Z"
 ---
 
 # Coding Guidelines
@@ -86,3 +86,13 @@ All public traits, classes, methods, and types must be documented using standard
  * @return a [[sequencer.Capture]] yielding the [[StateMachineResponse]] */
 def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse]
 ```
+
+---
+
+## 5. Never Block the Sequencer or NIO.2 Socket Threads
+
+All operations executing inside any `Doer` (`sequencer`) or on NIO.2 socket completion threads must remain strictly non-blocking and bounded in work:
+
+- **Prohibited on `sequencer`:** Blocking socket lifecycle calls (`AsynchronousSocketChannel.open`, `connect`, `close`, `AsynchronousServerSocketChannel.close`, `shutdownInput`, `shutdownOutput`), DNS resolution, synchronous filesystem operations (`Files.deleteIfExists`, `Files.createTempFile`, `AsynchronousFileChannel.open`, `FileChannel.open`, or blocking `FileChannel` transfers), blocking synchronization locks, thread sleeps, and unbounded bulk serialization/deserialization or inline pipelined frame processing.
+- **Prohibited on NIO.2 Socket Threads:** Blocking filesystem operations (`Files.createTempFile`, `Files.deleteIfExists`, `AsynchronousFileChannel.open`, `FileChannel.open`, synchronous channel closure), synchronous socket teardown (`channel.close()`, `shutdownInput()`, `shutdownOutput()`, group shutdown), blocking `.get()` waits, blocking DNS resolution, and unbounded bulk codecs.
+- **Required Pattern:** Offload blocking I/O onto a shared daemon virtual-thread executor (such as `BlockingIoExecutor`) using distinct failure semantics per work category: use `executeAlways(preferredExecutor, ...)` for mandatory resource cleanup and teardown so rejected submissions fall back to the always-alive `BlockingIoExecutor.Default` without leaking resources or blocking the caller; use `executeStrictly(requiredExecutor, ...)` for forward-progress blocking I/O (such as file writes, reads, seals, and outbound connection initiation) so submission failures roll back state and propagate explicitly without bypassing caller-configured executor backpressure or shutdown policies; and use `tryExecute(requiredExecutor, ...)` for droppable periodic maintenance (such as coarse watchdog sweeps) that may safely skip a tick when an executor rejects submission. Offload bulk codec or pipelined transport continuations onto dedicated worker executors (`batchCodecExecutor`), re-entering `sequencer` exclusively through non-blocking `sequencer.run` transitions. Prefer zero-allocation `readren.common.Maybe` over `scala.Option` for optional parameters and fields in runtime and transport layers (never wrapping nullable `T | Null` inside `Maybe`), and enforce transport timeouts via coarse periodic watchdogs (`SchedulingExtension`, `CoarseClock`, and connection-scoped `SocketReadObserver` / `SocketWriteObserver` -> `ChannelIoWatchdogMonitor`) rather than per-operation NIO.2 timers or per-message allocations.

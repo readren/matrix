@@ -3,7 +3,7 @@ package cluster.channel
 
 import cluster.misc.{RingLength, VLQ}
 import cluster.serialization.Serializer.SerializationException
-import cluster.serialization.{ProtocolVersion, Serializer}
+import cluster.serialization.{ByteSourceReader, ByteSourceWriter, ChunkedHeapWriter, Deserializer, ProtocolVersion, Serializer}
 import cluster.service.{ChannelId, ChannelOrigin}
 
 import munit.FunSuite
@@ -12,7 +12,7 @@ import readren.common.{BufferByteSource, ByteSource, Maybe}
 import java.io.{ByteArrayOutputStream, EOFException, IOException}
 import java.net.{InetSocketAddress, SocketAddress, SocketOption}
 import java.nio.ByteBuffer
-import java.nio.channels.{AsynchronousSocketChannel, CompletionHandler, InterruptedByTimeoutException}
+import java.nio.channels.{AsynchronousCloseException, AsynchronousSocketChannel, CompletionHandler, InterruptedByTimeoutException}
 import java.util
 import java.util.Collections
 import java.util.concurrent.*
@@ -88,7 +88,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 		override def write(src: ByteBuffer): Future[Integer] = throw new UnsupportedOperationException()
 	}
 
-	private final class ControlledAsyncChannel(scriptedModes: Int => WriteMode = _ => WriteMode.InlineComplete())
+	private class ControlledAsyncChannel(scriptedModes: Int => WriteMode = _ => WriteMode.InlineComplete())
 		extends BaseMockAsyncSocketChannel {
 
 		private val writeCounter = new AtomicInteger(0)
@@ -197,19 +197,32 @@ class PipelinedTransmitterSuite extends FunSuite {
 			val chunks = new ArrayBuffer[Array[Byte]]()
 			var streamAborted = false
 			if trailingStream && readTrailingStreams then {
-				var streamDone = false
-				while !streamDone do {
-					val chunkLen = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
-					if chunkLen == 0L then streamDone = true
-					else if chunkLen == PipelinedTransmitter.CORRUPTED_PACKAGE_SENTINEL then {
+				var messageStreamsDone = false
+				while !messageStreamsDone do {
+					val tag = reader.readByte() & 0xff
+					if tag == PipelinedTransmitter.SUBSTREAM_END_TAG then messageStreamsDone = true
+					else if tag == PipelinedTransmitter.SUBSTREAM_ABORT_TAG then {
 						streamAborted = true
-						streamDone = true
+						messageStreamsDone = true
 					} else {
-						val n = chunkLen.toInt
-						val chunk = new Array[Byte](n)
-						System.arraycopy(wire, pos, chunk, 0, n)
-						pos += n
-						chunks += chunk
+						assertEquals(tag, PipelinedTransmitter.SUBSTREAM_BEGIN_TAG & 0xff)
+						VLQ.decodeUnsignedLong(reader)
+						var substreamDone = false
+						while !substreamDone do {
+							val chunkLen = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
+							if chunkLen == 0L then substreamDone = true
+							else if chunkLen == PipelinedTransmitter.CORRUPTED_PACKAGE_SENTINEL then {
+								streamAborted = true
+								substreamDone = true
+								messageStreamsDone = true
+							} else {
+								val n = chunkLen.toInt
+								val chunk = new Array[Byte](n)
+								System.arraycopy(wire, pos, chunk, 0, n)
+								pos += n
+								chunks += chunk
+							}
+						}
 					}
 				}
 			}
@@ -641,7 +654,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		given Serializer[(Array[Byte], ByteSource)] = (pair, writer) => {
 			writer.putBytes(pair._1)
-			writer.putByteSource(pair._2)
+			ByteSourceWriter.putByteSource(writer, pair._2)
 		}
 
 		transmitter.transmit((ctrl, BufferByteSource(streamBytes)), ProtocolVersion.OF_THIS_PROJECT)(r => reports += r)
@@ -678,7 +691,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 		val readBoom = new IOException("second source boom")
 
 		val failingSource = new ByteSource {
-			override def size: Long = 20L
+			override val size: Long = 20L
 			override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 			override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -699,7 +712,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 		}
 
 		val unreachedSource = new ByteSource {
-			override def size: Long = 10L
+			override val size: Long = 10L
 			override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 			override def openAsyncReader(): ByteSource.AsyncReader = {
@@ -713,7 +726,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		given Serializer[(Int, List[ByteSource])] = (pair, writer) => {
 			writer.putInt(pair._1)
-			pair._2.foreach(writer.putByteSource)
+			pair._2.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 		}
 
 		transmitter.transmit((1, List(BufferByteSource(goodBytes), failingSource, unreachedSource)), ProtocolVersion.OF_THIS_PROJECT) { r =>
@@ -750,7 +763,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 		val reports = new ArrayBuffer[PipelinedTransmitter.Report]()
 
 		val zeroReturnSource = new ByteSource {
-			override def size: Long = 10L
+			override val size: Long = 10L
 			override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 			override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -758,7 +771,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 			}
 		}
 
-		given Serializer[ByteSource] = (src, writer) => writer.putByteSource(src)
+		given Serializer[ByteSource] = (src, writer) => ByteSourceWriter.putByteSource(writer, src)
 
 		transmitter.transmit(zeroReturnSource, ProtocolVersion.OF_THIS_PROJECT)(r => reports += r)
 		assertEquals(reports.size, 1)
@@ -782,7 +795,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		def trackingSource(bytes: Array[Byte], closeCounter: AtomicInteger): ByteSource = new ByteSource {
 			private val delegate = BufferByteSource(bytes)
-			override def size: Long = delegate.size
+			override val size: Long = delegate.size
 			override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
 			override def openAsyncReader(): ByteSource.AsyncReader = {
@@ -799,7 +812,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		given Serializer[List[ByteSource]] = (srcs, writer) => {
 			writer.putUnsignedIntVlq(srcs.size)
-			srcs.foreach(writer.putByteSource)
+			srcs.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 		}
 
 		tx1.transmit(List(trackingSource(sequentialPatternBytes(6), syncReaderClosed)), ProtocolVersion.OF_THIS_PROJECT)(r => reports1 += r)
@@ -820,7 +833,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 		val tx2 = new PipelinedTransmitter[List[ByteSource]](asyncFailChannel, newContext, capacityOfBufferInRing = 16, ringMaxLength = RingLength(4), streamTransferBufferCapacity = 8)
 		val reports2 = new ArrayBuffer[PipelinedTransmitter.Report]()
 		val abortingSource = new ByteSource {
-			override def size: Long = 10L
+			override val size: Long = 10L
 			override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 			override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -855,7 +868,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		given Serializer[(Array[Byte], Option[ByteSource])] = (pair, writer) => {
 			writer.putBytes(pair._1)
-			pair._2.foreach(writer.putByteSource)
+			pair._2.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 		}
 
 		transmitter.transmitWithAttachment((sequentialPatternBytes(10), None), ProtocolVersion.OF_THIS_PROJECT, 1, timeout = 42L, timeUnit = TimeUnit.MILLISECONDS) { (r, id) =>
@@ -897,7 +910,7 @@ class PipelinedTransmitterSuite extends FunSuite {
 
 		given Serializer[(Array[Byte], Option[ByteSource])] = (pair, writer) => {
 			writer.putBytes(pair._1)
-			pair._2.foreach(writer.putByteSource)
+			pair._2.foreach(bs => ByteSourceWriter.putByteSource(writer, bs))
 		}
 
 		transmitter.transmit((sequentialPatternBytes(48), Some(BufferByteSource(sequentialPatternBytes(12)))), ProtocolVersion.OF_THIS_PROJECT) { r =>
@@ -1061,10 +1074,10 @@ class PipelinedTransmitterSuite extends FunSuite {
 			// 3. Cross-thread AsyncReader.read completion executing runTrailingStreamLoop BEFORE read() returns PENDING.
 			val channel3 = new ControlledAsyncChannel(_ => WriteMode.InlineComplete())
 			val tx3 = new PipelinedTransmitter[ByteSource](channel3, newContext, capacityOfBufferInRing = 16, ringMaxLength = RingLength(4), streamTransferBufferCapacity = 5)
-			given Serializer[ByteSource] = (s, w) => w.putByteSource(s)
+			given Serializer[ByteSource] = (s, w) => ByteSourceWriter.putByteSource(w, s)
 			val fullStream = sequentialPatternBytes(37)
 			val earlyCompletionSource = new ByteSource {
-				override def size: Long = fullStream.length.toLong
+				override val size: Long = fullStream.length.toLong
 				override def openChannel(): java.nio.channels.ReadableByteChannel = throw new UnsupportedOperationException()
 				override def transferTo(target: java.nio.channels.WritableByteChannel): Long = throw new UnsupportedOperationException()
 				override def openAsyncReader(): ByteSource.AsyncReader = new ByteSource.AsyncReader {
@@ -1107,5 +1120,379 @@ class PipelinedTransmitterSuite extends FunSuite {
 		} finally {
 			executor.shutdownNow()
 		}
+	}
+
+	test("ByteSourceWriter and ByteSourceReader dispatchers throw UnsupportedOperationException when capability sub-traits are absent") {
+		val plainBuf = ByteBuffer.allocate(64)
+		val plainWriter = new Serializer.Writer {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			protected override def getBuffer(minimumRemaining: Int): ByteBuffer = plainBuf
+			override def position: Int = plainBuf.position()
+		}
+		val plainReader = new Deserializer.Reader {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			override def position: Int = 0
+			override def readByte(): Byte = 0
+			override def peekByte: Byte = 0
+		}
+		val src = BufferByteSource(Array[Byte](1, 2, 3))
+		intercept[UnsupportedOperationException] {
+			ByteSourceWriter.putByteSource(plainWriter, src)
+		}
+		intercept[UnsupportedOperationException] {
+			ByteSourceWriter.putDeferredByteSources(plainWriter, IArray(src))
+		}
+		intercept[UnsupportedOperationException] {
+			ByteSourceReader.readByteSource(plainReader)
+		}
+		intercept[UnsupportedOperationException] {
+			ByteSourceReader.readDeferredByteSources(plainReader)
+		}
+	}
+
+	test("ChunkedHeapWriter supports geometric chunk capacity ramping and optional final chunk trimming") {
+		val writer = new ChunkedHeapWriter(ProtocolVersion(1), chunkCapacity = 64, initialChunkCapacity = 16)
+		val bytes = Array.tabulate[Byte](50)(i => i.toByte)
+		writer.putBytes(bytes)
+		val trimmed = writer.finish(trimFinalChunk = true)
+		assertEquals(trimmed.byteLength, 50L)
+		// Geometric progression from 16 -> 32 -> 64 (clamped to chunkCapacity): 16 + 32 + remaining 2 bytes (trimmed).
+		assertEquals(trimmed.chunks.map(_.capacity()).toSeq, Seq(16, 32, 2))
+		val reassembled = new ByteArrayOutputStream()
+		trimmed.chunks.foreach { bb =>
+			val dup = bb.duplicate()
+			val arr = new Array[Byte](dup.remaining())
+			dup.get(arr)
+			reassembled.write(arr)
+		}
+		assertEquals(reassembled.toByteArray.toSeq, bytes.toSeq)
+
+		val untrimmedWriter = new ChunkedHeapWriter(ProtocolVersion(1), chunkCapacity = 64, initialChunkCapacity = 16)
+		untrimmedWriter.putBytes(Array.fill[Byte](20)(1: Byte))
+		val untrimmed = untrimmedWriter.finish(trimFinalChunk = false)
+		assertEquals(untrimmed.chunks.map(_.capacity()).toSeq, Seq(16, 32))
+	}
+
+	test("putDeferredByteSources frames multiple trailing substreams and clean pre-header abort keeps channel open") {
+		val channel = new ControlledAsyncChannel(_ => WriteMode.InlineComplete())
+		val tx = new PipelinedTransmitter[(Int, IArray[ByteSource])](channel, newContext, capacityOfBufferInRing = 64, ringMaxLength = RingLength(16))
+
+		given Serializer[(Int, IArray[ByteSource])] = (pair, writer) => {
+			writer.putInt(pair._1)
+			ByteSourceWriter.putDeferredByteSources(writer, pair._2)
+		}
+
+		val s1 = sequentialPatternBytes(17)
+		val s2 = sequentialPatternBytes(29)
+		val r1 = ArrayBuffer[PipelinedTransmitter.Report]()
+		tx.transmit((1, IArray[ByteSource](BufferByteSource(s1), BufferByteSource(s2))), ProtocolVersion.OF_THIS_PROJECT)(r1 += _)
+		assertEquals(r1.toList, List(PipelinedTransmitter.Delivered))
+
+		val s1Ok = sequentialPatternBytes(12)
+		val failingOpen = new ByteSource {
+			override val size: Long = 10L
+			override def openChannel(): java.nio.channels.ReadableByteChannel = ???
+			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = ???
+			override def openAsyncReader(): ByteSource.AsyncReader = throw new IOException("fail pre-header second substream")
+		}
+		val r2 = ArrayBuffer[PipelinedTransmitter.Report]()
+		tx.transmit((2, IArray[ByteSource](BufferByteSource(s1Ok), failingOpen)), ProtocolVersion.OF_THIS_PROJECT)(r2 += _)
+		assertEquals(r2.size, 1)
+		assert(r2.head.isInstanceOf[PipelinedTransmitter.ByteSourceProblem])
+
+		// Subsequent clean message transmits cleanly after in-band pre-header abort
+		val s3 = sequentialPatternBytes(9)
+		val r3 = ArrayBuffer[PipelinedTransmitter.Report]()
+		tx.transmit((3, IArray[ByteSource](BufferByteSource(s3))), ProtocolVersion.OF_THIS_PROJECT)(r3 += _)
+		assertEquals(r3.toList, List(PipelinedTransmitter.Delivered))
+
+		val decoded = decodeAllWirePackages(channel.writtenBytes, readTrailingStreams = true)
+		assertEquals(decoded.size, 3)
+		assert(!decoded(0).corrupted && !decoded(0).streamAborted)
+		assertEquals(decoded(0).streamBytes.toSeq, (s1 ++ s2).toSeq)
+		assert(decoded(1).streamAborted)
+		assertEquals(decoded(1).streamBytes.toSeq, s1Ok.toSeq)
+		assert(!decoded(2).corrupted && !decoded(2).streamAborted)
+		assertEquals(decoded(2).streamBytes.toSeq, s3.toSeq)
+	}
+
+	test("serializationExecutor offloads control serialization and initial channel.write across Idle, TransmittingOnly, Case C, and onTransmissionFinished") {
+		val serExec = Executors.newSingleThreadExecutor { runnable =>
+			val t = new Thread(runnable, "tx-serialization-worker")
+			t.setDaemon(true)
+			t
+		}
+		val nioExec = Executors.newSingleThreadExecutor { runnable =>
+			val t = new Thread(runnable, "tx-nio-completion-worker")
+			t.setDaemon(true)
+			t
+		}
+		try {
+			val callerThread = Thread.currentThread()
+			val serializeThreads = new ConcurrentLinkedQueue[Thread]()
+			val writeThreads = new ConcurrentLinkedQueue[Thread]()
+			val channel = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete()) {
+				override def write[A](
+					srcs: Array[ByteBuffer],
+					offset: Int,
+					length: Int,
+					timeout: Long,
+					unit: TimeUnit,
+					attachment: A,
+					handler: CompletionHandler[java.lang.Long, ? >: A]
+				): Unit = {
+					writeThreads.add(Thread.currentThread())
+					super.write(srcs, offset, length, timeout, unit, attachment, handler)
+				}
+			}
+
+			val tx = new PipelinedTransmitter[Int](
+				channel,
+				newContext,
+				capacityOfBufferInRing = 64,
+				ringMaxLength = RingLength(8),
+				serializationExecutor = Maybe.some(serExec)
+			)
+
+			val firstEnteredSerialize = new CountDownLatch(1)
+			val releaseFirstSerialize = new CountDownLatch(1)
+			given Serializer[Int] = (value, writer) => {
+				serializeThreads.add(Thread.currentThread())
+				if value == 1 then {
+					firstEnteredSerialize.countDown()
+					assert(releaseFirstSerialize.await(5, TimeUnit.SECONDS))
+				}
+				writer.putInt(value)
+			}
+
+			val reports = new ConcurrentLinkedQueue[(Int, PipelinedTransmitter.Report)]()
+			val allDone = new CountDownLatch(4)
+			val idleDone = new CountDownLatch(1)
+
+			// Msg 1 claims Idle -> SerializingOnly and offloads to serExec, pausing inside serializer.
+			tx.transmit(1, ProtocolVersion.OF_THIS_PROJECT) { report =>
+				reports.add(1 -> report)
+				allDone.countDown()
+			}
+			assert(firstEnteredSerialize.await(5, TimeUnit.SECONDS))
+
+			// Msg 2 & Msg 3 arrive while SerializingOnly is occupied (enqueued for Case C on serExec).
+			tx.transmit(2, ProtocolVersion.OF_THIS_PROJECT) { report =>
+				reports.add(2 -> report)
+				allDone.countDown()
+			}
+			tx.transmit(3, ProtocolVersion.OF_THIS_PROJECT) { report =>
+				reports.add(3 -> report)
+				allDone.countDown()
+			}
+
+			tx.triggerOnIdle(() => idleDone.countDown())
+			releaseFirstSerialize.countDown()
+
+			// Wait for Msg 1 write to land in ControlledAsyncChannel, then complete writes on nioExec (leaving time for Msg 4 to test TransmittingOnly).
+			val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+			while channel.writeInvocationCount < 1 && System.nanoTime() < deadline do Thread.sleep(2)
+			assert(channel.writeInvocationCount >= 1)
+
+			// Pump pending writes on nioExec repeatedly until Msg 1..3 finish, then submit Msg 4 from TransmittingOnly / Idle.
+			nioExec.execute(() => {
+				while channel.drainPending() > 0 || allDone.getCount > 1 do Thread.sleep(2)
+			})
+			val deadline3 = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+			while allDone.getCount > 1 && System.nanoTime() < deadline3 do Thread.sleep(2)
+
+			tx.transmit(4, ProtocolVersion.OF_THIS_PROJECT) { report =>
+				reports.add(4 -> report)
+				allDone.countDown()
+			}
+			nioExec.execute(() => {
+				val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+				while allDone.getCount > 0 && System.nanoTime() < end do {
+					channel.drainPending()
+					Thread.sleep(2)
+				}
+			})
+
+			assert(allDone.await(5, TimeUnit.SECONDS), "All 4 offloaded messages should complete")
+			assert(idleDone.await(5, TimeUnit.SECONDS), "onIdle callback should fire")
+
+			val serList = serializeThreads.toArray(new Array[Thread](0))
+			assertEquals(serList.length, 4)
+			assert(serList.forall(_.getName == "tx-serialization-worker"), s"Serialization ran on unexpected thread: ${serList.mkString(", ")}")
+
+			val writeList = writeThreads.toArray(new Array[Thread](0))
+			assertEquals(writeList.length, 4)
+			assert(writeList.forall(_ ne callerThread), s"channel.write must never run on caller thread: ${writeList.mkString(", ")}")
+
+			val orderedReports = reports.toArray(new Array[(Int, PipelinedTransmitter.Report)](0)).toList
+			assertEquals(orderedReports, List(1, 2, 3, 4).map(_ -> PipelinedTransmitter.Delivered))
+		} finally {
+			serExec.shutdownNow()
+			nioExec.shutdownNow()
+		}
+	}
+
+	test("serializationExecutor rejection drains affected and queued submissions with TransmissionFailure in FIFO order back to Idle") {
+		val serializeCount = new AtomicInteger(0)
+		val channel = new ControlledAsyncChannel(_ => WriteMode.InlineComplete())
+		val rejectingExec: Executor = (_: Runnable) => throw new RejectedExecutionException("simulated executor shutdown")
+		val tx = new PipelinedTransmitter[Int](
+			channel,
+			newContext,
+			capacityOfBufferInRing = 64,
+			ringMaxLength = RingLength(8),
+			serializationExecutor = Maybe.some(rejectingExec)
+		)
+		given Serializer[Int] = (value, writer) => {
+			serializeCount.incrementAndGet()
+			writer.putInt(value)
+		}
+
+		val r1 = ArrayBuffer[PipelinedTransmitter.Report]()
+		tx.transmit(1, ProtocolVersion.OF_THIS_PROJECT)(r1 += _)
+		assertEquals(r1.size, 1)
+		assert(r1.head.isInstanceOf[PipelinedTransmitter.TransmissionFailure])
+		assertEquals(serializeCount.get(), 0)
+		assertEquals(channel.writeInvocationCount, 0)
+
+		val idleAfterReject = new AtomicBoolean(false)
+		tx.triggerOnIdle(() => idleAfterReject.set(true))
+		assert(idleAfterReject.get(), "Transmitter must return to Idle after serializationExecutor rejection")
+
+		// Also verify pipelined rejection while an earlier message is actively transmitting drains queued submissions in FIFO order.
+		val deferredChan = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete())
+		val serExec = Executors.newSingleThreadExecutor { runnable =>
+			val t = new Thread(runnable, "tx-reject-pipe-worker")
+			t.setDaemon(true)
+			t
+		}
+		try {
+			val rejectSubsequent = new AtomicBoolean(false)
+			val switchableExec: Executor = (task: Runnable) => {
+				if rejectSubsequent.get() then throw new RejectedExecutionException("shut down mid-flight")
+				serExec.execute(task)
+			}
+			val tx2 = new PipelinedTransmitter[Int](
+				deferredChan,
+				newContext,
+				capacityOfBufferInRing = 64,
+				ringMaxLength = RingLength(8),
+				serializationExecutor = Maybe.some(switchableExec)
+			)
+
+			val ordered = new ConcurrentLinkedQueue[(Int, Boolean)]()
+			tx2.transmit(10, ProtocolVersion.OF_THIS_PROJECT) {
+				case PipelinedTransmitter.Delivered => ordered.add(10 -> true)
+				case _ => ordered.add(10 -> false)
+			}
+			val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+			while deferredChan.writeInvocationCount < 1 && System.nanoTime() < deadline do Thread.sleep(2)
+			assertEquals(deferredChan.writeInvocationCount, 1)
+
+			// Now in TransmittingOnly: reject Msg 20 (claims Pipelined -> HandoffPending) and queue Msg 30.
+			rejectSubsequent.set(true)
+			serializeCount.set(0)
+			tx2.transmit(20, ProtocolVersion.OF_THIS_PROJECT) {
+				case PipelinedTransmitter.Delivered => ordered.add(20 -> true)
+				case _ => ordered.add(20 -> false)
+			}
+			tx2.transmit(30, ProtocolVersion.OF_THIS_PROJECT) {
+				case PipelinedTransmitter.Delivered => ordered.add(30 -> true)
+				case _ => ordered.add(30 -> false)
+			}
+
+			val idleLatch = new CountDownLatch(1)
+			tx2.triggerOnIdle(() => idleLatch.countDown())
+
+			assertEquals(deferredChan.drainPending(), 1)
+			assert(idleLatch.await(5, TimeUnit.SECONDS), "Pipeline must return to Idle after draining rejected submissions")
+			assertEquals(serializeCount.get(), 0, "Rejected messages must never invoke Serializer.serialize")
+			assertEquals(deferredChan.writeInvocationCount, 1, "Rejected messages must never write to socket channel")
+			assertEquals(ordered.toArray(new Array[(Int, Boolean)](0)).toList, List(10 -> true, 20 -> false, 30 -> false))
+		} finally {
+			serExec.shutdownNow()
+		}
+	}
+
+	test("ChannelIoWatchdogMonitor tracks PipelinedTransmitter, Transmitter, and SequentialTransmitter write progress, read correlation, and markTimedOut translation") {
+		given intSer: Serializer[Int] = (msg, writer) => writer.putInt(msg)
+		given pairSer: Serializer[(Int, ByteSource)] = (pair, writer) => {
+			writer.putInt(pair._1)
+			ByteSourceWriter.putByteSource(writer, pair._2)
+		}
+		val clock = new CoarseClock()
+		clock.advanceTick() // tick = 2
+
+		val pChan = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete())
+		val pMonitor = new ChannelIoWatchdogMonitor(clock)
+		val pTx = new PipelinedTransmitter[Int](pChan, newContext, socketWriteObserver = pMonitor)
+		assertEquals(pMonitor.activeWriteStartTick, 0L)
+		assertEquals(pMonitor.lastWriteActivityTick, 0L)
+		val pReports = new ArrayBuffer[PipelinedTransmitter.Report]()
+		pTx.transmit(42, ProtocolVersion.OF_THIS_PROJECT)(pReports += _)
+		assertEquals(pMonitor.activeWriteStartTick, 2L)
+		assertEquals(pMonitor.lastWriteActivityTick, 2L)
+		val pTimeout = new TimeoutException("pipelined write stall")
+		pMonitor.markTimedOut(pTimeout)
+		pChan.pollPending().nn.completeFailure(new AsynchronousCloseException())
+		assertEquals(pMonitor.activeWriteStartTick, 0L)
+		assertEquals(pReports.head.asInstanceOf[PipelinedTransmitter.TransmissionFailure].cause, pTimeout)
+
+		// Verify multi-chunk trailing-stream write updates activeWriteStartTick + monotonic lastWriteActivityTick across idle gaps and suppresses false read expiration while active.
+		clock.advanceTick() // tick = 3
+		val pStreamChan = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete())
+		val sMonitor = new ChannelIoWatchdogMonitor(clock)
+		sMonitor.onSocketReadStarted() // read starts at tick 3
+		assertEquals(sMonitor.activeReadStartTick, 3L)
+		val pStreamTx = new PipelinedTransmitter[(Int, ByteSource)](pStreamChan, newContext, streamTransferBufferCapacity = 4, socketWriteObserver = sMonitor)
+		val sReports = new ArrayBuffer[PipelinedTransmitter.Report]()
+		pStreamTx.transmit((1, BufferByteSource(Array[Byte](1, 2, 3, 4, 5, 6))), ProtocolVersion.OF_THIS_PROJECT)(sReports += _)
+		assertEquals(sMonitor.activeWriteStartTick, 3L)
+		assertEquals(sMonitor.lastWriteActivityTick, 3L)
+		clock.advanceTick() // tick = 4
+		pStreamChan.pollPending().nn.completeSuccess() // finishes control frame, starts first 4-byte stream chunk at tick 4
+		assertEquals(sMonitor.activeWriteStartTick, 4L)
+		assertEquals(sMonitor.lastWriteActivityTick, 4L)
+		clock.advanceTick() // tick = 5
+		while sReports.isEmpty do pStreamChan.drainPending()
+		assertEquals(sReports.toList, List(PipelinedTransmitter.Delivered))
+		assertEquals(sMonitor.activeWriteStartTick, 0L)
+		assertEquals(sMonitor.lastWriteActivityTick, 5L)
+		// Even with an old readStart (tick 3) and activeWriteStartTick == 0L, readTimeoutTicks = 5 does not expire at tick 7 because lastWriteActivityTick is 5 (7 - 5 = 2 < 5).
+		assert(!sMonitor.isReadExpired(7L, 5L))
+		// Once currentTick - lastWriteActivityTick >= 5 (10 - 5 = 5), read expires deterministically.
+		assert(sMonitor.isReadExpired(10L, 5L))
+
+		// Single-flight Transmitter parity.
+		clock.advanceTick() // tick = 6
+		val tChan = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete())
+		val tMonitor = new ChannelIoWatchdogMonitor(clock)
+		val tTx = new Transmitter(tChan, newContext, socketWriteObserver = tMonitor)
+		assertEquals(tMonitor.activeWriteStartTick, 0L)
+		val tReports = new ArrayBuffer[Transmitter.Report]()
+		tTx.transmit(7, ProtocolVersion.OF_THIS_PROJECT)(tReports += _)
+		assertEquals(tMonitor.activeWriteStartTick, 6L)
+		assertEquals(tMonitor.lastWriteActivityTick, 6L)
+		val tTimeout = new TimeoutException("single-flight write stall")
+		tMonitor.markTimedOut(tTimeout)
+		tChan.pollPending().nn.completeFailure(new AsynchronousCloseException())
+		assertEquals(tMonitor.activeWriteStartTick, 0L)
+		assertEquals(tReports.head.asInstanceOf[Transmitter.TransmissionFailure].cause, tTimeout)
+
+		// SequentialTransmitter parity.
+		clock.advanceTick() // tick = 7
+		val sqChan = new ControlledAsyncChannel(_ => WriteMode.DeferredComplete())
+		val sqMonitor = new ChannelIoWatchdogMonitor(clock)
+		val sqTx = new SequentialTransmitter[Int](sqChan, newContext, socketWriteObserver = sqMonitor)
+		assertEquals(sqMonitor.activeWriteStartTick, 0L)
+		val sqReports = new ArrayBuffer[SequentialTransmitter.Report]()
+		sqTx.transmit(9, ProtocolVersion.OF_THIS_PROJECT)(sqReports += _)
+		assertEquals(sqMonitor.activeWriteStartTick, 7L)
+		assertEquals(sqMonitor.lastWriteActivityTick, 7L)
+		val sqTimeout = new TimeoutException("sequential write stall")
+		sqMonitor.markTimedOut(sqTimeout)
+		sqChan.pollPending().nn.completeFailure(new AsynchronousCloseException())
+		assertEquals(sqMonitor.activeWriteStartTick, 0L)
+		assertEquals(sqReports.head.asInstanceOf[SequentialTransmitter.TransmissionFailure].cause, sqTimeout)
 	}
 }

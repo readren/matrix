@@ -3,7 +3,7 @@ package nio2
 
 import ClusterWireProtocolTest.*
 import protocol.*
-import readren.common.{BufferByteSource, Maybe}
+import readren.common.{BufferByteSource, ByteSource, Maybe}
 import readren.consensus.ConsensusWireTypesCdm
 import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
 import readren.nexus.cluster.serialization.*
@@ -71,6 +71,71 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 		decoded
 	}
 
+	private def roundTripMessageWithStaging(frame: ClusterWireMessage, bufferCapacity: Int = 16384): ClusterWireMessage = {
+		val buffer = ByteBuffer.allocate(bufferCapacity)
+		val staged = new java.util.ArrayDeque[ByteSource]()
+		def enqueueCopy(source: ByteSource): Unit = {
+			val ch = source.openChannel()
+			try {
+				val size = source.size.toInt
+				val copy = new Array[Byte](size)
+				val dst = ByteBuffer.wrap(copy)
+				while dst.hasRemaining && ch.read(dst) >= 0 do ()
+				assertEquals(dst.remaining(), 0)
+				staged.addLast(new BufferByteSource(ByteBuffer.wrap(copy)))
+			} finally ch.close()
+		}
+		val writer = new Serializer.Writer with ByteSourceWriter {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			protected override def getBuffer(minimumRemaining: Int): ByteBuffer = buffer
+			override def position: Int = buffer.position()
+			override def putByteSource(source: ByteSource): Unit = {
+				if source.size < 0L then throw new Serializer.SerializationException(position, s"Negative size ${source.size}")
+				putUnsignedLongVlq(source.size)
+				if source.size > 0L then enqueueCopy(source)
+			}
+			override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+				sources.foreach { s =>
+					if s.size <= 0L then throw new Serializer.SerializationException(position, s"Non-positive deferred size ${s.size}")
+				}
+				putUnsignedIntVlq(sources.length)
+				sources.foreach(enqueueCopy)
+			}
+		}
+		val reader = new Deserializer.Reader with ByteSourceReader {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			override def position: Int = buffer.position()
+			override def readByte(): Byte = {
+				if buffer.remaining() < 1 then throw new Deserializer.DeserializationException(buffer.position(), "Unexpected end of buffer")
+				buffer.get()
+			}
+			override def peekByte: Byte = {
+				if buffer.remaining() < 1 then throw new Deserializer.DeserializationException(buffer.position(), "Unexpected end of buffer")
+				buffer.get(buffer.position())
+			}
+			override def readByteSource(): ByteSource = {
+				val declaredSize = readUnsignedLongVlq()
+				if declaredSize < 0L then throw new Deserializer.NegativeLengthException(position, declaredSize, "ByteSource")
+				if declaredSize == 0L then BufferByteSource(Array.emptyByteArray)
+				else {
+					val src = staged.removeFirst()
+					assertEquals(src.size, declaredSize)
+					src
+				}
+			}
+			override def readDeferredByteSources(): IArray[ByteSource] = {
+				val count = readUnsignedIntVlq()
+				IArray.tabulate(count)(_ => staged.removeFirst())
+			}
+		}
+		wireProtocol.clusterWireMessageSerializer.serialize(frame, writer)
+		buffer.flip()
+		val decoded = wireProtocol.clusterWireMessageDeserializer.deserialize(reader)
+		assertEquals(buffer.remaining(), 0, "Buffer should be fully consumed after deserialization")
+		assert(staged.isEmpty)
+		decoded
+	}
+
 	//// 1. CorrelationId Circular Arithmetic & Staleness Tests ////
 
 	test("CorrelationId Initial value is 0") {
@@ -117,25 +182,25 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	test("PeerHandshake round-trip serialization") {
 		val frame = PeerHandshake("node-alpha", Set(ProtocolVersion(1), ProtocolVersion(2)), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
 	test("ClientHandshake round-trip serialization") {
 		val frame = ClientHandshake(Set(ProtocolVersion(1)))
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
 	test("HandshakeAck round-trip serialization") {
 		val frame = HandshakeAck("node-beta", ProtocolVersion(1), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
 	test("HandshakeReject round-trip serialization") {
 		val frame = HandshakeReject("Incompatible protocol version")
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -144,14 +209,14 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 	test("HowAreYou request round-trip serialization") {
 		val stateInfo = StateInfo(term(3), ER_CANDIDATE, term(2), 15L, term(3), 18L)
 		val frame = HowAreYou(CorrelationId(101.toShort), stateInfo)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
 	test("RequestBallot request round-trip serialization") {
 		val stateInfo = StateInfo(term(4), ER_JOINER, term(3), 20L, term(4), 25L)
 		val frame = RequestBallot(CorrelationId(102.toShort), stateInfo)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -170,14 +235,17 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 			leaderCommit = 10L,
 			termAtLeaderCommit = term(2)
 		)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		decoded match {
 			case dec: AppendRecords =>
 				assertEquals(dec.correlationId, frame.correlationId)
 				assertEquals(dec.inquirerTerm, frame.inquirerTerm)
 				assertEquals(dec.prevLogIndex, frame.prevLogIndex)
 				assertEquals(dec.prevLogTerm, frame.prevLogTerm)
-				assertEquals(dec.batch.toSeq, frame.batch.toSeq)
+				dec.batch match {
+					case RecordBatch.Records(decRecords) => assertEquals(decRecords.toSeq, records.toSeq)
+					case other => fail(s"Expected RecordBatch.Records but got $other")
+				}
 				assertEquals(dec.leaderCommit, frame.leaderCommit)
 				assertEquals(dec.termAtLeaderCommit, frame.termAtLeaderCommit)
 			case other =>
@@ -203,7 +271,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 			leaderCommit = 50L,
 			termAtLeaderCommit = term(3)
 		)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		decoded match {
 			case dec: InstallSnapshot =>
 				assertEquals(dec.correlationId, frame.correlationId)
@@ -212,7 +280,10 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 				assertEquals(dec.snapshot.lastIncludedRecordTerm, frame.snapshot.lastIncludedRecordTerm)
 				assertEquals(dec.snapshot.latestElectorateChange, frame.snapshot.latestElectorateChange)
 				assertEquals(dec.snapshot.stateMachineSnapshot.size, payload.size)
-				assertEquals(dec.batch.toSeq, frame.batch.toSeq)
+				dec.batch match {
+					case RecordBatch.Records(decRecords) => assertEquals(decRecords.toSeq, Seq.empty)
+					case other => fail(s"Expected RecordBatch.Records but got $other")
+				}
 				assertEquals(dec.leaderCommit, frame.leaderCommit)
 				assertEquals(dec.termAtLeaderCommit, frame.termAtLeaderCommit)
 			case other =>
@@ -222,7 +293,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	test("PermitQuiescence request round-trip serialization") {
 		val frame = PermitQuiescence(CorrelationId(105.toShort), 75L)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -231,7 +302,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 	test("HowAreYouReply response round-trip serialization") {
 		val stateInfo = StateInfo(term(5), ER_NONE, term(4), 100L, term(5), 105L)
 		val frame = HowAreYouReply(CorrelationId(201.toShort), stateInfo)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -271,7 +342,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	test("PermitQuiescenceReply response round-trip serialization") {
 		val frame = PermitQuiescenceReply(CorrelationId(207.toShort))
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -279,7 +350,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	test("SubmitClientCommand request round-trip serialization") {
 		val frame = SubmitClientCommand(CorrelationId(301.toShort), "put user:1001 alice", FIRST_ATTEMPT)
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -296,7 +367,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	test("SubmitElectorateChange request round-trip serialization") {
 		val frame = SubmitElectorateChange(CorrelationId(305.toShort), "electorate-req-1", Set("node-1", "node-2", "node-3"))
-		val decoded = roundTripMessage(frame)
+		val decoded = roundTripMessageWithStaging(frame)
 		assertEquals(decoded, frame)
 	}
 
@@ -421,7 +492,12 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 				case dec: AppendRecords =>
 					assertEquals(dec.correlationId, appendReq.correlationId)
 					assertEquals(dec.inquirerTerm, appendReq.inquirerTerm)
-					assertEquals(dec.batch.toSeq, appendReq.batch.toSeq)
+					(dec.batch, appendReq.batch) match {
+						case (RecordBatch.Records(decRecords), RecordBatch.Records(expectedRecords)) =>
+							assertEquals(decRecords.toSeq, expectedRecords.toSeq)
+						case other =>
+							fail(s"Expected RecordBatch.Records pair but got $other")
+					}
 				case other => fail(s"Expected AppendRecords but got $other")
 			}
 
@@ -445,7 +521,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 			tempSnapFile.toFile.deleteOnExit()
 			val snapBytes = "cluster-wire-protocol-streaming-snapshot-content-123456789".getBytes(StandardCharsets.UTF_8)
 			java.nio.file.Files.write(tempSnapFile, snapBytes)
-			val snapPayload = new readren.common.FileByteSource(tempSnapFile, deleteOnClose = false)
+			val snapPayload = new readren.common.FileByteSource(tempSnapFile, size = snapBytes.length.toLong, deleteOnClose = false)
 			val installSnap = InstallSnapshot(
 				correlationId = CorrelationId(3.toShort),
 				inquirerTerm = term(4),

@@ -3,7 +3,7 @@ type: "How-To"
 title: "Cluster Binary Serialization Developer Guide"
 description: "Practical guide and mental model for cluster binary serializer and deserializer derivation, illustrating synthesized code across type structures, nesting modes, and discrimination criteria."
 tags: ["user-guide", "nexus", "serialization", "cluster"]
-timestamp: "2026-11-13T16:34:00Z"
+timestamp: "2026-11-24T01:45:00Z"
 ---
 
 # Cluster Binary Serialization Developer Guide
@@ -409,20 +409,20 @@ given Serializer[SnapshotPackage] = Serializer.derive[SnapshotPackage]
 given Deserializer[SnapshotPackage] = Deserializer.derive[SnapshotPackage]
 ```
 
-- **Serialization Path:** When `CommonSerializers.derivedSerializer` processes a `ByteSource` field, it does not write raw byte content into the active transport buffer. Instead, it invokes `writer.putByteSource(payload)`, enqueueing the byte source instance onto the writer's deferred byte source queue (`pendingByteSources`).
-- **Deserialization Path:** When `CommonSerializers.derivedDeserializer` reads a `ByteSource` field, it invokes `reader.readByteSource()`, which dequeues a pre-delivered, fully-staged `ByteSource` instance from the reader's staging queue (`pendingByteSinks`).
+- **Serialization Path:** When `CommonSerializers` serializes a `ByteSource` field, it never writes raw stream bytes into the control buffer. Instead, it requires the active `Writer` to implement the `ByteSourceWriter` capability sub-trait and invokes `putByteSource(payload)` (throwing `UnsupportedOperationException` otherwise), encoding only metadata inline while enqueueing the `ByteSource` instance onto the transport's deferred stream queue. Codecs must never close `ByteSource` inputs during `serialize`, and callers must ensure each enqueued `ByteSource` stays readable until trailing-stream transmission finishes.
+- **Deserialization Path:** When `CommonSerializers` deserializes a `ByteSource` field, it requires the active `Reader` to implement the `ByteSourceReader` capability sub-trait and invokes `readByteSource()`, which reserves an inbound staging sink and immediately returns a deferred `ByteSource` handle without touching its bytes. Deserializers must never open or read returned `ByteSource` handles (or elements of `readDeferredByteSources()`) inside `deserialize`; closing those handles belongs to post-delivery message ownership.
 
 ### Wire Framing & Trailing Stream Architecture
 
 The transport layer (`PipelinedTransmitter` or legacy `Transmitter`, paired with `Receiver`) manages the physical transfer of queued byte sources transparently:
 
-1. **Control Package Header:** The transmitter (`PipelinedTransmitter` in its serialization stage, or legacy `Transmitter`) serializes the control package in-line across `DualEndedCircularStorage` buffers. If `pendingByteSources` contains one or more entries, the package terminates with the reserved wire sentinel `STREAM_FOLLOWS_SENTINEL` (`0xffff_fffdL`).
-2. **Chunked Trailing Stream:** Immediately following the control package, the transmitter flushes each queued byte source in FIFO order through non-blocking `ByteSource.AsyncReader` instances into a reusable direct transfer buffer (64 KiB by default). Byte sources are framed on the wire as length-prefixed chunks (`VLQ32(n)` followed by `n` raw bytes), terminating with `0x00` on clean completion or `CORRUPTED_PACKAGE_SENTINEL` (`0xffff_fffeL`) on in-band transmission aborts.
-3. **Eager Pre-Delivery Reception:** Upon reading `STREAM_FOLLOWS_SENTINEL`, `Receiver` deserializes the control package to determine the number and sizes of incoming byte sources, allocating staging sinks (`ByteSink`) via `ByteSink.Allocator`. It then streams all incoming trailing chunks directly into the staging sinks prior to delivering the message to the application callback.
+1. **Control Package Header:** The transmitter (`PipelinedTransmitter` in its serialization stage, or legacy `Transmitter`) serializes the control package in-line across `DualEndedCircularStorage` buffers. If the deferred queue contains one or more entries, the package terminates with the reserved wire sentinel `STREAM_FOLLOWS_SENTINEL` (`0xffff_fffdL`).
+2. **Self-Framed Trailing Substreams:** Immediately following the control package, the transmitter emits each queued `ByteSource` as a self-framed substream starting with `SUBSTREAM_BEGIN_TAG` (`0x01`) and `VLQ64(substreamSize > 0)`, followed by length-prefixed chunks (`VLQ32(n > 0)` + `n` raw bytes) read via non-blocking `ByteSource.AsyncReader` and ending cleanly with `0x00` (or `CORRUPTED_PACKAGE_SENTINEL` on mid-substream abort). Once all substreams finish, the trailing stream terminates with `SUBSTREAM_END_TAG` (`0x00`) or `SUBSTREAM_ABORT_TAG` (`0x02`).
+3. **Eager Pre-Delivery Reception & Fail-Fast Control Faults:** Upon reading `STREAM_FOLLOWS_SENTINEL`, `Receiver` deserializes the control package. If control deserialization raises a fault, `Receiver` tears down the channel immediately and discards queued sinks without draining trailing stream bytes. Otherwise, `Receiver` streams incoming trailing substreams into allocated `ByteSink` staging targets prior to delivering the message to the application callback.
 
 ### Staging Configuration (`ByteSink.Allocator`)
 
 `Receiver` configures byte source staging via `ByteSink.Allocator` (with `DefaultAllocator` provided as the baseline implementation):
 
 - **Small Streams ($\le 64$ KiB):** Staged in heap memory buffers (`BufferByteSink` / `BufferByteSource`) with zero disk I/O and zero off-heap direct-memory cleaner overhead.
-- **Large Streams ($> 64$ KiB):** Staged in temporary disk files (`FileByteSource`) via asynchronous NIO channels, ensuring direct memory consumption in `DualEndedCircularStorage` remains strictly $O(1)$ regardless of stream size.
+- **Large Streams ($> 64$ KiB):** Staged in temporary disk files (`FileByteSink` / `FileByteSource`) whose collision-resistant paths are generated purely in memory and whose `FileChannel` opens, tail flushes, async `seal(attachment, handler)` commits, fault `discard()` cleanups, and reference-counted `Files.deleteIfExists` unlinks execute strictly asynchronously on `BlockingIoExecutor`, keeping direct memory consumption in `DualEndedCircularStorage` $O(1)$ and avoiding any blocking filesystem syscalls on NIO.2 socket or `sequencer` threads.

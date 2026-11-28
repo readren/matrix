@@ -272,12 +272,12 @@ object CommonSerializers {
 
 	//// ByteSource
 	private val byteSourceSerializer: Serializer[ByteSource] =
-		(message: ByteSource, writer: Serializer.Writer) => writer.putByteSource(message)
+		(message: ByteSource, writer: Serializer.Writer) => ByteSourceWriter.putByteSource(writer, message)
 
 	given Serializer[ByteSource] = byteSourceSerializer
 
 	private val byteSourceDeserializer: Deserializer[ByteSource] =
-		(reader: Deserializer.Reader) => reader.readByteSource()
+		(reader: Deserializer.Reader) => ByteSourceReader.readByteSource(reader)
 
 	given Deserializer[ByteSource] = byteSourceDeserializer
 

@@ -3,7 +3,7 @@ package cluster.channel
 
 import cluster.misc.{RingLength, VLQ}
 import cluster.serialization.Serializer.SerializationException
-import cluster.serialization.{ProtocolVersion, Serializer}
+import cluster.serialization.{ByteSourceWriter, ProtocolVersion, Serializer}
 import cluster.service.{ChannelId, ChannelOrigin}
 
 import munit.FunSuite
@@ -400,7 +400,7 @@ class TransmitterHandoffSuite extends FunSuite {
 
 		given Serializer[(Array[Byte], readren.common.ByteSource)] = (msg, writer) => {
 			writer.putBytes(msg._1)
-			writer.putByteSource(msg._2)
+			ByteSourceWriter.putByteSource(writer, msg._2)
 		}
 
 		transmitter.transmit((controlPrefix, source), ProtocolVersion.OF_THIS_PROJECT)(report => reports += report)
@@ -420,6 +420,9 @@ class TransmitterHandoffSuite extends FunSuite {
 		assertEquals(sentinel, Transmitter.STREAM_FOLLOWS_SENTINEL)
 
 		val streamed = new ByteArrayOutputStream()
+		assertEquals(reader.readByte().toInt & 0xff, Transmitter.SUBSTREAM_BEGIN_TAG & 0xff)
+		val declaredSize = VLQ.decodeUnsignedLong(reader)
+		assertEquals(declaredSize, streamBytes.length.toLong)
 		var streamDone = false
 		while !streamDone do {
 			val chunkLen = VLQ.decodeUnsignedInt(reader)
@@ -429,6 +432,7 @@ class TransmitterHandoffSuite extends FunSuite {
 				pos += chunkLen
 			}
 		}
+		assertEquals(reader.readByte().toInt & 0xff, Transmitter.SUBSTREAM_END_TAG & 0xff)
 		assertEquals(pos, wire.length)
 		assertEquals(streamed.toByteArray.toSeq, streamBytes.toSeq)
 		assert(controlOut.startsWith(controlPrefix))
@@ -446,7 +450,7 @@ class TransmitterHandoffSuite extends FunSuite {
 		val streamBytes = sequentialPatternBytes(18)
 		val spySource = new readren.common.ByteSource {
 			private val delegate = readren.common.BufferByteSource(streamBytes)
-			override def size: Long = delegate.size
+			override val size: Long = delegate.size
 			override def openChannel(): ReadableByteChannel = delegate.openChannel()
 			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
 			override def openAsyncReader(): readren.common.ByteSource.AsyncReader = new readren.common.ByteSource.AsyncReader {
@@ -461,7 +465,7 @@ class TransmitterHandoffSuite extends FunSuite {
 
 		given Serializer[(Array[Byte], readren.common.ByteSource)] = (msg, writer) => {
 			writer.putBytes(msg._1)
-			writer.putByteSource(msg._2)
+			ByteSourceWriter.putByteSource(writer, msg._2)
 		}
 
 		val firstMsg = (sequentialPatternBytes(6), spySource)
@@ -633,5 +637,91 @@ class TransmitterHandoffSuite extends FunSuite {
 			ioExecutor.shutdownNow()
 			callerExecutors.foreach(_.shutdownNow())
 		}
+	}
+
+	test("single-flight Transmitter supports putDeferredByteSources and preserves channel after second-substream pre-header abort") {
+		val channel = new ControlledAsyncChannel(_ => WriteMode.InlineComplete())
+		val transmitter = new Transmitter(channel, newContext, capacityOfBufferInRing = 64, ringMaxLength = RingLength(16))
+
+		given Serializer[(Int, IArray[readren.common.ByteSource])] = (pair, writer) => {
+			writer.putInt(pair._1)
+			ByteSourceWriter.putDeferredByteSources(writer, pair._2)
+		}
+
+		val p1 = sequentialPatternBytes(15)
+		val p2 = sequentialPatternBytes(21)
+		val reports = new ArrayBuffer[Transmitter.Report]()
+		transmitter.transmit((1, IArray[readren.common.ByteSource](readren.common.BufferByteSource(p1), readren.common.BufferByteSource(p2))), ProtocolVersion.OF_THIS_PROJECT)(reports += _)
+		assertEquals(reports.toList, List(Transmitter.Delivered))
+
+		val failingSecond = new readren.common.ByteSource {
+			override val size: Long = 10L
+			override def openChannel(): ReadableByteChannel = ???
+			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = ???
+			override def openAsyncReader(): readren.common.ByteSource.AsyncReader = throw new IOException("pre-header failure")
+		}
+		val p1BeforeAbort = sequentialPatternBytes(8)
+		val failMsg = (2, IArray[readren.common.ByteSource](readren.common.BufferByteSource(p1BeforeAbort), failingSecond))
+		val failReports = new ArrayBuffer[Transmitter.Report]()
+		transmitter.transmit(failMsg, ProtocolVersion.OF_THIS_PROJECT)(failReports += _)
+		assertEquals(failReports.size, 1)
+		assert(failReports.head.isInstanceOf[Transmitter.ByteSourceProblem])
+
+		val p3 = sequentialPatternBytes(7)
+		val followReports = new ArrayBuffer[Transmitter.Report]()
+		transmitter.transmit((3, IArray[readren.common.ByteSource](readren.common.BufferByteSource(p3))), ProtocolVersion.OF_THIS_PROJECT)(followReports += _)
+		assertEquals(followReports.toList, List(Transmitter.Delivered))
+
+		val wire = channel.writtenBytes
+		var pos = 0
+		val reader: VLQ.ByteReader = () => {
+			val b = wire(pos)
+			pos += 1
+			b
+		}
+		// Skip message 1 control + trailing substreams, verify tags
+		def skipOnePackage(): (Boolean, Array[Byte]) = {
+			var frameDone = false
+			while !frameDone do {
+				val len = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
+				if len == 0L || len == Transmitter.STREAM_FOLLOWS_SENTINEL then frameDone = true
+				else pos += len.toInt
+			}
+			val out = new ByteArrayOutputStream()
+			var aborted = false
+			var done = false
+			while !done do {
+				val tag = reader.readByte() & 0xff
+				if tag == Transmitter.SUBSTREAM_END_TAG then done = true
+				else if tag == Transmitter.SUBSTREAM_ABORT_TAG then {
+					aborted = true
+					done = true
+				} else {
+					assertEquals(tag, Transmitter.SUBSTREAM_BEGIN_TAG & 0xff)
+					VLQ.decodeUnsignedLong(reader)
+					var subDone = false
+					while !subDone do {
+						val chunkLen = Integer.toUnsignedLong(VLQ.decodeUnsignedInt(reader))
+						if chunkLen == 0L then subDone = true
+						else if chunkLen == Transmitter.CORRUPTED_PACKAGE_SENTINEL then {
+							aborted = true
+							subDone = true
+							done = true
+						} else {
+							out.write(wire, pos, chunkLen.toInt)
+							pos += chunkLen.toInt
+						}
+					}
+				}
+			}
+			(aborted, out.toByteArray)
+		}
+		val res1 = skipOnePackage()
+		val res2 = skipOnePackage()
+		val res3 = skipOnePackage()
+		assertEquals(pos, wire.length)
+		assert(!res1._1 && res1._2.toSeq == (p1 ++ p2).toSeq)
+		assert(res2._1 && res2._2.toSeq == p1BeforeAbort.toSeq)
+		assert(!res3._1 && res3._2.toSeq == p3.toSeq)
 	}
 }

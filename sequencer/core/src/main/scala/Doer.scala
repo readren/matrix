@@ -59,6 +59,7 @@ object Doer {
  * - Sequential execution is instance-specific: Each [[Doer]] instance manages its own sequence of actions.
  * - Routines passed to primitive's operations are executed in the same sequential scope as the [[Doer]] instance that owns the primitive.
  * - Primitives across different [[Doer]] instances are independent and may run concurrently.
+ * - '''Never Block the Sequencer:''' Because a [[Doer]] serializes all tasks assigned to it (and cooperative providers multiplex many doers onto a shared worker pool), routines executing on a [[Doer]] must never perform blocking I/O (socket open/connect/close, DNS resolution, synchronous filesystem metadata/unlinking, or blocking channel transfers), acquire blocking locks, sleep, or execute unbounded bulk codec/serialization loops inline; offload such work onto dedicated I/O or codec executors and post results back via [[Doer.run]].
  * ==Note:==
  * See [[Doer.executeSequentially()]].
  *

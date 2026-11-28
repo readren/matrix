@@ -5,6 +5,8 @@ import cluster.channel.SequentialTransmitter.*
 import cluster.misc.RingLength
 import cluster.serialization.{ProtocolVersion, Serializer}
 
+import readren.common.Maybe
+
 import java.lang.invoke.VarHandle
 import java.nio.channels.AsynchronousSocketChannel
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
@@ -105,6 +107,7 @@ object SequentialTransmitter {
  * @param ringMinLengthOnIdle The minimum number of buffers retained on idle transitions.
  * @param streamTransferBufferCapacity The capacity of the direct buffer used to transfer streaming chunks.
  * @param maxGatheringBuffers The maximum number of [[java.nio.ByteBuffer]] entries submitted per gathering socket write call.
+ * @param socketWriteObserver Connection-scoped observer notified of physical socket write lifecycle events for external coarse watchdog monitoring (defaults to [[SocketWriteObserver.NoOp]]).
  * @tparam M The type of messages to transmit. */
 class SequentialTransmitter[M](
 	channel: AsynchronousSocketChannel,
@@ -113,9 +116,10 @@ class SequentialTransmitter[M](
 	ringMaxLength: RingLength = DEFAULT_RING_MAX_LENGTH,
 	val ringMinLengthOnIdle: RingLength = DEFAULT_RING_MIN_LENGTH_ON_IDLE,
 	val streamTransferBufferCapacity: Int = DEFAULT_STREAM_TRANSFER_BUFFER_CAPACITY,
-	val maxGatheringBuffers: Int = DEFAULT_MAX_GATHERING_BUFFERS
+	val maxGatheringBuffers: Int = DEFAULT_MAX_GATHERING_BUFFERS,
+	val socketWriteObserver: SocketWriteObserver = SocketWriteObserver.NoOp
 ) {
-	private val transmitter = new Transmitter(channel, context, capacityOfBufferInRing, ringMaxLength, streamTransferBufferCapacity, maxGatheringBuffers)
+	private val transmitter = new Transmitter(channel, context, capacityOfBufferInRing, ringMaxLength, streamTransferBufferCapacity, maxGatheringBuffers, socketWriteObserver)
 
 	/** Lock-free atomic [[SequentialTransmitter.CoordinationState]] packing [[SequentialTransmitter.StageState]] and `queuedCount` across caller threads, completion threads, and [[pruneTo]]. */
 	private val coordinationState: AtomicInteger = new AtomicInteger(CoordinationState.Idle.toInt)
@@ -151,12 +155,12 @@ class SequentialTransmitter[M](
 	/** Enqueues or immediately starts transmitting a message through the underlying [[Transmitter]].
 	 * @param message The message to transmit.
 	 * @param msgVersion The protocol version for the message.
-	 * @param timeout The transmission timeout.
-	 * @param timeUnit The timeout unit.
+	 * @param timeout The transmission timeout (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The timeout unit (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onTransmissionComplete Callback invoked in FIFO submission order when transmission completes.
 	 * @param serializer The serializer for the message type.
 	 * @throws java.util.concurrent.RejectedExecutionException if the transmitter is busy and the wait queue has reached [[SequentialTransmitter.MsgQueueMaxLength]]. */
-	def transmit(message: M, msgVersion: ProtocolVersion, timeout: Long = 1, timeUnit: TimeUnit = TimeUnit.SECONDS)(onTransmissionComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
+	def transmit(message: M, msgVersion: ProtocolVersion, timeout: Long = 0L, timeUnit: TimeUnit = TimeUnit.MILLISECONDS)(onTransmissionComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
 		transmitWithAttachment[Report => Unit](message, msgVersion, onTransmissionComplete, timeout, timeUnit)(invokeWithoutAttachment)
 	}
 
@@ -164,8 +168,8 @@ class SequentialTransmitter[M](
 	 * @param message The message to transmit.
 	 * @param msgVersion The protocol version for the message.
 	 * @param attachment An arbitrary attachment passed through to `onTransmissionComplete`.
-	 * @param timeout The transmission timeout.
-	 * @param timeUnit The timeout unit.
+	 * @param timeout The transmission timeout (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The timeout unit (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onTransmissionComplete Callback invoked in FIFO submission order with a [[SequentialTransmitter.Report]] and `attachment`.
 	 * @param serializer The serializer for the message type.
 	 * @tparam A The type of the attachment passed through.
@@ -174,8 +178,8 @@ class SequentialTransmitter[M](
 		message: M,
 		msgVersion: ProtocolVersion,
 		attachment: A,
-		timeout: Long = 1,
-		timeUnit: TimeUnit = TimeUnit.SECONDS
+		timeout: Long = 0L,
+		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
 	)(
 		onTransmissionComplete: (Report, A) => Unit
 	)(using serializer: Serializer[M]): Unit = {

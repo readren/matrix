@@ -57,11 +57,20 @@ object TransmissionProtocol {
 	/** Pre-encoded 5-byte unsigned VLQ representation of [[TransmissionProtocol.CORRUPTED_PACKAGE_SENTINEL]]. */
 	val CORRUPTED_PACKAGE_SENTINEL_ENCODED: Array[Byte] = encodeSentinel(CORRUPTED_PACKAGE_SENTINEL)
 
-	/** Special reserved frame-length value (`-3` in 32-bit two's complement) indicating that a control package is immediately followed by a concatenated trailing stream of bulk payloads. */
+	/** Special reserved frame-length value (`-3` in 32-bit two's complement) indicating that a control package is immediately followed by a sequence of self-framed trailing substreams (`Substream* (SUBSTREAM_END_TAG | SUBSTREAM_ABORT_TAG)`), where each substream begins with [[SUBSTREAM_BEGIN_TAG]] followed by `VLQ64(substreamSize > 0)`, length-prefixed chunks (`VLQ32(chunkLen > 0)` + payload), and a terminal `0x00` chunk header or [[CORRUPTED_PACKAGE_SENTINEL]]. */
 	inline val STREAM_FOLLOWS_SENTINEL = 0xffff_fffdL
 
 	/** Pre-encoded 5-byte unsigned VLQ representation of [[TransmissionProtocol.STREAM_FOLLOWS_SENTINEL]]. */
 	val STREAM_FOLLOWS_SENTINEL_ENCODED: Array[Byte] = encodeSentinel(STREAM_FOLLOWS_SENTINEL)
+
+	/** Trailing-stream boundary tag (`0x00`) marking uncorrupted completion of all substreams in the message. */
+	final val SUBSTREAM_END_TAG: Byte = 0x00
+
+	/** Trailing-stream boundary tag (`0x01`) introducing the next substream, followed immediately by `VLQ64(substreamSize > 0)` and chunk frames. */
+	final val SUBSTREAM_BEGIN_TAG: Byte = 0x01
+
+	/** Trailing-stream boundary tag (`0x02`) signaling a clean in-band peer abort at a substream boundary prior to emitting a substream header. */
+	final val SUBSTREAM_ABORT_TAG: Byte = 0x02
 
 	/** Default capacity for the buffers in a [[cluster.misc.DualEndedCircularStorage]]. */
 	inline val DEFAULT_CAPACITY_FOR_BUFFERS_IN_RING = 8192

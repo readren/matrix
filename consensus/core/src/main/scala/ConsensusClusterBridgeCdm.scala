@@ -12,7 +12,8 @@ import scala.util.Try
  * membership routing, and deferred wake-up scheduling.
  *
  * Encapsulates the [[ClusterBridge]] SPI and its callback [[ClusterBridge.Delegate]],
- * coordinating deterministic asynchronous RPC execution via [[sequencer: Doer]].
+ * Coordinates deterministic asynchronous RPC execution via [[sequencer: Doer]].\
+ * Upholds the "Never Block the Sequencer" invariant: [[ClusterBridge]] implementations must offload blocking network, DNS, filesystem, and unbounded bulk serialization/deserialization work off [[sequencer]], using [[sequencer]] strictly for non-blocking state transitions and callback delivery.
  */
 trait ConsensusClusterBridgeCdm extends ConsensusWireTypesCdm { thisBridgeModule =>
 

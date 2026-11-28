@@ -5,11 +5,49 @@ import munit.FunSuite
 import java.nio.ByteBuffer
 import java.nio.channels.{ClosedChannelException, CompletionHandler}
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, Executor, RejectedExecutionException, TimeUnit}
 import scala.concurrent.{Await, Promise}
 import scala.concurrent.duration.*
 
 class ByteSinkTest extends FunSuite {
+
+	private def assertEventuallyDeleted(path: Path, timeoutMillis: Long = 5000L): Unit = {
+		val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+		while Files.exists(path) && System.nanoTime() < deadline do Thread.sleep(5)
+		assert(!Files.exists(path), s"File $path was not asynchronously deleted within ${timeoutMillis}ms")
+	}
+
+	private def sealSyncOrAsync(sink: ByteSink): Boolean = {
+		val p = Promise[Unit]()
+		val callbackInvokedInline = new AtomicBoolean(false)
+		val sync = sink.seal(null, new CompletionHandler[Void, Null] {
+			override def completed(result: Void, attachment: Null): Unit = {
+				callbackInvokedInline.set(true)
+				p.trySuccess(())
+			}
+			override def failed(exc: Throwable, attachment: Null): Unit = {
+				callbackInvokedInline.set(true)
+				p.tryFailure(exc)
+			}
+		})
+		if !sync then Await.result(p.future, 2.seconds)
+		else assert(!callbackInvokedInline.get(), "Synchronous seal() must not invoke CompletionHandler")
+		sync
+	}
+
+	private def writeSyncOrAsync(sink: ByteSink, chunk: ByteBuffer): Int = {
+		val p = Promise[Int]()
+		val status = sink.write(chunk, null, new CompletionHandler[Integer, Null] {
+			override def completed(res: Integer, att: Null): Unit = p.success(res)
+			override def failed(exc: Throwable, att: Null): Unit = p.failure(exc)
+		})
+		if status == ByteSink.PENDING then Await.result(p.future, 2.seconds) else {
+			assert(!p.isCompleted)
+			status
+		}
+	}
 
 	test("BufferByteSink accumulates written buffers synchronously into a heap-backed BufferByteSource") {
 		val totalSize = 30
@@ -21,16 +59,10 @@ class ByteSinkTest extends FunSuite {
 		val chunk2 = ByteBuffer.wrap("abcdefghij".getBytes(StandardCharsets.UTF_8))
 		val chunk3 = ByteBuffer.wrap("ABCDEFGHIJ".getBytes(StandardCharsets.UTF_8))
 
-		val w1 = sink.write(chunk1, null, null)
-		assertEquals(w1, 10)
-
-		val w2 = sink.write(chunk2, null, null)
-		assertEquals(w2, 10)
-
-		val w3 = sink.write(chunk3, null, null)
-		assertEquals(w3, 10)
-
-		sink.seal()
+		assertEquals(sink.write(chunk1, null, null), 10)
+		assertEquals(sink.write(chunk2, null, null), 10)
+		assertEquals(sink.write(chunk3, null, null), 10)
+		assertEquals(sealSyncOrAsync(sink), true)
 
 		val source = sink.byteSource
 		assertEquals(source.size, 30L)
@@ -51,7 +83,7 @@ class ByteSinkTest extends FunSuite {
 
 		val chunk = ByteBuffer.wrap("0123456789".getBytes(StandardCharsets.UTF_8))
 		assertEquals(sink.write(chunk, null, null), 10)
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), true)
 
 		val source = sink.byteSource
 		assertEquals(source.size, 10L)
@@ -63,7 +95,7 @@ class ByteSinkTest extends FunSuite {
 		assertEquals(new String(out.array(), StandardCharsets.UTF_8), "0123456789")
 	}
 
-	test("FileByteSink writes chunks asynchronously, seals on success, and discard removes file on failure") {
+	test("FileByteSink writes chunks asynchronously, seals asynchronously on success, and discard removes file on failure") {
 		val tempFile = Files.createTempFile("test-file-sink-", ".bin")
 		val totalBytes = 24L
 		val sink = new FileByteSink(tempFile, totalBytes)
@@ -72,23 +104,10 @@ class ByteSinkTest extends FunSuite {
 		val part1 = ByteBuffer.wrap("FirstChunk-8".getBytes(StandardCharsets.UTF_8))
 		val part2 = ByteBuffer.wrap("SecondChunk-".getBytes(StandardCharsets.UTF_8))
 
-		val p1 = Promise[Int]()
-		val res1 = sink.write(part1, null, new CompletionHandler[Integer, Null] {
-			override def completed(res: Integer, att: Null): Unit = p1.success(res)
-			override def failed(exc: Throwable, att: Null): Unit = p1.failure(exc)
-		})
-		val written1 = if res1 == ByteSink.PENDING then Await.result(p1.future, 2.seconds) else res1
-		assertEquals(written1, 12)
+		assertEquals(writeSyncOrAsync(sink, part1), 12)
+		assertEquals(writeSyncOrAsync(sink, part2), 12)
+		assertEquals(sealSyncOrAsync(sink), false)
 
-		val p2 = Promise[Int]()
-		val res2 = sink.write(part2, null, new CompletionHandler[Integer, Null] {
-			override def completed(res: Integer, att: Null): Unit = p2.success(res)
-			override def failed(exc: Throwable, att: Null): Unit = p2.failure(exc)
-		})
-		val written2 = if res2 == ByteSink.PENDING then Await.result(p2.future, 2.seconds) else res2
-		assertEquals(written2, 12)
-
-		sink.seal()
 		val source = sink.byteSource
 		assertEquals(source.size, 24L)
 		val verifyBuf = ByteBuffer.allocate(24)
@@ -98,21 +117,48 @@ class ByteSinkTest extends FunSuite {
 		verifyBuf.flip()
 		assertEquals(StandardCharsets.UTF_8.decode(verifyBuf).toString, "FirstChunk-8SecondChunk-")
 		source.close()
+		assertEventuallyDeleted(tempFile)
 
 		val discardTemp = Files.createTempFile("test-discard-sink-", ".bin")
 		val discardSink = new FileByteSink(discardTemp, 100L)
 		assert(Files.exists(discardTemp))
 		discardSink.discard()
-		assert(!Files.exists(discardTemp), "discard should delete temporary sink file")
+		assertEventuallyDeleted(discardTemp)
 	}
 
-	test("DefaultAllocator selects BufferByteSink for <= 64KB and FileByteSink for > 64KB") {
+	test("DefaultAllocator selects BufferByteSink for <= 64KB and lazy FileByteSink with zero syscalls until first flush") {
 		val smallSink = ByteSink.DefaultAllocator.allocate(64 * 1024)
 		assert(smallSink.isInstanceOf[BufferByteSink])
 
-		val largeSink = ByteSink.DefaultAllocator.allocate(64 * 1024 + 1)
-		assert(largeSink.isInstanceOf[FileByteSink])
-		largeSink.discard()
+		val dispatchedTasks = new ConcurrentLinkedQueue[Runnable]()
+		val instrumentedExec: Executor = (task: Runnable) => dispatchedTasks.add(task)
+		val countingAllocator = new ByteSink.DefaultAllocator(blockingIoExecutor = instrumentedExec)
+
+		val lazySink = countingAllocator.allocate(64 * 1024 + 1).asInstanceOf[FileByteSink]
+		val lazyPath = lazySink.path
+		assert(lazySink.createNewFile)
+		assert(!Files.exists(lazyPath), "DefaultAllocator.allocate must not create any temp file on disk prior to first flush")
+		assertEquals(dispatchedTasks.size(), 0)
+
+		// Pre-flush discard must perform zero syscalls, schedule no tasks, and disarm FileByteSource Cleaner.
+		lazySink.discard()
+		assert(!Files.exists(lazyPath))
+		assertEquals(dispatchedTasks.size(), 0, "Pre-flush discard on lazy FileByteSink must not dispatch deletion tasks")
+
+		// Subsequent GC of projected FileByteSource after pre-flush discard must still schedule 0 tasks.
+		assertEquals(lazySink.byteSource.path, lazyPath)
+		System.gc()
+		System.runFinalization()
+		Thread.sleep(30)
+		assertEquals(dispatchedTasks.size(), 0)
+
+		// Verify 0-byte lazy FileByteSink seal materializes file cleanly on disk.
+		val zeroLazy = ByteSink.DefaultAllocator.allocate(65 * 1024).asInstanceOf[FileByteSink]
+		assert(!Files.exists(zeroLazy.path))
+		assertEquals(sealSyncOrAsync(zeroLazy), false)
+		assert(Files.exists(zeroLazy.path), "seal() on zero-write lazy FileByteSink must create empty backing file")
+		zeroLazy.byteSource.close()
+		assertEventuallyDeleted(zeroLazy.path)
 	}
 
 	test("TC-10: FileByteSink.write drains multi-fragment chunk buffer completely") {
@@ -132,7 +178,7 @@ class ByteSinkTest extends FunSuite {
 		assertEquals(written, 100)
 		assertEquals(chunk.remaining(), 0)
 
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), false)
 		val source = sink.byteSource
 		assertEquals(source.size, 100L)
 		val readBuf = ByteBuffer.allocate(100)
@@ -146,7 +192,7 @@ class ByteSinkTest extends FunSuite {
 	test("TC-11: FileByteSink.seal finalizes staging file and rejects subsequent writes synchronously without invoking handler") {
 		val tempFile = Files.createTempFile("test-seal-exc-sink-", ".bin")
 		val sink = new FileByteSink(tempFile, 10L)
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), false)
 		val chunk = ByteBuffer.wrap("12345".getBytes(StandardCharsets.UTF_8))
 		var completedInvoked = false
 		var failedInvoked = false
@@ -162,7 +208,7 @@ class ByteSinkTest extends FunSuite {
 		sink.byteSource.close()
 	}
 
-	test("FileByteSink.discard and BufferByteSink.seal/discard reject subsequent writes synchronously without invoking handler") {
+	test("FileByteSink.discard and BufferByteSink.seal/discard reject subsequent writes and seals appropriately without invoking handler") {
 		var completedInvoked = false
 		var failedInvoked = false
 		val handler = new CompletionHandler[Integer, Null] {
@@ -175,9 +221,15 @@ class ByteSinkTest extends FunSuite {
 		intercept[ClosedChannelException] {
 			fileSink.write(ByteBuffer.wrap("123".getBytes(StandardCharsets.UTF_8)), null, handler)
 		}
+		intercept[ClosedChannelException] {
+			fileSink.seal(null, new CompletionHandler[Void, Null] {
+				override def completed(result: Void, attachment: Null): Unit = completedInvoked = true
+				override def failed(exc: Throwable, attachment: Null): Unit = failedInvoked = true
+			})
+		}
 
 		val sealedBufSink = new BufferByteSink(10)
-		sealedBufSink.seal()
+		assertEquals(sealSyncOrAsync(sealedBufSink), true)
 		intercept[ClosedChannelException] {
 			sealedBufSink.write(ByteBuffer.wrap("123".getBytes(StandardCharsets.UTF_8)), null, handler)
 		}
@@ -187,21 +239,15 @@ class ByteSinkTest extends FunSuite {
 		intercept[ClosedChannelException] {
 			discardedBufSink.write(ByteBuffer.wrap("123".getBytes(StandardCharsets.UTF_8)), null, handler)
 		}
+		intercept[ClosedChannelException] {
+			discardedBufSink.seal(null, new CompletionHandler[Void, Null] {
+				override def completed(result: Void, attachment: Null): Unit = completedInvoked = true
+				override def failed(exc: Throwable, attachment: Null): Unit = failedInvoked = true
+			})
+		}
 
 		assert(!completedInvoked)
 		assert(!failedInvoked)
-	}
-
-	private def writeSyncOrAsync(sink: ByteSink, chunk: ByteBuffer): Int = {
-		val p = Promise[Int]()
-		val status = sink.write(chunk, null, new CompletionHandler[Integer, Null] {
-			override def completed(res: Integer, att: Null): Unit = p.success(res)
-			override def failed(exc: Throwable, att: Null): Unit = p.failure(exc)
-		})
-		if status == ByteSink.PENDING then Await.result(p.future, 2.seconds) else {
-			assert(!p.isCompleted)
-			status
-		}
 	}
 
 	test("O4: FileByteSink coalesces small writes synchronously, splits cross-block writes, and bypasses full blocks") {
@@ -209,7 +255,6 @@ class ByteSinkTest extends FunSuite {
 		val payload = "0123456789abcdefghijklmnopqrstuvwxyzABCD".getBytes(StandardCharsets.UTF_8) // 40 bytes
 		val sink = new FileByteSink(tempFile, payload.length.toLong, blockBufferCapacity = 16)
 
-		// Fragment 1: 5 bytes (< 16) -> buffered synchronously.
 		val p1 = Promise[Int]()
 		assertEquals(sink.write(ByteBuffer.wrap(payload, 0, 5), null, new CompletionHandler[Integer, Null] {
 			override def completed(res: Integer, att: Null): Unit = p1.success(res)
@@ -217,10 +262,8 @@ class ByteSinkTest extends FunSuite {
 		}), 5)
 		assert(!p1.isCompleted)
 
-		// Fragment 2: 7 bytes (5 + 7 = 12 < 16) -> buffered synchronously.
 		assertEquals(writeSyncOrAsync(sink, ByteBuffer.wrap(payload, 5, 7)), 7)
 
-		// Fragment 3: 10 bytes (12 + 10 = 22 > 16) -> flushes 16-byte block async and stages remaining 6 bytes.
 		val p3 = Promise[Int]()
 		val s3 = sink.write(ByteBuffer.wrap(payload, 12, 10), null, new CompletionHandler[Integer, Null] {
 			override def completed(res: Integer, att: Null): Unit = p3.success(res)
@@ -229,18 +272,15 @@ class ByteSinkTest extends FunSuite {
 		assertEquals(s3, ByteSink.PENDING)
 		assertEquals(Await.result(p3.future, 2.seconds), 10)
 
-		// Fragment 4: 6 bytes (6 + 6 = 12 < 16, 16 + 12 = 28 < 40) -> buffered synchronously.
 		assertEquals(writeSyncOrAsync(sink, ByteBuffer.wrap(payload, 22, 6)), 6)
-
-		// Fragment 5: 12 bytes (reaches expectedSize = 40) -> flushes remaining 24 bytes asynchronously.
 		assertEquals(writeSyncOrAsync(sink, ByteBuffer.wrap(payload, 28, 12)), 12)
 
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), false)
 		val source = sink.byteSource
 		val readBack = Files.readAllBytes(tempFile)
 		assertEquals(readBack.toSeq, payload.toSeq)
 		source.close()
-		assert(!Files.exists(tempFile))
+		assertEventuallyDeleted(tempFile)
 	}
 
 	test("O4: FileByteSink seal flushes buffered tail even if written bytes are below expectedSize") {
@@ -248,7 +288,7 @@ class ByteSinkTest extends FunSuite {
 		val sink = new FileByteSink(tempFile, expectedSize = 100L, blockBufferCapacity = 64)
 		val tail = "partial-tail-bytes".getBytes(StandardCharsets.UTF_8)
 		assertEquals(writeSyncOrAsync(sink, ByteBuffer.wrap(tail)), tail.length)
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), false)
 		assertEquals(Files.readAllBytes(tempFile).toSeq, tail.toSeq)
 		sink.byteSource.close()
 	}
@@ -267,8 +307,117 @@ class ByteSinkTest extends FunSuite {
 		assertEquals(Await.result(p1.future, 2.seconds), 20)
 
 		assertEquals(writeSyncOrAsync(sink, ByteBuffer.wrap(payload, 20, 16)), 16)
-		sink.seal()
+		assertEquals(sealSyncOrAsync(sink), false)
 		assertEquals(Files.readAllBytes(tempFile).toSeq, payload.toSeq)
 		sink.byteSource.close()
+	}
+
+	test("FileByteSink coordinates discard() while an open/write is in flight on blockingIoExecutor without leaking files") {
+		val queuedTasks = new ConcurrentLinkedQueue[Runnable]()
+		val gatedExecutor: Executor = (task: Runnable) => queuedTasks.add(task)
+		val alloc = new ByteSink.DefaultAllocator(inMemoryThreshold = 4, blockingIoExecutor = gatedExecutor)
+		val sink = alloc.allocate(16L).asInstanceOf[FileByteSink]
+
+		val writeDone = new AtomicBoolean(false)
+		val writeFailure = Promise[Throwable]()
+		val status = sink.write(ByteBuffer.wrap(new Array[Byte](16)), null, new CompletionHandler[Integer, Null] {
+			override def completed(res: Integer, att: Null): Unit = {
+				writeDone.set(true)
+			}
+			override def failed(exc: Throwable, att: Null): Unit = {
+				writeDone.set(true)
+				writeFailure.trySuccess(exc)
+			}
+		})
+		assertEquals(status, ByteSink.PENDING)
+		assert(!writeDone.get(), "FileByteSink.write must never invoke handler before returning PENDING")
+		assertEquals(queuedTasks.size(), 1)
+
+		// Discard while write task is queued/in-flight on blockingIoExecutor.
+		sink.discard()
+		assertEquals(queuedTasks.size(), 1, "Discard during active opInFlight must delegate cleanup to the completing task")
+
+		// Execute the gated task and confirm handler fails with ClosedChannelException and zero file exists.
+		queuedTasks.poll().run()
+		val err = Await.result(writeFailure.future, 2.seconds)
+		assert(err.isInstanceOf[ClosedChannelException])
+		assert(!Files.exists(sink.path), "In-flight discard must clean up any file path without leaking")
+	}
+
+	test("FileByteSink opens channel lazily: seal and discard work before and after writes, and post-close writes fail") {
+		// 1. seal() before any write (0-byte sink)
+		val emptyFile = Files.createTempFile("test-lazy-empty-", ".bin")
+		val emptySink = new FileByteSink(emptyFile, 0L)
+		assertEquals(sealSyncOrAsync(emptySink), false)
+		assertEquals(emptySink.byteSource.size, 0L)
+		intercept[ClosedChannelException] {
+			emptySink.write(ByteBuffer.allocate(0), null, null)
+		}
+		emptySink.byteSource.close()
+		assertEventuallyDeleted(emptyFile)
+
+		// 2. discard() before any write
+		val unopenFile = Files.createTempFile("test-lazy-discard-unopen-", ".bin")
+		val unopenSink = new FileByteSink(unopenFile, 64L)
+		unopenSink.discard()
+		assertEventuallyDeleted(unopenFile)
+		intercept[ClosedChannelException] {
+			unopenSink.write(ByteBuffer.wrap(Array[Byte](1, 2, 3)), null, null)
+		}
+
+		// 3. discard() after physical write flush
+		val flushedFile = Files.createTempFile("test-lazy-discard-flushed-", ".bin")
+		val flushedSink = new FileByteSink(flushedFile, 32L)
+		assertEquals(writeSyncOrAsync(flushedSink, ByteBuffer.wrap(new Array[Byte](16))), 16)
+		flushedSink.discard()
+		assertEventuallyDeleted(flushedFile)
+		intercept[ClosedChannelException] {
+			flushedSink.write(ByteBuffer.wrap(Array[Byte](1)), null, null)
+		}
+	}
+
+	test("FileByteSink.write and seal propagate RejectedExecutionException synchronously without invoking handler or falling back, and clean up created files") {
+		val shouldReject = new AtomicBoolean(true)
+		val toggleableExecutor: Executor = (task: Runnable) => {
+			if shouldReject.get() then throw new RejectedExecutionException("simulated shutdown")
+			else BlockingIoExecutor.Default.execute(task)
+		}
+
+		// 1. Rejection on first pre-flush write: throws synchronously, never creates file, transitions sink to discarded.
+		val alloc1 = new ByteSink.DefaultAllocator(inMemoryThreshold = 4, blockingIoExecutor = toggleableExecutor)
+		val sink1 = alloc1.allocate(16L).asInstanceOf[FileByteSink]
+		val writeHandlerInvoked = new AtomicBoolean(false)
+		intercept[RejectedExecutionException] {
+			sink1.write(ByteBuffer.wrap(new Array[Byte](16)), null, new CompletionHandler[Integer, Null] {
+				override def completed(res: Integer, att: Null): Unit = writeHandlerInvoked.set(true)
+				override def failed(exc: Throwable, att: Null): Unit = writeHandlerInvoked.set(true)
+			})
+		}
+		assert(!writeHandlerInvoked.get(), "CompletionHandler must not be invoked when write throws synchronously")
+		assert(!Files.exists(sink1.path), "Pre-flush write rejection must not create a staging file on disk")
+		intercept[ClosedChannelException] {
+			sink1.write(ByteBuffer.wrap(new Array[Byte](4)), null, null)
+		}
+
+		// 2. Rejection on seal after a physical write flush created the file: throws synchronously, rolls back to discarded, and deletes the file via executeAlways.
+		shouldReject.set(false)
+		val alloc2 = new ByteSink.DefaultAllocator(inMemoryThreshold = 4, blockingIoExecutor = toggleableExecutor)
+		val sink2 = alloc2.allocate(80000L).asInstanceOf[FileByteSink]
+		assertEquals(writeSyncOrAsync(sink2, ByteBuffer.wrap(new Array[Byte](FileByteSink.DefaultBlockBufferCapacity))), FileByteSink.DefaultBlockBufferCapacity)
+		assert(Files.exists(sink2.path), "Full-block flush must have created staging file before seal rejection")
+
+		shouldReject.set(true)
+		val sealHandlerInvoked = new AtomicBoolean(false)
+		intercept[RejectedExecutionException] {
+			sink2.seal(null, new CompletionHandler[Void, Null] {
+				override def completed(res: Void, att: Null): Unit = sealHandlerInvoked.set(true)
+				override def failed(exc: Throwable, att: Null): Unit = sealHandlerInvoked.set(true)
+			})
+		}
+		assert(!sealHandlerInvoked.get(), "CompletionHandler must not be invoked when seal throws synchronously")
+		assertEventuallyDeleted(sink2.path)
+		intercept[ClosedChannelException] {
+			sink2.write(ByteBuffer.wrap(new Array[Byte](1)), null, null)
+		}
 	}
 }

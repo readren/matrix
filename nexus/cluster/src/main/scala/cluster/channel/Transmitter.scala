@@ -4,7 +4,7 @@ package cluster.channel
 import cluster.channel.Transmitter.*
 import cluster.misc.{DualEndedCircularStorage, RingLength, VLQ}
 import cluster.serialization.Serializer.{SerializationException, Writer}
-import cluster.serialization.{ProtocolVersion, RecyclableIdentityIntMap, Serializer}
+import cluster.serialization.{ByteSourceWriter, InlineStagedByteSourceWriter, ProtocolVersion, RecyclableIdentityIntMap, Serializer}
 
 import readren.common.ByteSource
 
@@ -32,14 +32,16 @@ object Transmitter {
  * @param capacityOfBufferInRing The capacity of each buffer of the [[misc.DualEndedCircularStorage]].
  * @param ringMaxLength The maximum number of buffers allowed in circular storage.
  * @param streamTransferBufferCapacity The capacity of the direct buffer used to transfer streaming chunks.
- * @param maxGatheringBuffers The maximum number of [[java.nio.ByteBuffer]] entries submitted per gathering socket write call. */
+ * @param maxGatheringBuffers The maximum number of [[java.nio.ByteBuffer]] entries submitted per gathering socket write call.
+ * @param socketWriteObserver Connection-scoped observer notified of physical socket write lifecycle events for external coarse watchdog monitoring (defaults to [[SocketWriteObserver.NoOp]]). */
 class Transmitter(
 	channel: AsynchronousSocketChannel,
 	context: Context,
 	capacityOfBufferInRing: Int = Transmitter.DEFAULT_CAPACITY_FOR_BUFFERS_IN_RING,
 	val ringMaxLength: RingLength = DEFAULT_RING_MAX_LENGTH,
 	val streamTransferBufferCapacity: Int = Transmitter.DEFAULT_STREAM_TRANSFER_BUFFER_CAPACITY,
-	val maxGatheringBuffers: Int = Transmitter.DEFAULT_MAX_GATHERING_BUFFERS
+	val maxGatheringBuffers: Int = Transmitter.DEFAULT_MAX_GATHERING_BUFFERS,
+	val socketWriteObserver: SocketWriteObserver = SocketWriteObserver.NoOp
 ) {
 	assert(capacityOfBufferInRing >= Serializer.BUFFER_SIZE_REQUIRED_BY_MOST_DEMANDING_OPERATION)
 	require(ringMaxLength.toLong * capacityOfBufferInRing.toLong <= Int.MaxValue, s"Aggregate circular buffer capacity (${ringMaxLength.toLong * capacityOfBufferInRing.toLong} bytes) exceeds Int.MaxValue")
@@ -60,7 +62,7 @@ class Transmitter(
 	@volatile private var transmissionInProgress: Boolean = false
 
 	private val streamTransferBuffer: ByteBuffer = ByteBuffer.allocateDirect(streamTransferBufferCapacity)
-	private val streamChunkHeaderBuffer: ByteBuffer = ByteBuffer.allocate(VLQ.INT_MAX_LENGTH)
+	private val streamChunkHeaderBuffer: ByteBuffer = ByteBuffer.allocate(2 + VLQ.LONG_MAX_LENGTH + VLQ.INT_MAX_LENGTH)
 	private val streamChunkBuffers: Array[ByteBuffer] = Array(streamChunkHeaderBuffer, streamTransferBuffer)
 	/** @note Concurrency invariant: Reusable queue safely shared across transmissions because Transmitter enforces single-flight message transmission on this socket. Cleared on initiation, stream termination, and error cleanup. */
 	private val pendingByteSources: util.ArrayDeque[ByteSource] = new util.ArrayDeque[ByteSource]()
@@ -88,6 +90,8 @@ class Transmitter(
 	private var currentAsyncReader: ByteSource.AsyncReader | Null = null
 	private var currentStreamBytesRead: Long = 0L
 	private var currentStreamDeclaredSize: Long = 0L
+	private var pendingSubstreamEndByte: Boolean = false
+	private var substreamHeaderPending: Boolean = false
 
 	// ====================================================================================================
 	// Public API
@@ -96,13 +100,13 @@ class Transmitter(
 	/** Transmits a message through the channel, invoking the callback with a [[Transmitter.Report]] upon completion.
 	 * @param message the message to transmit.
 	 * @param msgVersion the version id of messages to produce.
-	 * @param timeout The maximum time to wait for the first chunk of bytes and between chunks of bytes are transmitted.
-	 * @param timeUnit The unit of time for the `timeout` parameter.
+	 * @param timeout The maximum time to wait for each socket write operation (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onComplete A consumer callback that is invoked when the transmission completes either successfully or not, with a [[Transmitter.Report]].
 	 * @param serializer The serializer to be used for serializing the message into outgoing bytes.
 	 * @tparam M The type of the `message` to be sent.
 	 * @throws TransmissionInProgressException if another transmission is already in flight on this transmitter. */
-	inline def transmit[M](message: M, msgVersion: ProtocolVersion, timeout: Long = 1, timeUnit: TimeUnit = TimeUnit.SECONDS)(onComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
+	inline def transmit[M](message: M, msgVersion: ProtocolVersion, timeout: Long = 0L, timeUnit: TimeUnit = TimeUnit.MILLISECONDS)(onComplete: Report => Unit)(using serializer: Serializer[M]): Unit = {
 		transmitWithAttachment[M, Report => Unit](message, msgVersion, onComplete, timeout, timeUnit)(invokeWithoutAttachment)
 	}
 
@@ -110,8 +114,8 @@ class Transmitter(
 	 * @param message the message to transmit.
 	 * @param msgVersion the version id of messages to produce.
 	 * @param attachment an arbitrary attachment passed to [[onComplete]].
-	 * @param timeout The maximum time to wait for the first chunk of bytes and between chunks of bytes are transmitted.
-	 * @param timeUnit The unit of time for the `timeout` parameter.
+	 * @param timeout The maximum time to wait for each socket write operation (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
 	 * @param onComplete A consumer callback that is invoked when the transmission completes either successfully or not, with a [[Transmitter.Report]] and attachment.
 	 * @param serializer The serializer to be used for serializing the message into outgoing bytes.
 	 * @tparam M The type of the `message` to be sent.
@@ -121,8 +125,8 @@ class Transmitter(
 		message: M,
 		msgVersion: ProtocolVersion,
 		attachment: A,
-		timeout: Long = 1,
-		timeUnit: TimeUnit = TimeUnit.SECONDS
+		timeout: Long = 0L,
+		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
 	)(
 		onComplete: (Report, A) => Unit
 	)(using serializer: Serializer[M]): Unit = {
@@ -146,6 +150,8 @@ class Transmitter(
 		batchOffset = 0
 		batchLimit = 0
 		cancellationReason = null
+		pendingSubstreamEndByte = false
+		substreamHeaderPending = false
 
 		val failureReport: NotDelivered | Null = try {
 			serializer.serialize(message, controlPackageTransmissionHandler)
@@ -236,7 +242,7 @@ class Transmitter(
 	/** Both,
 	 *   - the [[Serializer.Writer]] instance used to serialize the complete control package into [[circularStorage]] before any socket write begins,
 	 *   - and the delegate passed to [[channel.write]] to handle bounded gathering socket writes for the single-frame control package. */
-	private object controlPackageTransmissionHandler extends Writer(deduplicationMap), CompletionHandler[java.lang.Long, Null] { thisTransmissionHandler =>
+	private object controlPackageTransmissionHandler extends Writer(deduplicationMap), CompletionHandler[java.lang.Long, Null], ByteSourceWriter, InlineStagedByteSourceWriter { thisTransmissionHandler =>
 		/** Prepares this writer for a new serialization pass by updating [[currentMsgVersion]] and resetting deduplication and escaping state.
 		 * @param msgVersion The protocol version governing the message about to be serialized. */
 		def prepare(msgVersion: ProtocolVersion): Unit = {
@@ -249,13 +255,46 @@ class Transmitter(
 		/** The current write position within the active write-end buffer. */
 		override def position: Int = writeEndBuffer.position()
 
-		/** @inheritdoc
-		 * @throws cluster.serialization.Serializer.SerializationException if the [[ByteSource.size]] is negative. */
+		/** @inheritdoc */
 		override def putByteSource(source: ByteSource): Unit = {
 			val size = source.size
 			if size < 0 then throw new SerializationException(writeEndBuffer.position(), s"ByteSource size cannot be negative ($size)")
 			putUnsignedLongVlq(size)
 			if size > 0 then pendingByteSources.add(source)
+		}
+
+		/** @inheritdoc */
+		override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+			var index = 0
+			while index < sources.length do {
+				val source = sources(index)
+				if source.size <= 0L then {
+					throw new SerializationException(writeEndBuffer.position(), s"Deferred ByteSource at index $index must have positive size, got ${source.size}")
+				}
+				index += 1
+			}
+			putUnsignedIntVlq(sources.length)
+			index = 0
+			while index < sources.length do {
+				pendingByteSources.add(sources(index))
+				index += 1
+			}
+		}
+
+		private[cluster] override def enqueueOutOfLineByteSources(sources: IArray[ByteSource]): Unit = {
+			var index = 0
+			while index < sources.length do {
+				val source = sources(index)
+				if source.size <= 0L then {
+					throw new SerializationException(writeEndBuffer.position(), s"Out-of-line ByteSource at index $index must have positive size, got ${source.size}")
+				}
+				index += 1
+			}
+			index = 0
+			while index < sources.length do {
+				pendingByteSources.add(sources(index))
+				index += 1
+			}
 		}
 
 		/** Obtains a [[java.nio.ByteBuffer]] having at least `minimumRemaining` bytes available, flipping full buffers, accumulating [[totalControlBytes]], and advancing [[circularStorage]] when needed.
@@ -281,6 +320,7 @@ class Transmitter(
 		 * @param bytesTransmitted The number of bytes written to [[channel]] during the completed operation.
 		 * @param att Unused attachment (`null`). */
 		override def completed(bytesTransmitted: java.lang.Long, att: Null): Unit = {
+			socketWriteObserver.onSocketWriteCompleted()
 			// Advance batchOffset past all buffers in the current batch that were completely drained by the socket write.
 			while batchOffset < batchLimit && !gatheringBatch(batchOffset).hasRemaining do {
 				gatheringBatch(batchOffset) = null
@@ -288,8 +328,10 @@ class Transmitter(
 			}
 			if batchOffset < batchLimit then {
 				// Partial gathering write: re-submit the remaining unwritten slice of gatheringBatch.
+				socketWriteObserver.onSocketWriteStarted()
 				try channel.write(gatheringBatch, batchOffset, batchLimit - batchOffset, currentTimeout, currentTimeUnit, null, thisTransmissionHandler) catch {
-					case NonFatal(e) => completeTransmission(TransmissionFailure(currentMessage, e))
+					case NonFatal(e) =>
+						completeTransmission(TransmissionFailure(currentMessage, socketWriteObserver.onSocketWriteFailed(e)))
 				}
 			} else {
 				// Current batch of buffers is completely written.
@@ -311,7 +353,7 @@ class Transmitter(
 		 * @param exc The network I/O exception that caused the batch write to fail.
 		 * @param att Unused attachment (`null`). */
 		override def failed(exc: Throwable, att: Null): Unit = {
-			completeTransmission(TransmissionFailure(currentMessage, exc))
+			completeTransmission(TransmissionFailure(currentMessage, socketWriteObserver.onSocketWriteFailed(exc)))
 		}
 	}
 
@@ -342,10 +384,12 @@ class Transmitter(
 		batchLimit = idx
 		assert(batchLimit > 0)
 		scribe.trace(s"Transmission progress of message `$currentMessage` from `${context.myAddress}` to `${context.showPeerAddress}`: sending gathering batch of $batchLimit buffers (controlBytes=$totalControlBytes, hasMoreStorage=$hasUnreadStorageBuffers, separateSentinelPending=$separateSentinelPending)")
+		socketWriteObserver.onSocketWriteStarted()
 		try {
 			channel.write(gatheringBatch, 0, batchLimit, currentTimeout, currentTimeUnit, null, controlPackageTransmissionHandler)
 		} catch {
-			case NonFatal(e) => completeTransmission(TransmissionFailure(currentMessage, e))
+			case NonFatal(e) =>
+				completeTransmission(TransmissionFailure(currentMessage, socketWriteObserver.onSocketWriteFailed(e)))
 		}
 	}
 
@@ -361,7 +405,11 @@ class Transmitter(
 			if currentStreamByteSource == null then {
 				if pendingByteSources.isEmpty then {
 					streamChunkHeaderBuffer.clear()
-					streamChunkHeaderBuffer.put(0: Byte)
+					if pendingSubstreamEndByte then {
+						streamChunkHeaderBuffer.put(0: Byte)
+						pendingSubstreamEndByte = false
+					}
+					streamChunkHeaderBuffer.put(SUBSTREAM_END_TAG)
 					streamChunkHeaderBuffer.flip()
 					sendStreamWrite(0, 1, sentinelIsWritten = true)
 					return
@@ -370,6 +418,7 @@ class Transmitter(
 					currentStreamByteSource = source
 					currentStreamDeclaredSize = source.size
 					currentStreamBytesRead = 0L
+					substreamHeaderPending = true
 					try {
 						currentAsyncReader = source.openAsyncReader()
 					} catch {
@@ -399,6 +448,7 @@ class Transmitter(
 						abortTrailingStream(new java.io.EOFException(s"Premature EOF for ByteSource: expected $currentStreamDeclaredSize bytes, got $currentStreamBytesRead"))
 					} else {
 						currentStreamByteSource = null
+						pendingSubstreamEndByte = true
 					}
 				}
 			} else {
@@ -407,7 +457,7 @@ class Transmitter(
 		}
 	}
 
-	/** Processes bytes read from the active [[readren.common.ByteSource]], validating declared sizes and transmitting chunk frames.
+	/** Processes bytes read from the active [[readren.common.ByteSource]], validating declared sizes and transmitting self-framed substream headers and chunk frames.
 	 * @param readBytes The number of bytes transferred into [[streamTransferBuffer]], or -1 if the source reached EOF. */
 	private def handleByteSourceChunkRead(readBytes: Int): Unit = {
 		if readBytes > 0 then {
@@ -417,6 +467,15 @@ class Transmitter(
 			} else {
 				streamTransferBuffer.flip()
 				streamChunkHeaderBuffer.clear()
+				if substreamHeaderPending then {
+					substreamHeaderPending = false
+					if pendingSubstreamEndByte then {
+						streamChunkHeaderBuffer.put(0: Byte)
+						pendingSubstreamEndByte = false
+					}
+					streamChunkHeaderBuffer.put(SUBSTREAM_BEGIN_TAG)
+					VLQ.encodeUnsignedLong(currentStreamDeclaredSize, trailingStreamTransmissionHandler)
+				}
 				VLQ.encodeUnsignedInt(readBytes, trailingStreamTransmissionHandler)
 				streamChunkHeaderBuffer.flip()
 				sendStreamWrite(0, 2, sentinelIsWritten = false)
@@ -427,18 +486,26 @@ class Transmitter(
 				abortTrailingStream(new java.io.EOFException(s"Premature EOF for ByteSource: expected $currentStreamDeclaredSize bytes, got $currentStreamBytesRead"))
 			} else {
 				currentStreamByteSource = null
+				pendingSubstreamEndByte = true
 				transmitNextStreamChunk()
 			}
 		}
 	}
 
-	/** Aborts the active trailing stream, cleans up resources, records the failure, and sends an in-band corrupted package sentinel to the peer.
+	/** Aborts the active trailing stream, cleans up resources, records the failure, and sends an in-band boundary abort tag or corrupted package sentinel to the peer.
 	 * @param cause The root exception that caused trailing stream transmission to fail. */
 	private def abortTrailingStream(cause: Throwable): Unit = {
+		val hadPendingEnd = pendingSubstreamEndByte
+		val headerPending = substreamHeaderPending
 		cleanupStream()
 		cancellationReason = ByteSourceProblem(currentMessage, cause)
 		streamChunkHeaderBuffer.clear()
-		streamChunkHeaderBuffer.put(CORRUPTED_PACKAGE_SENTINEL_ENCODED)
+		if headerPending then {
+			if hadPendingEnd then streamChunkHeaderBuffer.put(0: Byte)
+			streamChunkHeaderBuffer.put(SUBSTREAM_ABORT_TAG)
+		} else {
+			streamChunkHeaderBuffer.put(CORRUPTED_PACKAGE_SENTINEL_ENCODED)
+		}
 		streamChunkHeaderBuffer.flip()
 		sendStreamWrite(0, 1, sentinelIsWritten = true)
 	}
@@ -448,12 +515,13 @@ class Transmitter(
 	 * @param length The number of buffers to write (`1` or `2`).
 	 * @param sentinelIsWritten Whether the write completes the trailing stream with a terminal sentinel. */
 	private def sendStreamWrite(offset: Int, length: Int, sentinelIsWritten: Boolean): Unit = {
+		socketWriteObserver.onSocketWriteStarted()
 		try {
 			channel.write(streamChunkBuffers, offset, length, currentTimeout, currentTimeUnit, sentinelIsWritten, trailingStreamTransmissionHandler)
 		} catch {
 			case NonFatal(e) =>
 				cleanupStream()
-				completeTransmission(TransmissionFailure(currentMessage, e))
+				completeTransmission(TransmissionFailure(currentMessage, socketWriteObserver.onSocketWriteFailed(e)))
 		}
 	}
 
@@ -483,6 +551,7 @@ class Transmitter(
 		 * @param bytesWritten The number of bytes written to the channel during this operation.
 		 * @param sentinelIsWritten Whether this write operation represented the terminal stream sentinel or peer abort sentinel. */
 		override def completed(bytesWritten: java.lang.Long, sentinelIsWritten: Boolean): Unit = {
+			socketWriteObserver.onSocketWriteCompleted()
 			if streamChunkBuffers(0).hasRemaining then {
 				sendStreamWrite(0, if sentinelIsWritten then 1 else 2, sentinelIsWritten)
 			} else if !sentinelIsWritten && streamChunkBuffers(1).hasRemaining then {
@@ -502,7 +571,7 @@ class Transmitter(
 		 * @param sentinelIsWritten Whether the failed write was attempting to transmit a terminal sentinel. */
 		override def failed(exc: Throwable, sentinelIsWritten: Boolean): Unit = {
 			cleanupStream()
-			completeTransmission(TransmissionFailure(currentMessage, exc))
+			completeTransmission(TransmissionFailure(currentMessage, socketWriteObserver.onSocketWriteFailed(exc)))
 		}
 	}
 
@@ -531,6 +600,8 @@ class Transmitter(
 	private def cleanupStream(): Unit = {
 		cleanupCurrentReader()
 		currentStreamByteSource = null
+		pendingSubstreamEndByte = false
+		substreamHeaderPending = false
 		pendingByteSources.clear()
 	}
 

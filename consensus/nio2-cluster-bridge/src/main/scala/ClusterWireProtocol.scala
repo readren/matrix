@@ -75,37 +75,39 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val sdm: S)(using
 	given recordBatchSerializer: Serializer[RecordBatch] = (batch: RecordBatch, writer: Serializer.Writer) => {
 		batch match {
 			case RecordBatch.Records(records) =>
-				writer.putUnsignedIntVlq(0)
+				writer.putUnsignedIntVlq(RecordBatch.ENCLOSING_INLINE_ARRAY_DISCRIMINATOR)
 				wireRecordBatchArraySerializer.serialize(records, writer)
 			case RecordBatch.EncodedInline(encoded) =>
-				writer.putUnsignedIntVlq(1)
+				writer.putUnsignedIntVlq(RecordBatch.ISOLATED_INLINE_SLICE_DISCRIMINATOR)
 				writer.putUnsignedIntVlq(encoded.byteLength.toInt)
 				encoded.writeInlineTo(writer)
-			case RecordBatch.EncodedOutOfLine(source) =>
-				writer.putUnsignedIntVlq(2)
-				writer.putByteSource(source)
+			case RecordBatch.EncodedOutOfLine(source, nestedByteSources) =>
+				writer.putUnsignedIntVlq(RecordBatch.ISOLATED_OUT_OF_LINE_STREAM_DISCRIMINATOR)
+				ByteSourceWriter.putByteSource(writer, source)
+				ByteSourceWriter.putDeferredByteSources(writer, nestedByteSources)
 		}
 	}
 
 	given recordBatchDeserializer: Deserializer[RecordBatch] = (reader: Deserializer.Reader) => {
 		reader.readUnsignedIntVlq() match {
-			case 0 =>
+			case RecordBatch.ENCLOSING_INLINE_ARRAY_DISCRIMINATOR =>
 				RecordBatch.Records(wireRecordBatchArrayDeserializer.deserialize(reader))
-			case 1 =>
+			case RecordBatch.ISOLATED_INLINE_SLICE_DISCRIMINATOR =>
 				val byteLength = reader.readUnsignedIntVlq()
 				// Validate only sign and remaining control-package bounds: NestedScopeReader streams from reader without allocating a byteLength-sized array.
 				if byteLength < 0 then throw new Deserializer.NegativeLengthException(reader.position, byteLength, "RecordBatch.EncodedInline")
 				if byteLength > reader.remainingContentBytes then throw new Deserializer.LengthExceedsRemainingBytesException(reader.position, byteLength, reader.remainingContentBytes, "RecordBatch.EncodedInline")
 				val nestedReader = new NestedScopeReader(reader, byteLength)
-				val records = wireRecordBatchArrayDeserializer.deserialize(nestedReader)
+				val records = RecordBatchCodec.decodePerRecordScoped(nestedReader)(using wireRecordDeserializer)
 				nestedReader.requireFullyConsumed()
 				RecordBatch.Records(records)
-			case 2 =>
-				val source = reader.readByteSource()
+			case RecordBatch.ISOLATED_OUT_OF_LINE_STREAM_DISCRIMINATOR =>
+				val source = ByteSourceReader.readByteSource(reader)
 				if source.size <= 0L then {
 					throw new Deserializer.NegativeLengthException(reader.position, source.size, "RecordBatch.EncodedOutOfLine")
 				}
-				RecordBatch.EncodedOutOfLine(source)
+				val nestedSources = ByteSourceReader.readDeferredByteSources(reader)
+				RecordBatch.EncodedOutOfLine(source, nestedSources)
 			case other =>
 				throw new Deserializer.InvalidDiscriminatorException(reader.position, other, "RecordBatch")
 		}

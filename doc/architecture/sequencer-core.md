@@ -3,7 +3,7 @@ type: "Component"
 title: "Sequencer Core Component"
 description: "Core execution model, Task hierarchy, and Capture (Captor) implementation details."
 tags: ["sequencer", "task", "captor", "flux", "testing"]
-timestamp: "2026-10-29T21:25:00Z"
+timestamp: "2026-11-23T16:10:00Z"
 ---
 
 # Sequencer Core Component
@@ -25,6 +25,7 @@ the [Multi-Raft System Architecture](system-architecture.md) and [Lazy Raft Cons
 * **Capture Evaluation**: `Capture` caches its outcome (success or failure) once resolved. Chained functional operands are evaluated **at most once**. Subsequent subscriptions instantly yield the cached result without re-evaluating the
   transition functions or pipeline side effects.
 * **Subscription Lifetime**: For pipelines returning a `Capture`, discarding/unsubscribing from upstream mid-flight is semantically not supported because latching tasks are designed to guarantee run-to-completion once triggered.
+* **Never Block the Sequencer**: Every `Doer` serializes all tasks submitted to it, and cooperative providers multiplex many doers onto a bounded worker pool. Consequently, code executing within a `Doer` must never perform blocking I/O (socket `open`, `connect`, or `close`, DNS lookups, synchronous filesystem metadata/unlinking such as `Files.deleteIfExists` or `Files.createTempFile`, or blocking `FileChannel` transfers), acquire blocking locks, sleep, or run unbounded bulk serialization/deserialization inline; such operations must be offloaded onto dedicated blocking-I/O or codec executors and report completion back asynchronously via `Doer.run`.
 
 ## Subscription & Muxing
 

@@ -3,7 +3,7 @@ package nio2
 
 import ConsensusProtocolSerializers.given
 import protocol.*
-import readren.common.{BufferByteSource, FileByteSource}
+import readren.common.{BufferByteSource, ByteSource, FileByteSource}
 import readren.consensus.ConsensusWireTypesCdm
 import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
@@ -11,6 +11,7 @@ import readren.nexus.cluster.serialization.ValueOrReferenceTest.given
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.util.ArrayDeque
 import munit.ScalaCheckSuite
 import org.scalacheck.Prop.*
 import scala.collection.immutable.ListSet
@@ -59,6 +60,73 @@ class ConsensusProtocolSerializersTest extends ScalaCheckSuite {
 		buffer.flip()
 		val decoded = deserializer.deserialize(reader)
 		assertEquals(buffer.remaining(), 0, "Buffer should be fully consumed after deserialization")
+		decoded
+	}
+
+	private def roundTripWithStaging[T](value: T, bufferCapacity: Int = 16384)(using serializer: Serializer[T], deserializer: Deserializer[T]): T = {
+		val buffer = ByteBuffer.allocate(bufferCapacity)
+		val stagedSources = new ArrayDeque[ByteSource]()
+		def enqueueCopy(source: ByteSource): Unit = {
+			val channel = source.openChannel()
+			try {
+				val size = source.size.toInt
+				val copy = new Array[Byte](size)
+				val dst = ByteBuffer.wrap(copy)
+				while dst.hasRemaining && channel.read(dst) >= 0 do ()
+				assertEquals(dst.remaining(), 0, s"Expected $size bytes from $source")
+				stagedSources.addLast(new BufferByteSource(ByteBuffer.wrap(copy)))
+			} finally {
+				channel.close()
+			}
+		}
+		val writer = new Serializer.Writer with ByteSourceWriter {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			protected override def getBuffer(minimumRemaining: Int): ByteBuffer = buffer
+			override def position: Int = buffer.position()
+			override def putByteSource(source: ByteSource): Unit = {
+				if source.size < 0L then throw new Serializer.SerializationException(position, s"Negative ByteSource size: ${source.size}")
+				putUnsignedLongVlq(source.size)
+				if source.size > 0L then enqueueCopy(source)
+			}
+			override def putDeferredByteSources(sources: IArray[ByteSource]): Unit = {
+				sources.foreach { source =>
+					if source.size <= 0L then throw new Serializer.SerializationException(position, s"Deferred ByteSource size must be > 0, got ${source.size}")
+				}
+				putUnsignedIntVlq(sources.length)
+				sources.foreach(enqueueCopy)
+			}
+		}
+		val reader = new Deserializer.Reader with ByteSourceReader {
+			override val governingVersion: ProtocolVersion = ProtocolVersion(1)
+			override def position: Int = buffer.position()
+			override def readByte(): Byte = {
+				if buffer.remaining() < 1 then throw new Deserializer.DeserializationException(buffer.position(), "Unexpected end of buffer")
+				buffer.get()
+			}
+			override def peekByte: Byte = {
+				if buffer.remaining() < 1 then throw new Deserializer.DeserializationException(buffer.position(), "Unexpected end of buffer")
+				buffer.get(buffer.position())
+			}
+			override def readByteSource(): ByteSource = {
+				val declaredSize = readUnsignedLongVlq()
+				if declaredSize < 0L then throw new Deserializer.NegativeLengthException(position, declaredSize, "ByteSource")
+				if declaredSize == 0L then BufferByteSource(Array.emptyByteArray)
+				else {
+					val staged = stagedSources.removeFirst()
+					assertEquals(staged.size, declaredSize)
+					staged
+				}
+			}
+			override def readDeferredByteSources(): IArray[ByteSource] = {
+				val count = readUnsignedIntVlq()
+				IArray.tabulate(count)(_ => stagedSources.removeFirst())
+			}
+		}
+		serializer.serialize(value, writer)
+		buffer.flip()
+		val decoded = deserializer.deserialize(reader)
+		assertEquals(buffer.remaining(), 0, "Buffer should be fully consumed after deserialization")
+		assert(stagedSources.isEmpty, "All staged ByteSources should be consumed after deserialization")
 		decoded
 	}
 
@@ -214,7 +282,7 @@ class ConsensusProtocolSerializersTest extends ScalaCheckSuite {
 	test("SnapshotByteSource round-trip preserves bytes and size") {
 		val rawBytes = "Snapshot serialized state machine content bytes 123456789".getBytes(StandardCharsets.UTF_8)
 		val payload = new BufferByteSource(ByteBuffer.wrap(rawBytes))
-		val decoded = roundTrip[SnapshotByteSource](payload)
+		val decoded = roundTripWithStaging[SnapshotByteSource](payload)
 		assertEquals(decoded.size, payload.size)
 
 		val ch = decoded.openChannel()
@@ -237,8 +305,8 @@ class ConsensusProtocolSerializersTest extends ScalaCheckSuite {
 		val content = "FileByteSource on-disk streaming verification".getBytes(StandardCharsets.UTF_8)
 		java.nio.file.Files.write(tempFile, content)
 
-		val payload = new FileByteSource(tempFile, deleteOnClose = false)
-		val decoded = roundTrip[SnapshotByteSource](payload)
+		val payload = new FileByteSource(tempFile, size = content.length.toLong, deleteOnClose = false)
+		val decoded = roundTripWithStaging[SnapshotByteSource](payload)
 		assertEquals(decoded.size, content.length.toLong)
 
 		val ch = decoded.openChannel()
@@ -274,7 +342,7 @@ class ConsensusProtocolSerializersTest extends ScalaCheckSuite {
 			stateMachineSnapshot = snapPayload
 		)
 
-		val decoded = roundTrip[SnapshotData[String]](snapshotData)
+		val decoded = roundTripWithStaging[SnapshotData[String]](snapshotData)
 		assertEquals(decoded.lastIncludedRecordIndex, snapshotData.lastIncludedRecordIndex)
 		assertEquals(decoded.lastIncludedRecordTerm, snapshotData.lastIncludedRecordTerm)
 		assertEquals(decoded.latestElectorateChange, snapshotData.latestElectorateChange)
