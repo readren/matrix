@@ -42,7 +42,7 @@ object BlockingIoExecutor {
 	/** Dispatches forward-progress blocking I/O `task` strictly onto `requiredExecutor` without falling back to [[Default]], propagating any submission failure directly to the caller.
 	 * @param requiredExecutor the [[Executor]] that must execute `task`.
 	 * @param task the forward-progress runnable to execute. */
-	def executeStrictly(requiredExecutor: Executor, task: Runnable): Unit =
+	inline def executeStrictly(requiredExecutor: Executor, task: Runnable): Unit =
 		requiredExecutor.execute(task)
 
 	/** Dispatches forward-progress blocking I/O `task` strictly onto `requiredExecutor` without falling back to [[Default]], invoking `onSubmissionFailure` inline if submission throws a non-fatal exception.

@@ -3,7 +3,7 @@ type: "Decision"
 title: "Component Definition Module (CDM) Pattern for Service Decomposition"
 description: "Architectural specification and design rationale for the Component Definition Module (CDM) pattern, enabling modular decomposition of complex service definitions while preserving path-dependent type unity and eliminating type parameter pollution."
 tags: ["design-history", "consensus", "architecture"]
-timestamp: "2026-10-29T20:34:00Z"
+timestamp: "2026-11-30T22:55:00Z"
 ---
 
 # ADR: Component Definition Module (CDM) Pattern for Service Decomposition
@@ -95,3 +95,11 @@ State-managing CDMs (such as `ConsensusPrimaryStateCdm`) maintain pure state man
 - Pure Transition Pipeline: State transitions return `Capture[PrimaryState]` that execute persistence (`storage.save(workspace)`) and trap failures without introspecting or mutating active coordinator roles.
 - Explicit Coordination Parameters: Methods that verify invariants against coordinator progress (such as suffix truncation bounds during record fusion) accept watermarks explicitly (e.g. `commitIndex: RecordIndex`), preventing implicit reading of mutable coordinator state.
 - Boundary Failure Coordination: Persistence faults are intercepted and managed at the service boundary through decorating storage handles (or causal fence observers), transforming low-level I/O failures into deterministic lifecycle events (such as quiescence) without leaking runtime actor orchestration into persistence components.
+
+### 8. Hybrid Decomposition for Instance-Scoped Infrastructure Adapter CDMs
+
+Unlike pure domain state machines where independent value or state containers are instantiated once per participant, an infrastructure adapter CDM (such as `Nio2ClusterBridgeCdm`) can instantiate multiple independent runtime service instances per CDM instance and therefore uses a two-tier decomposition:
+
+- **Instance-Scoped Composition Root and Explicit Collaborator Wiring:** Mutable connection registries, coarse watchdogs, off-sequencer executors, channel groups, and caches must remain scoped per service instance (inside the nested service class `Nio2ClusterBridge` and its eagerly instantiated `private final class` collaborators) rather than hoisted onto the enclosing CDM trait. Lifting boundary callback ports (such as `ConsensusClusterBridgeCdm.ParticipantInboundPort`) out of the nested bridge class onto the bridge CDM contract eliminates path-dependent coupling to the service instance, allowing collaborators to receive narrow dependencies and callbacks directly instead of holding back-references to `Nio2ClusterBridge`.
+- **Package-Private Zero-Initialization Mixin CDM Traits:** Components that genuinely depend on CDM abstract member types, path-dependent `sequencer` types, and the derived wire protocol (such as `Nio2PeerConnectionCdm`, `Nio2ClientConnectionCdm`, and `Nio2ConnectionEstablishmentCdm`) are organized into `private[nio2]` mixin traits self-typed to `Nio2ClusterBridgeCdm` and composed horizontally by `Nio2ClusterBridgeCdm`. These mixin traits declare zero `val` fields and zero initialization statements, preserving path-dependent type unity and Scala 3 initialization safety without exposing internal decomposition in the public inheritance hierarchy.
+- **Top-Level Package-Private Standalone Collaborators:** Narrow-dependency transport and protocol infrastructure components that require at most the `ClusterBridgeConfig`, `SchedulingDoer`, `Executor`, or `ClusterWireProtocol` contract (specifically `ConnectionWatchdog` / `WatchedSocketChannel`, `TransportRuntime` / `TransportEndpoints` / `ChannelTransportContext`, and `EnvelopeMeasurer`) are extracted into top-level `private[nio2]` `final` classes, enabling independent unit testing without constructing a full CDM or introducing unnecessary type parameters or megamorphic dispatch.

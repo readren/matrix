@@ -276,15 +276,15 @@ class SimulatedNetwork(env: ConsensusEnvironment) {
 
 						req.rpc match {
 							case ConsensusRpc.HowAreYou(inquirerInfo) =>
-								destNode.clusterBridge.delegate.onHowAreYou(req.source, inquirerInfo).triggerSyncCallbacks(onSuccess, onError)
+								destNode.clusterBridge.boundParticipantInboundPort.onHowAreYou(req.source, inquirerInfo).triggerSyncCallbacks(onSuccess, onError)
 							case ConsensusRpc.RequestBallot(inquirerId, inquirerInfo) =>
-								destNode.clusterBridge.delegate.onRequestBallot(inquirerId, inquirerInfo).triggerSyncCallbacks(onSuccess, onError)
+								destNode.clusterBridge.boundParticipantInboundPort.onRequestBallot(inquirerId, inquirerInfo).triggerSyncCallbacks(onSuccess, onError)
 							case ConsensusRpc.AppendRecords(inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit) =>
-								destNode.clusterBridge.delegate.onAppendRecords(req.source, inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit).triggerSyncCallbacks(onSuccess, onError)
+								destNode.clusterBridge.boundParticipantInboundPort.onAppendRecords(req.source, inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit).triggerSyncCallbacks(onSuccess, onError)
 							case ConsensusRpc.InstallSnapshot(inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit) =>
-								destNode.clusterBridge.delegate.onInstallSnapshot(req.source, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit).triggerSyncCallbacks(onSuccess, onError)
+								destNode.clusterBridge.boundParticipantInboundPort.onInstallSnapshot(req.source, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit).triggerSyncCallbacks(onSuccess, onError)
 							case ConsensusRpc.PermitQuiescence(indexOfGrantedSec) =>
-								destNode.clusterBridge.delegate.onQuiescencePermitted(req.source, indexOfGrantedSec)
+								destNode.clusterBridge.boundParticipantInboundPort.onQuiescencePermitted(req.source, indexOfGrantedSec)
 								onSuccess(())
 						}
 					}

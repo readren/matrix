@@ -317,7 +317,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			params.otherParticipantId.howAreYou(params.stateInfo)
 		)
 
-		private val entryPointDelegate: Delegate = new Delegate {
+		private val entryPointDelegate: ParticipantInboundPort = new ParticipantInboundPort {
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] = {
 				Trace.init(() => s"$boundParticipantId: onCommandFromClient") {
 					checkWithin()
@@ -741,7 +741,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				} yield response
 			}
 
-			/** Handles an [[ClusterBridge.Delegate.onInstallSnapshot]] RPC from a peer by replacing the local log and the [[StateMachine]]' state with the snapshot data; provided some conditions are met.
+			/** Handles an [[ParticipantInboundPort.onInstallSnapshot]] RPC from a peer by replacing the local log and the [[StateMachine]]' state with the snapshot data; provided some conditions are met.
 			 *
 			 * This method performs the following steps:
 			 *   - Rejects the request if the primary state is inaccessible or the leader's term is stale.

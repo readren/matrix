@@ -128,21 +128,11 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 				} else {
 					val localAddr = try asc.getLocalAddress catch { case _: Throwable => new InetSocketAddress("127.0.0.1", 0) }
 					val remoteAddr = try Maybe(asc.getRemoteAddress) catch { case _: Throwable => Maybe.empty }
-
-					val transmitterContext = new PipelinedTransmitter.Context {
-						override def myAddress: SocketAddress = localAddr
-						override def oPeerAddress: Maybe[SocketAddress] = remoteAddr
-						override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, remoteAddr)
-					}
-					val receiverContext = new Receiver.Context {
-						override def myAddress: SocketAddress = localAddr
-						override def oPeerAddress: Maybe[SocketAddress] = remoteAddr
-						override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, remoteAddr)
-					}
+					val transportContext = new ChannelTransportContext(localAddr, remoteAddr, new ChannelId(ChannelOrigin.INITIATED, remoteAddr))
 
 					val trans = new PipelinedTransmitter[ClusterWireMessage](
 						asc,
-						transmitterContext,
+						transportContext,
 						capacityOfBufferInRing = config.sizeOfBuffersInRing,
 						ringMaxLength = config.maxRingLengthForTransmission,
 						ringMinLengthOnIdle = config.minRingLengthOnIdle,
@@ -151,7 +141,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 					)
 					val recv = new Receiver(
 						asc,
-						receiverContext,
+						transportContext,
 						capacityOfBufferInRing = config.sizeOfBuffersInRing,
 						ringMaxLength = config.maxRingLengthForReception,
 						ringMinLengthOnIdle = config.minRingLengthOnIdle,

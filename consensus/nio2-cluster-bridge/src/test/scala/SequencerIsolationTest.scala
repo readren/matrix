@@ -262,7 +262,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 
 		val bridge: Nio2ClusterBridge = new Nio2ClusterBridge(nodeId)
 
-		object StubDelegate extends bridge.Delegate {
+		object StubParticipantInboundPort extends ParticipantInboundPort {
 			override def onHowAreYou(inquirerId: String, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
 				sequencer.Keeper(StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
 
@@ -342,7 +342,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		}
 
 		def start(): Unit = {
-			bridge.setBound(StubDelegate)
+			bridge.setBound(StubParticipantInboundPort)
 			bridge.start()
 			addressMap.put(nodeId, bridge.localAddress)
 		}
@@ -2104,15 +2104,15 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		val delegateReady = new CountDownLatch(1)
 
 		server.sequencer.run {
-			server.bridge.setBound(new server.bridge.Delegate {
+			server.bridge.setBound(new server.ParticipantInboundPort {
 				override def onHowAreYou(inquirerId: String, inquirerInfo: StateInfo): server.sequencer.Capture[StateInfo] =
-					server.StubDelegate.onHowAreYou(inquirerId, inquirerInfo)
+					server.StubParticipantInboundPort.onHowAreYou(inquirerId, inquirerInfo)
 				override def onRequestBallot(inquirerId: String, inquirerInfo: StateInfo): server.sequencer.Capture[Ballot] =
-					server.StubDelegate.onRequestBallot(inquirerId, inquirerInfo)
+					server.StubParticipantInboundPort.onRequestBallot(inquirerId, inquirerInfo)
 				override def onAppendRecords(inquirerId: String, inquirerTerm: Term, prevLogIndex: RecordIndex, prevLogTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): server.sequencer.Capture[AppendResult] =
-					server.StubDelegate.onAppendRecords(inquirerId, inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit)
+					server.StubParticipantInboundPort.onAppendRecords(inquirerId, inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit)
 				override def onInstallSnapshot(inquirerId: String, inquirerTerm: Term, snapshot: SnapshotData[String], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): server.sequencer.Capture[AppendResult] =
-					server.StubDelegate.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+					server.StubParticipantInboundPort.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
 				override def onQuiescencePermitted(leaderId: String, indexOfGrantedSec: RecordIndex): Unit = ()
 				override def onCommandFromClient(command: BinaryPayloadCommand, attemptFlag: CommandAttemptFlag): server.sequencer.Capture[server.ResponseToClient] = {
 					command.payload.close()
@@ -2122,7 +2122,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 					cap
 				}
 				override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[String]): server.sequencer.Capture[ElectorateChangeResponse[String]] =
-					server.StubDelegate.requestElectorateChange(requestId, desiredParticipants)
+					server.StubParticipantInboundPort.requestElectorateChange(requestId, desiredParticipants)
 			})
 			delegateReady.countDown()
 		}

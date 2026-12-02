@@ -45,25 +45,25 @@ object CorrelationId {
 		(reader: Deserializer.Reader) => reader.readShort().asInstanceOf[CorrelationId]
 }
 
-class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val sdm: S)(using
-	val participantIdSerializer: Serializer[sdm.ParticipantId],
-	val participantIdDeserializer: Deserializer[sdm.ParticipantId],
-	val clientCommandSerializer: Serializer[sdm.ClientCommand],
-	val clientCommandDeserializer: Deserializer[sdm.ClientCommand],
-	val stateMachineResponseSerializer: Serializer[sdm.StateMachineResponse],
-	val stateMachineResponseDeserializer: Deserializer[sdm.StateMachineResponse]
+class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val cwt: S)(using
+	val participantIdSerializer: Serializer[cwt.ParticipantId],
+	val participantIdDeserializer: Deserializer[cwt.ParticipantId],
+	val clientCommandSerializer: Serializer[cwt.ClientCommand],
+	val clientCommandDeserializer: Deserializer[cwt.ClientCommand],
+	val stateMachineResponseSerializer: Serializer[cwt.StateMachineResponse],
+	val stateMachineResponseDeserializer: Deserializer[cwt.StateMachineResponse]
 ) extends ConsensusProtocolSerializers {
 
-	type P = sdm.ParticipantId
-	type C = sdm.ClientCommand
+	type P = cwt.ParticipantId
+	type Cmd = cwt.ClientCommand
 
-	given sdm.type = sdm
+	given cwt.type = cwt
 
 	given wireRecordSerializer: Serializer[Record] =
-		ConsensusProtocolSerializers.recordSerializer[C, P](using clientCommandSerializer, participantIdSerializer, participantIdDeserializer)
+		ConsensusProtocolSerializers.recordSerializer[Cmd, P](using clientCommandSerializer, participantIdSerializer, participantIdDeserializer)
 
 	given wireRecordDeserializer: Deserializer[Record] =
-		ConsensusProtocolSerializers.recordDeserializer[C, P](using clientCommandDeserializer, participantIdDeserializer, ValueOrReferenceTest.whenReference[P])
+		ConsensusProtocolSerializers.recordDeserializer[Cmd, P](using clientCommandDeserializer, participantIdDeserializer, ValueOrReferenceTest.whenReference[P])
 
 	val wireRecordBatchArraySerializer: Serializer[IArray[Record]] = summon[Serializer[IArray[Record]]]
 
@@ -198,13 +198,13 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val sdm: S)(using
 	sealed trait ClientRpcRequest extends ClusterWireMessage {
 		val correlationId: CorrelationId
 	}
-	final case class SubmitClientCommand(correlationId: CorrelationId, command: C, attemptFlag: CommandAttemptFlag) extends ClientRpcRequest
+	final case class SubmitClientCommand(correlationId: CorrelationId, command: Cmd, attemptFlag: CommandAttemptFlag) extends ClientRpcRequest
 	final case class SubmitElectorateChange(correlationId: CorrelationId, requestId: ElectorateChangeRequestId, desiredParticipantsSet: Set[P]) extends ClientRpcRequest
 
 	sealed trait ClientRpcResponse extends ClusterWireMessage {
 		val correlationId: CorrelationId
 	}
-	final case class SubmitClientCommandReply(correlationId: CorrelationId, response: sdm.ResponseToClient) extends ClientRpcResponse
+	final case class SubmitClientCommandReply(correlationId: CorrelationId, response: cwt.ResponseToClient) extends ClientRpcResponse
 	final case class SubmitElectorateChangeReply(correlationId: CorrelationId, response: ElectorateChangeResponse[P]) extends ClientRpcResponse
 
 	//// Discrimination Criteria & Codecs ////

@@ -303,7 +303,7 @@ class ConsensusEnvironment(
 					} else {
 						val command = TestClientCommand(cmdSerial, clientId)
 						scribe.trace(s"ENV.callingOnCommandFromClient: client=$clientId serial=$cmdSerial target=$targetId cmdId=$cmdId")
-						val capture = n.clusterBridge.delegate.onCommandFromClient(command, attemptFlag)
+						val capture = n.clusterBridge.boundParticipantInboundPort.onCommandFromClient(command, attemptFlag)
 						scribe.trace(s"ENV.calledOnCommandFromClient: client=$clientId serial=$cmdSerial target=$targetId cmdId=$cmdId isCompleted=${capture.isCompleted} maybeResult=${capture.maybeResult}")
 						capture.triggerSyncCallbacks(
 							resp => {
@@ -406,7 +406,7 @@ class ConsensusEnvironment(
 					inFlightElectorateChanges.remove(reqId)
 					electorateChangeStatuses(reqId) = ElectorateChangeStatus.Failed(new RuntimeException(s"Node $targetId is down"))
 				} else {
-					val capture = n.clusterBridge.delegate.requestElectorateChange(reqId, desiredIds)
+					val capture = n.clusterBridge.boundParticipantInboundPort.requestElectorateChange(reqId, desiredIds)
 					capture.triggerSyncCallbacks(
 						res => {
 							inFlightElectorateChanges.remove(reqId)

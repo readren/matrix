@@ -3,8 +3,16 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-11-28T18:10:00Z"
+timestamp: "2026-11-30T22:55:00Z"
 ---
+
+## [2026-11-30T22:55:00Z]
+
+- Updated [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to document the hybrid decomposition pattern for instance-scoped infrastructure adapter CDMs (combining a composition root with explicit collaborator wiring, `private[nio2]` zero-initialization mixin CDM traits, and top-level `private[nio2]` standalone transport collaborators).
+
+## [2026-11-30T19:30:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) and [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md) to reflect lifting the consensus participant inbound callback port from `ClusterBridge.Delegate` to `ConsensusClusterBridgeCdm.ParticipantInboundPort`.
 
 ## [2026-11-28T18:10:00Z]
 

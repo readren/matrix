@@ -307,8 +307,8 @@ class EnvironmentNode(
 	class TestClusterBridge extends ClusterBridge {
 		override val boundParticipantId: ParticipantId = myId
 
-		/** Inbound protocol delegate bound by the active [[ConsensusParticipant]]. */
-		var delegate: Delegate = uninitialized
+		/** Inbound protocol port bound by the active [[ConsensusParticipant]]. */
+		var boundParticipantInboundPort: ParticipantInboundPort = uninitialized
 
 		/** Memorized set of other cluster nodes currently known by the cluster tier to be up and intended for consensus.
 		 *
@@ -325,12 +325,12 @@ class EnvironmentNode(
 			memorizedOtherProbableParticipants = ListSet.from(probableParticipants - myId)
 		}
 
-		override def setBound(delegate: Delegate): Unit = {
-			this.delegate = delegate
+		override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
+			this.boundParticipantInboundPort = participantInboundPort
 		}
 
 		override def removeBound(): Unit = {
-			this.delegate = null
+			this.boundParticipantInboundPort = null
 		}
 
 		override def onActiveElectorateChanged(change: ElectorateChange[ParticipantId], changeIndex: RecordIndex, roleOrdinal: RoleOrdinal): Unit = {

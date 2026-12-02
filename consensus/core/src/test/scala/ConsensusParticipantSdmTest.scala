@@ -534,7 +534,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 					} { nextNodeId =>
 						val node = thisNet.getNode(nextNodeId)
 						val inquire = node.sequencer.Capture_defer(() =>
-							node.clusterBridge.delegate.requestElectorateChange(electorateChangeRequest, includedParticipants)
+							node.clusterBridge.boundParticipantInboundPort.requestElectorateChange(electorateChangeRequest, includedParticipants)
 						).onBehalfOf(netSequencer)
 						for {
 							response <- inquire
@@ -561,7 +561,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		//// Consensus services lifecycle management ////
 
 		/** Starts the participants in the Config-new-only set when the leading node active [[ElectorateChange]] changes to a [[JointElectorateChange]].\
-		 * In a production environment the nodes wouldn't be started here but before calling [[ConsensusParticipantSdm.ClusterBridge.Delegate.requestElectorateChange]].
+		 * In a production environment the nodes wouldn't be started here but before calling [[ConsensusParticipantSdm.ParticipantInboundPort.requestElectorateChange]].
 		 * Called by the leading node when its [[Node.clusterBridge.onActiveElectorateChanged]] method is called.\ */
 		def onActiveElectorateChanged(change: ElectorateChange[Id], changeIndex: RecordIndex): Unit = {
 			netSequencer.run {
@@ -669,7 +669,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			}
 
 			net.netSequencer.Capture_from(receiverNode.sequencer)(receiverNode.sequencer.Capture_defer { () =>
-				receiverNode.clusterBridge.delegate.onCommandFromClient(TestClientCommand(commandPayload, clientId), attemptFlag)
+				receiverNode.clusterBridge.boundParticipantInboundPort.onCommandFromClient(TestClientCommand(commandPayload, clientId), attemptFlag)
 			}).flatMap {
 				case receiverNode.Processed(_, content) =>
 					scribe.info(s"Client: command `$commandPayload` was processed by ${receiverNode.myId} which replied with `$content`.")
@@ -852,17 +852,17 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		object clusterBridge extends ClusterBridge {
 			override val boundParticipantId: ParticipantId = myId
 
-			var delegate: Delegate = uninitialized
+			var boundParticipantInboundPort: ParticipantInboundPort = uninitialized
 
-			override def setBound(delegate: Delegate): Unit = {
+			override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
 				sequencer.checkWithin()
-				this.delegate = delegate
+				this.boundParticipantInboundPort = participantInboundPort
 			}
 
 			/** Called by the [[ConsensusParticipant]] when it is leaving existence. */
 			override def removeBound(): Unit = {
 				sequencer.checkWithin()
-				this.delegate = null
+				this.boundParticipantInboundPort = null
 			}
 
 			override def onActiveElectorateChanged(change: ElectorateChange[ParticipantId], changeIndex: RecordIndex, roleOrdinal: RoleOrdinal): Unit = {
@@ -880,7 +880,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						replierId,
 						s"HowAreYou(inquirerInfo=$inquirerInfo)"
 					) { replierNode =>
-						replierNode.clusterBridge.delegate.onHowAreYou(boundParticipantId, inquirerInfo)
+						replierNode.clusterBridge.boundParticipantInboundPort.onHowAreYou(boundParticipantId, inquirerInfo)
 					}.onBehalfOf(sequencer)
 				}
 
@@ -890,7 +890,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						replierId,
 						s"RequestBallot(inquirerId:$inquirerId, inquirerInfo:$inquirerInfo)"
 					) { replier =>
-						replier.clusterBridge.delegate.onRequestBallot(inquirerId, inquirerInfo)
+						replier.clusterBridge.boundParticipantInboundPort.onRequestBallot(inquirerId, inquirerInfo)
 					}.onBehalfOf(sequencer)
 				}
 
@@ -900,7 +900,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						replierId,
 						s"AppendRecords(inquirerTerm:$inquirerTerm, previousLogIndex:$prevLogIndex, previousLogTerm:$prevLogTerm, records:${batch.mkString("[", ", ", "]")}, leaderCommit:$leaderCommit, termAtLeaderCommit:$termAtLeaderCommit)"
 					) { replier =>
-						replier.clusterBridge.delegate.onAppendRecords(boundParticipantId, inquirerTerm, prevLogIndex, prevLogTerm, IArray.from(batch), leaderCommit, termAtLeaderCommit)
+						replier.clusterBridge.boundParticipantInboundPort.onAppendRecords(boundParticipantId, inquirerTerm, prevLogIndex, prevLogTerm, IArray.from(batch), leaderCommit, termAtLeaderCommit)
 					}.onBehalfOf(sequencer)
 				}
 
@@ -910,7 +910,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						replierId,
 						s"PermitQuiesce($indexOfGrantedSec)"
 					) { replier =>
-						replier.sequencer.Keeper(replier.clusterBridge.delegate.onQuiescencePermitted(boundParticipantId, indexOfGrantedSec))
+						replier.sequencer.Keeper(replier.clusterBridge.boundParticipantInboundPort.onQuiescencePermitted(boundParticipantId, indexOfGrantedSec))
 					}.onBehalfOf(sequencer)
 				}
 
@@ -920,7 +920,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						replierId,
 						s"InstallSnapshot(inquirerTerm:$inquirerTerm, snapshot:$snapshot, records:${batch.mkString("[", ", ", "]")}, leaderCommit:$leaderCommit, termAtLeaderCommit:$termAtLeaderCommit)"
 					) { replier =>
-						replier.clusterBridge.delegate.onInstallSnapshot(boundParticipantId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+						replier.clusterBridge.boundParticipantInboundPort.onInstallSnapshot(boundParticipantId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
 					}.onBehalfOf(sequencer)
 				}
 			}

@@ -318,7 +318,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		val receivedAppendBatches: CopyOnWriteArrayList[(Long, Seq[Record])] = new CopyOnWriteArrayList()
 		val receivedSnapshots: CopyOnWriteArrayList[(Long, Array[Byte], Seq[Record])] = new CopyOnWriteArrayList()
 
-		object StubDelegate extends bridge.Delegate {
+		object StubParticipantInboundPort extends ParticipantInboundPort {
 			override def onHowAreYou(inquirerId: String, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] = {
 				sequencer.checkWithin()
 				sequencer.Keeper(StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
@@ -381,7 +381,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		}
 
 		def start(): Unit = {
-			bridge.setBound(StubDelegate)
+			bridge.setBound(StubParticipantInboundPort)
 			bridge.start()
 			addressMap.put(nodeId, bridge.localAddress)
 		}
@@ -710,7 +710,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			intercept[IOException] {
 				Await.result(snapPromise.future, 3.seconds)
 			}
-			assertEquals(follower.receivedSnapshots.size(), 0, "Corrupted/over-limit batch must never reach Delegate.onInstallSnapshot")
+			assertEquals(follower.receivedSnapshots.size(), 0, "Corrupted/over-limit batch must never reach ParticipantInboundPort.onInstallSnapshot")
 			assertEquals(allocatedStagingFiles.size(), 2)
 			for path <- allocatedStagingFiles.toArray(new Array[Path](0)) do {
 				assertEventuallyDeleted(path)
@@ -923,7 +923,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			}
 		}
 
-		object StubDelegate extends bridge.Delegate {
+		object StubParticipantInboundPort extends ParticipantInboundPort {
 			override def onHowAreYou(inquirerId: String, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
 				sequencer.Keeper(StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
 
@@ -964,7 +964,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		}
 
 		def start(): Unit = {
-			bridge.setBound(StubDelegate)
+			bridge.setBound(StubParticipantInboundPort)
 			bridge.start()
 			addressMap.put(nodeId, bridge.localAddress)
 		}
