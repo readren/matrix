@@ -33,6 +33,12 @@ trait ConsensusWireTypesCdm {
 	 */
 	type ClientCommand <: AnyRef
 
+	/** Releases any host-managed resources (such as embedded [[readren.common.ByteSource]]s) associated with a [[ClientCommand]] that is no longer retained.\
+	 * Invoked by [[ConsensusParticipantSdm.ConsensusParticipant]] and [[ConsensusPrimaryStateCdm.PrimaryState]] strictly on the sequencer when a command is rejected without log adoption or skipped as a duplicate during record fusion, and by [[ConsensusPrimaryStateCdm.Workspace]] implementations when an adopted command is evicted, replaced, persisted to durable storage, or released.\
+	 * Implementations must be strictly non-blocking (offloading blocking cleanup such as filesystem unlinks onto a dedicated executor), idempotent, and must not throw non-fatal exceptions.
+	 * @param command the [[ClientCommand]] whose resources may now be released. */
+	def discardClientCommand(command: ClientCommand): Unit
+
 	/** The type of the state-machine's responses. */
 	type StateMachineResponse
 

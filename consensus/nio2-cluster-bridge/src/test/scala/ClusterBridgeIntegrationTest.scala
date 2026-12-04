@@ -2,7 +2,7 @@ package readren.consensus
 package nio2
 
 import munit.FunSuite
-import readren.common.{BufferByteSource, FileByteSource, Maybe}
+import readren.common.{BufferByteSource, ByteSource, FileByteSource, Maybe}
 import readren.consensus.protocol.*
 import readren.nexus.cluster.misc.RingLength
 import readren.nexus.cluster.serialization.*
@@ -41,10 +41,12 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		peerAddressLookup: String => SocketAddress,
 		val schedulerDp: SchedulingDoerProvider,
 		val initialElectorate: Set[String],
+		leakGuard: StagingDirectoryLeakGuard,
 		val customCompactionThreshold: Int = 1000,
 		val customRetentionAfterSnapshot: Int = 10,
 		val remembersLastAppliedCommandIndex: Boolean = true,
-		val customBridgeConfig: Option[ClusterBridgeConfig] = None
+		val customBridgeConfig: Option[ClusterBridgeConfig] = None,
+		val stagingInMemoryThreshold: Int = 64 * 1024
 	) extends ConsensusParticipantSdm with Nio2ClusterBridgeCdm { thisNode =>
 
 		override type ParticipantId = String
@@ -59,6 +61,87 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		override val logCompactionThreshold: Int = customCompactionThreshold
 		override def logRetentionAfterSnapshot: Int = customRetentionAfterSnapshot
 
+		/** [[ByteSource]] wrapper tracking snapshot lifecycle and reporting first disposal back to the owning [[TestNode]]. */
+		final class TrackedByteSource(
+			val delegate: ByteSource,
+			onClose: TrackedByteSource => Unit
+		) extends ByteSource {
+			var closeCount: Int = 0
+			override val size: Long = delegate.size
+			override def openAsyncReader(): ByteSource.AsyncReader = delegate.openAsyncReader()
+			override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
+			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
+			override def close(): Unit = {
+				closeCount += 1
+				if closeCount == 1 then onClose(this)
+				delegate.close()
+			}
+		}
+
+		private val liveCommands = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
+		private val discardedCommands = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
+		private val liveSnapshots = new java.util.IdentityHashMap[TrackedByteSource, java.lang.Boolean]()
+
+		/** Extracts raw snapshot bytes cleanly regardless of whether `source` is tracked, in-memory, or file-backed. */
+		private def readAllBytesFrom(source: ByteSource): Array[Byte] = {
+			source match {
+				case tracked: TrackedByteSource => readAllBytesFrom(tracked.delegate)
+				case bbs: BufferByteSource =>
+					val dup = bbs.buffer.duplicate()
+					val arr = new Array[Byte](dup.remaining())
+					dup.get(arr)
+					arr
+				case other =>
+					val ch = other.openChannel()
+					try {
+						val out = new java.io.ByteArrayOutputStream()
+						val buf = ByteBuffer.allocate(1024)
+						while ch.read(buf) != -1 do {
+							buf.flip()
+							while buf.hasRemaining do out.write(buf.get())
+							buf.clear()
+						}
+						out.toByteArray
+					} finally ch.close()
+			}
+		}
+
+		/** Registers a live in-memory [[ClientCommand]] owned by this node's active runtime or workspace. */
+		private def registerLiveCommand(command: ClientCommand): Unit = {
+			liveCommands.put(command, java.lang.Boolean.TRUE)
+		}
+
+		/** Registers a live [[TrackedByteSource]] snapshot handle owned by this node's active runtime or workspace. */
+		private def registerLiveSnapshot(snapshot: TrackedByteSource): Unit = {
+			liveSnapshots.put(snapshot, java.lang.Boolean.TRUE)
+		}
+
+		/** Verifies on [[sequencer]] that this node has zero leaked commands or unclosed snapshot sources. */
+		def assertNoResourceLeaks(): Unit = {
+			val p = Promise[Unit]()
+			sequencer.run {
+				try {
+					assertEquals(liveCommands.size(), 0, s"Node $nodeId leaked ${liveCommands.size()} ClientCommand(s)")
+					assertEquals(liveSnapshots.size(), 0, s"Node $nodeId leaked ${liveSnapshots.size()} snapshot ByteSource(s)")
+					p.success(())
+				} catch {
+					case e: Throwable => p.failure(e)
+				}
+			}
+			Await.result(p.future, 5.seconds)
+		}
+
+		override def discardClientCommand(command: ClientCommand): Unit = {
+			sequencer.checkWithin()
+			if discardedCommands.containsKey(command) then {
+				throw new AssertionError(s"Node $nodeId double-discarded command $command")
+			}
+			if liveCommands.remove(command) eq null then {
+				throw new AssertionError(s"Node $nodeId discarded unowned or unregistered command $command")
+			}
+			discardedCommands.put(command, java.lang.Boolean.TRUE)
+		}
+
 		override given participantIdSerializer: Serializer[ParticipantId] = strSer
 		override given participantIdDeserializer: Deserializer[ParticipantId] = strDeser
 		override given clientCommandSerializer: Serializer[ClientCommand] = strSer
@@ -69,22 +152,77 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		override def contactAddressOf(id: ParticipantId): SocketAddress = peerAddressLookup(id)
 		override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 
-		override val bridgeConfig: ClusterBridgeConfig = customBridgeConfig.getOrElse(
-			ClusterBridgeConfig(
-				fastRpcTimeout = 4000L,
-				snapshotRpcTimeout = 10000L,
-				clientRpcTimeout = 5000L,
-				connectTimeout = 4000L,
-				unreachableFollowersRetryDelay = 100L,
-				replicationLoopRetryDelay = 50L
+		override val bridgeConfig: ClusterBridgeConfig = customBridgeConfig
+			.map(_.copy(inboundStagingAllocator = leakGuard.allocator(inMemoryThreshold = stagingInMemoryThreshold)))
+			.getOrElse(
+				ClusterBridgeConfig(
+					fastRpcTimeout = 4000L,
+					snapshotRpcTimeout = 10000L,
+					clientRpcTimeout = 5000L,
+					connectTimeout = 4000L,
+					unreachableFollowersRetryDelay = 100L,
+					replicationLoopRetryDelay = 50L,
+					inboundStagingAllocator = leakGuard.allocator(inMemoryThreshold = stagingInMemoryThreshold)
+				)
 			)
-		)
 
-		var bridge: Nio2ClusterBridge = new Nio2ClusterBridge(nodeId)
+		/** Subclass of [[Nio2ClusterBridge]] that clones and registers inbound [[ClientCommand]] and snapshot [[ByteSource]] instances for per-node leak accounting. */
+		final class TrackingNio2ClusterBridge(id: ParticipantId) extends Nio2ClusterBridge(id) {
+			override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
+				val wrapped = new ParticipantInboundPort {
+					private def cloneAndTrackBatch(batch: IArray[Record]): IArray[Record] = {
+						batch.map {
+							case cr: CommandRecord[ClientCommand] @unchecked =>
+								val cloned = new java.lang.String(cr.command)
+								registerLiveCommand(cloned)
+								CommandRecord(cr.term, cloned)
+							case other => other
+						}
+					}
+
+					override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] = {
+						val cloned = new java.lang.String(command)
+						registerLiveCommand(cloned)
+						participantInboundPort.onCommandFromClient(cloned, attemptFlag)
+					}
+
+					override def onHowAreYou(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
+						participantInboundPort.onHowAreYou(inquirerId, inquirerInfo)
+
+					override def onRequestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[Ballot] =
+						participantInboundPort.onRequestBallot(inquirerId, inquirerInfo)
+
+					override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] =
+						participantInboundPort.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+
+					override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
+						val trackedSource = new TrackedByteSource(snapshot.stateMachineSnapshot, s => liveSnapshots.remove(s))
+						registerLiveSnapshot(trackedSource)
+						val wrappedSnap = SnapshotData(
+							snapshot.lastIncludedRecordIndex,
+							snapshot.lastIncludedRecordTerm,
+							snapshot.latestElectorateChange,
+							snapshot.latestElectorateChangeIndex,
+							trackedSource
+						)
+						participantInboundPort.onInstallSnapshot(inquirerId, inquirerTerm, wrappedSnap, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+					}
+
+					override def onQuiescencePermitted(grantorId: ParticipantId, indexOfGrantedSec: RecordIndex): Unit =
+						participantInboundPort.onQuiescencePermitted(grantorId, indexOfGrantedSec)
+
+					override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipantsSet: Set[ParticipantId]): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] =
+						participantInboundPort.requestElectorateChange(requestId, desiredParticipantsSet)
+				}
+				super.setBound(wrapped)
+			}
+		}
+
+		var bridge: Nio2ClusterBridge = new TrackingNio2ClusterBridge(nodeId)
 
 		val stateMachine: TestStateMachine = new TestStateMachine()
-		val workspace: MemoryWorkspace = new MemoryWorkspace()
-		val storage: MemoryStorage = new MemoryStorage(workspace)
+		val storage: MemoryStorage = new MemoryStorage(new MemoryWorkspace())
+		def workspace: MemoryWorkspace = storage.currentWorkspace
 
 		val listener: TestNotificationListener = new TestNotificationListener(nodeId)
 
@@ -111,14 +249,25 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 						e => p.failure(e)
 					)
 				}
-				Try(Await.result(p.future, 3.seconds))
+				Await.result(p.future, 5.seconds)
 				_participant = null
 			}
 		}
 
 		def restartWithFreshBridge(registeredAddressCallback: SocketAddress => Unit): Unit = {
 			bridge.close()
-			bridge = new Nio2ClusterBridge(nodeId)
+			if _participant != null then {
+				val stopOld = Promise[Unit]()
+				sequencer.run {
+					_participant.dispose().andThen(
+						_ => stopOld.success(()),
+						e => stopOld.failure(e)
+					)
+				}
+				Await.result(stopOld.future, 5.seconds)
+				_participant = null
+			}
+			bridge = new TrackingNio2ClusterBridge(nodeId)
 			bridge.start()
 			registeredAddressCallback(bridge.localAddress)
 			val p = Promise[Unit]()
@@ -135,6 +284,23 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			val logBuffer: mutable.ArrayBuffer[Record] = mutable.ArrayBuffer.empty
 			private var _logBufferOffset: RecordIndex = 1
 			private var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
+
+			/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+				val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
+				evicted.iterator.foreach {
+					case commandRecord: CommandRecord[ClientCommand] @unchecked =>
+						if !evictedSeen.containsKey(commandRecord.command) then {
+							evictedSeen.put(commandRecord.command, java.lang.Boolean.TRUE)
+							val stillRetained = retained.exists {
+								case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
+								case _ => false
+							}
+							if !stillRetained then discardClientCommand(commandRecord.command)
+						}
+					case _ => ()
+				}
+			}
 
 			override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = {
 				sequencer.checkWithin()
@@ -205,20 +371,25 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				sequencer.checkWithin()
 				val writeIndex = (fromIndex - _logBufferOffset).toInt
 				if writeIndex < logBuffer.size then {
+					val retained = logBuffer.slice(0, writeIndex)
+					val evicted = logBuffer.slice(writeIndex, logBuffer.size)
 					logBuffer.takeInPlace(writeIndex)
+					discardEvicted(evicted, retained)
 				}
 			}
 
 			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
 				sequencer.checkWithin()
+				val evicted = logBuffer.toArray
+				logBuffer.clear()
+				logBuffer.addAll(tailRecords)
+				discardEvicted(evicted, tailRecords)
 				maybeLatestSnapshot.foreach { old =>
 					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
 				}
 				maybeLatestSnapshot = Maybe(snapshot)
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				_logBufferOffset = newOffset
-				logBuffer.clear()
-				logBuffer.addAll(tailRecords)
 			}
 
 			override def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit = {
@@ -226,9 +397,12 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				val dropCount = (newOffset - _logBufferOffset).toInt
 				if dropCount > 0 then {
+					val actualDrop = dropCount.min(logBuffer.size)
+					val evicted = logBuffer.slice(0, actualDrop)
 					if dropCount >= logBuffer.size then logBuffer.clear()
 					else logBuffer.dropInPlace(dropCount)
 					_logBufferOffset = newOffset
+					discardEvicted(evicted, logBuffer)
 				}
 				maybeLatestSnapshot.foreach { old =>
 					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
@@ -238,21 +412,66 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 			override def release(): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
+				val remaining = logBuffer.toArray
+				logBuffer.clear()
+				discardEvicted(remaining, Array.empty[Record])
 				maybeLatestSnapshot.foreach(_.stateMachineSnapshot.close())
 				maybeLatestSnapshot = Maybe.empty
+				if storage.activeWorkspace eq this then storage.activeWorkspace = null
 				sequencer.Capture_unit
+			}
+
+			/** Creates an isolated deep copy of this workspace to prevent aliasing between working memory and durable storage.
+			 * @param registerInNodeTracker when `true`, registers cloned commands and snapshots as live resources owned by the loading node; when `false`, copies into un-tracked durable storage. */
+			def deepCopy(registerInNodeTracker: Boolean = false): MemoryWorkspace = {
+				val cp = new MemoryWorkspace()
+				cp.currentTerm = this.currentTerm
+				cp._votedFor = this._votedFor
+				cp._logBufferOffset = this._logBufferOffset
+				this.logBuffer.foreach {
+					case cr: CommandRecord[ClientCommand] @unchecked =>
+						val clonedCmd = new java.lang.String(cr.command)
+						if registerInNodeTracker then registerLiveCommand(clonedCmd)
+						cp.logBuffer.addOne(CommandRecord(cr.term, clonedCmd))
+					case other =>
+						cp.logBuffer.addOne(other)
+				}
+				cp.maybeLatestSnapshot = this.maybeLatestSnapshot.map { snap =>
+					val rawBytes = readAllBytesFrom(snap.stateMachineSnapshot)
+					val copiedSource: ByteSource =
+						if registerInNodeTracker then {
+							val tracked = new TrackedByteSource(new BufferByteSource(ByteBuffer.wrap(rawBytes)), s => liveSnapshots.remove(s))
+							registerLiveSnapshot(tracked)
+							tracked
+						} else new BufferByteSource(ByteBuffer.wrap(rawBytes))
+					SnapshotData(
+						snap.lastIncludedRecordIndex,
+						snap.lastIncludedRecordTerm,
+						snap.latestElectorateChange,
+						snap.latestElectorateChangeIndex,
+						copiedSource
+					)
+				}
+				cp
 			}
 		}
 
-		class MemoryStorage(var memory: MemoryWorkspace) extends Storage {
+		class MemoryStorage(var savedMemory: MemoryWorkspace) extends Storage {
+			private[ClusterBridgeIntegrationTest] var activeWorkspace: MemoryWorkspace | Null = null
+
+			/** Returns the currently mounted [[MemoryWorkspace]], or the durable [[savedMemory]] when unmounted. */
+			def currentWorkspace: MemoryWorkspace = if activeWorkspace ne null then activeWorkspace.nn else savedMemory
+
 			override def load: sequencer.Capture[WS] = {
 				sequencer.checkWithin()
-				sequencer.Keeper(memory)
+				val loaded = savedMemory.deepCopy(registerInNodeTracker = true)
+				activeWorkspace = loaded
+				sequencer.Keeper(loaded)
 			}
 
 			override def save(workspace: WS): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
-				memory = workspace
+				savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 				sequencer.Keeper(())
 			}
 		}
@@ -264,6 +483,7 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 			override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] = {
 				sequencer.checkWithin()
+				assert(!discardedCommands.containsKey(command), s"Node $nodeId applied an already-discarded command $command at index $index")
 				appliedCommands.addOne((index, command))
 				if index > highestAppliedIndex then highestAppliedIndex = index
 				sequencer.Keeper(s"ack-$command")
@@ -287,33 +507,43 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				}
 				oos.flush()
 				val bytes = baos.toByteArray
-				if useFileSnapshot then {
-					val tempFile = Files.createTempFile("state-machine-snapshot-", ".bin")
-					tempFile.toFile.deleteOnExit()
-					Files.write(tempFile, bytes)
-					sequencer.Keeper(new FileByteSource(tempFile, size = bytes.length.toLong, deleteOnClose = true))
-				} else {
-					sequencer.Keeper(new BufferByteSource(ByteBuffer.wrap(bytes)))
-				}
+				val backing: ByteSource =
+					if useFileSnapshot then {
+						val tempFile = leakGuard.createTempFile("state-machine-snapshot-", ".bin")
+						Files.write(tempFile, bytes)
+						new FileByteSource(tempFile, size = bytes.length.toLong, deleteOnClose = true)
+					} else {
+						new BufferByteSource(ByteBuffer.wrap(bytes))
+					}
+				val tracked = new TrackedByteSource(backing, s => liveSnapshots.remove(s))
+				registerLiveSnapshot(tracked)
+				sequencer.Keeper(tracked)
 			}
 
 			override def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
+				data match {
+					case tracked: TrackedByteSource =>
+						assert(tracked.closeCount == 0, s"Node $nodeId installed an already-closed snapshot")
+					case _ => ()
+				}
 				val channel = data.openChannel()
 				val in = new java.io.ObjectInputStream(Channels.newInputStream(channel))
-				highestAppliedIndex = in.readLong()
-				val count = in.readInt()
-				appliedCommands.clear()
-				var i = 0
-				while i < count do {
-					val idx = in.readLong()
-					val cmd = in.readUTF()
-					appliedCommands.addOne((idx, cmd))
-					i += 1
+				try {
+					highestAppliedIndex = in.readLong()
+					val count = in.readInt()
+					appliedCommands.clear()
+					var i = 0
+					while i < count do {
+						val idx = in.readLong()
+						val cmd = in.readUTF()
+						appliedCommands.addOne((idx, cmd))
+						i += 1
+					}
+				} finally {
+					in.close()
+					channel.close()
 				}
-				in.close()
-				channel.close()
-				data.close()
 				sequencer.Capture_unit
 			}
 		}
@@ -379,31 +609,41 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		initialElectorate: Set[String],
 		compactionThreshold: Int = 1000,
 		retentionAfterSnapshot: Int = 10,
-		customBridgeConfig: Option[ClusterBridgeConfig] = None
+		customBridgeConfig: Option[ClusterBridgeConfig] = None,
+		stagingInMemoryThreshold: Int = 64 * 1024
 	)(testBody: (Map[String, TestNode], ConcurrentHashMap[String, SocketAddress], SchedulingDoerProvider) => Unit): Unit = {
-		val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
-		val peerLookup: String => SocketAddress = id => {
-			val addr = addressRegistry.get(id)
-			if addr == null then new InetSocketAddress("127.0.0.1", 0) else addr
-		}
-
-		val nodes = nodeIds.map { id =>
-			id -> new TestNode(id, peerLookup, schedulingDoerProvider, initialElectorate, compactionThreshold, retentionAfterSnapshot, customBridgeConfig = customBridgeConfig)
-		}.toMap
-
-		try {
-			for ((id, node) <- nodes) {
-				node.bridge.start()
-				addressRegistry.put(id, node.bridge.localAddress)
-			}
-			for ((_, node) <- nodes) {
-				node.startParticipant()
+		StagingDirectoryLeakGuard.withGuard("matrix-cbi-") { leakGuard =>
+			val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
+			val peerLookup: String => SocketAddress = id => {
+				val addr = addressRegistry.get(id)
+				if addr == null then new InetSocketAddress("127.0.0.1", 0) else addr
 			}
 
-			testBody(nodes, addressRegistry, schedulingDoerProvider)
-		} finally {
-			for ((_, node) <- nodes) {
-				node.stop()
+			val nodes = nodeIds.map { id =>
+				id -> new TestNode(id, peerLookup, schedulingDoerProvider, initialElectorate, leakGuard, compactionThreshold, retentionAfterSnapshot, customBridgeConfig = customBridgeConfig, stagingInMemoryThreshold = stagingInMemoryThreshold)
+			}.toMap
+
+			var bodySucceeded = false
+			try {
+				for ((id, node) <- nodes) {
+					node.bridge.start()
+					addressRegistry.put(id, node.bridge.localAddress)
+				}
+				for ((_, node) <- nodes) {
+					node.startParticipant()
+				}
+
+				testBody(nodes, addressRegistry, schedulingDoerProvider)
+				bodySucceeded = true
+			} finally {
+				for ((_, node) <- nodes) {
+					node.stop()
+				}
+				if bodySucceeded then {
+					for ((_, node) <- nodes) {
+						node.assertNoResourceLeaks()
+					}
+				}
 			}
 		}
 	}
@@ -504,7 +744,7 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 	testWithSchedulingProvider("Scenario 3 - Log compaction and streaming InstallSnapshot over TCP") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet, compactionThreshold = 2, retentionAfterSnapshot = 1) { (nodes, addressRegistry, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet, compactionThreshold = 2, retentionAfterSnapshot = 1, stagingInMemoryThreshold = 32) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
@@ -544,73 +784,110 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 			assertEquals(node3.stateMachine.highestAppliedIndex, highestIdx)
 
-			val snapPromise = Promise[Maybe[SnapshotData[String]]]()
-			node3.sequencer.run { snapPromise.success(node3.workspace.latestSnapshot) }
-			val maybeSnap = Await.result(snapPromise.future, 1.second)
-			assert(maybeSnap.isDefined)
+			// Verify installed snapshot obeys the borrowing invariant (still open in Workspace and readable via openChannel until Workspace.release).
+			val snapCheckPromise = Promise[Unit]()
+			node3.sequencer.run {
+				try {
+					val maybeSnap = node3.workspace.latestSnapshot
+					assert(maybeSnap.isDefined, "node-3 must hold an installed snapshot in Workspace")
+					val tracked = maybeSnap.get.stateMachineSnapshot.asInstanceOf[node3.TrackedByteSource]
+					assertEquals(tracked.closeCount, 0, "StateMachine.installSnapshot must borrow without closing Workspace-owned snapshot")
+					tracked.delegate match {
+						case fbs: FileByteSource =>
+							assert(Files.exists(fbs.path), s"Staged snapshot file ${fbs.path} must remain on disk while owned by Workspace")
+						case other =>
+							fail(s"Expected FileByteSource staging for Scenario 3 snapshot, got $other")
+					}
+					val ch = tracked.openChannel()
+					try {
+						val buf = ByteBuffer.allocate(math.max(1, tracked.size.toInt))
+						var totalRead = 0
+						var n = ch.read(buf)
+						while n != -1 do {
+							totalRead += n
+							buf.clear()
+							n = ch.read(buf)
+						}
+						assertEquals(totalRead.toLong, tracked.size)
+					} finally ch.close()
+					snapCheckPromise.success(())
+				} catch {
+					case e: Throwable => snapCheckPromise.failure(e)
+				}
+			}
+			Await.result(snapCheckPromise.future, 2.seconds)
 		}
 	}
 
 	testWithSchedulingProvider("Scenario 4 - Dynamic electorate change and node quiescence over TCP") { schedulerDp =>
-		val initialCluster = List("node-1", "node-2", "node-3")
-		val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
-		val peerLookup: String => SocketAddress = id => {
-			val addr = addressRegistry.get(id)
-			if addr == null then new InetSocketAddress("127.0.0.1", 0) else addr
-		}
-
-		val node1 = new TestNode("node-1", peerLookup, schedulerDp, initialCluster.toSet)
-		val node2 = new TestNode("node-2", peerLookup, schedulerDp, initialCluster.toSet)
-		val node3 = new TestNode("node-3", peerLookup, schedulerDp, initialCluster.toSet)
-		val node4 = new TestNode("node-4", peerLookup, schedulerDp, Set.empty) // Dynamic joiner
-
-		val allNodes = List(node1, node2, node3, node4)
-
-		try {
-			for (node <- allNodes) {
-				node.bridge.start()
-				addressRegistry.put(node.nodeId, node.bridge.localAddress)
-			}
-			for (node <- List(node1, node2, node3)) {
-				node.startParticipant()
+		StagingDirectoryLeakGuard.withGuard("matrix-cbi-s4-") { leakGuard =>
+			val initialCluster = List("node-1", "node-2", "node-3")
+			val addressRegistry = new ConcurrentHashMap[String, SocketAddress]()
+			val peerLookup: String => SocketAddress = id => {
+				val addr = addressRegistry.get(id)
+				if addr == null then new InetSocketAddress("127.0.0.1", 0) else addr
 			}
 
-			withClient(node1) { client =>
-				Await.result(client.sendCommand("bootstrap-electorate"), 5.seconds)
-				Await.result(node1.listener.leaderPromise.future, 5.seconds)
+			val node1 = new TestNode("node-1", peerLookup, schedulerDp, initialCluster.toSet, leakGuard)
+			val node2 = new TestNode("node-2", peerLookup, schedulerDp, initialCluster.toSet, leakGuard)
+			val node3 = new TestNode("node-3", peerLookup, schedulerDp, initialCluster.toSet, leakGuard)
+			val node4 = new TestNode("node-4", peerLookup, schedulerDp, Set.empty, leakGuard) // Dynamic joiner
 
-				// Start node-4 as dynamic joining participant
-				node4.startParticipant()
+			val allNodes = List(node1, node2, node3, node4)
 
-				// Request electorate change: replace node-3 with node-4
-				val changeResponse = Await.result(
-					client.requestElectorateChange("req-reconfig-1", Set("node-1", "node-2", "node-4")),
-					10.seconds
-				)
-				assertEquals(changeResponse, ElectorateChangeResponse.SuccessfullyChanged)
-
-				// Subsequent commands commit across new electorate {node-1, node-2, node-4}
-				val r = Await.result(client.sendCommand("post-reconfig-command"), 5.seconds)
-				r match {
-					case node1.Processed(idx, _) =>
-						Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node4.listener.awaitApplied(idx), 5.seconds)
-					case other => fail(s"Expected Processed, got: $other")
+			var bodySucceeded = false
+			try {
+				for (node <- allNodes) {
+					node.bridge.start()
+					addressRegistry.put(node.nodeId, node.bridge.localAddress)
 				}
-			}
+				for (node <- List(node1, node2, node3)) {
+					node.startParticipant()
+				}
 
-			// Excluded node-3 must receive quiescence permission and transition to QUIESCED
-			Await.result(node3.listener.quiescedPromise.future, 10.seconds)
-			assertEquals(node3.listener.currentRole, QUIESCED)
+				withClient(node1) { client =>
+					Await.result(client.sendCommand("bootstrap-electorate"), 5.seconds)
+					Await.result(node1.listener.leaderPromise.future, 5.seconds)
 
-			// node-4 must now be an active follower
-			val (_, followee4) = Await.result(node4.listener.followerPromise.future, 10.seconds)
-			assertEquals(followee4, "node-1")
-			assertEquals(node4.listener.currentRole, FOLLOWER)
-		} finally {
-			for (node <- allNodes) {
-				node.stop()
+					// Start node-4 as dynamic joining participant
+					node4.startParticipant()
+
+					// Request electorate change: replace node-3 with node-4
+					val changeResponse = Await.result(
+						client.requestElectorateChange("req-reconfig-1", Set("node-1", "node-2", "node-4")),
+						10.seconds
+					)
+					assertEquals(changeResponse, ElectorateChangeResponse.SuccessfullyChanged)
+
+					// Subsequent commands commit across new electorate {node-1, node-2, node-4}
+					val r = Await.result(client.sendCommand("post-reconfig-command"), 5.seconds)
+					r match {
+						case node1.Processed(idx, _) =>
+							Await.result(node1.listener.awaitApplied(idx), 5.seconds)
+							Await.result(node2.listener.awaitApplied(idx), 5.seconds)
+							Await.result(node4.listener.awaitApplied(idx), 5.seconds)
+						case other => fail(s"Expected Processed, got: $other")
+					}
+				}
+
+				// Excluded node-3 must receive quiescence permission and transition to QUIESCED
+				Await.result(node3.listener.quiescedPromise.future, 10.seconds)
+				assertEquals(node3.listener.currentRole, QUIESCED)
+
+				// node-4 must now be an active follower
+				val (_, followee4) = Await.result(node4.listener.followerPromise.future, 10.seconds)
+				assertEquals(followee4, "node-1")
+				assertEquals(node4.listener.currentRole, FOLLOWER)
+				bodySucceeded = true
+			} finally {
+				for (node <- allNodes) {
+					node.stop()
+				}
+				if bodySucceeded then {
+					for (node <- allNodes) {
+						node.assertNoResourceLeaks()
+					}
+				}
 			}
 		}
 	}

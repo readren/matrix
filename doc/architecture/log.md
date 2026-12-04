@@ -3,8 +3,37 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-11-30T22:55:00Z"
+timestamp: "2026-12-04T01:57:00Z"
 ---
+
+## [2026-12-04T01:57:00Z]
+
+- Updated [adr-record-batch-encoding-placement.md](adr-record-batch-encoding-placement.md) to reflect the rename of `AttachedTransport` to `PeerTransport`.
+
+## [2026-12-04T01:10:00Z]
+
+- Updated [adr-causal-fence-state-synchronization.md](adr-causal-fence-state-synchronization.md) Section 2 (`Role Exit Decoupling & Re-Entrancy Prevention`) to remove the stale reference to delegating vacated commands to the incoming role, aligning it with [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) (already-adopted commands are never re-dispatched internally on leadership vacation, and vacated client captors resolve directly against the settled role).
+
+## [2026-12-04T00:25:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 6.1 (`Role Exit Decoupling & Re-Entrancy Prevention`) and 8.III (`Unadopted Client Command Discard Contract`) to specify that already-adopted client commands are never re-dispatched internally on leadership vacation (preventing use-after-free after suffix truncation and dual-slot aliasing) and instead resolve directly against the settled role (`RedirectTo` pointing to the followed leader when transitioning to `Follower`, or `Unable(LEADERSHIP_VACATED, ...)` otherwise).
+
+## [2026-12-03T00:55:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 8.II (`Storage SPI Contract`) and 8.III (`Application State Machine SPI`) to specify the single-ownership split for `ClientCommand` resources: abstract `ConsensusWireTypesCdm.discardClientCommand` for unadopted rejections and skipped duplicate prefixes, sole `Workspace` ownership of adopted `CommandRecord` entries with deferred `Workspace.release()` behind any active command applier, and strict borrowing semantics on `StateMachine.applyClientCommand`.
+
+## [2026-12-02T22:55:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.III (`Application State Machine SPI (StateMachine) & Deduplication Boundaries`) to specify the `ClientCommand` ownership lifecycle and `StateMachine.discard` invariants (borrowing semantics on `applyClientCommand`, eager discard across client rejections, replication rejections, partial fusion skips, suffix truncation, compaction, log replacement, and workspace release, protection of `LEADERSHIP_VACATED` retained entries, and deferral of in-flight applied commands on release).
+
+## [2026-12-02T19:15:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.I (`Physical Wire Protocol Framing & Correlation Invariants`) to document statically narrowed phase-specific deserializers (`HandshakeRequest`, `HandshakeResponse`, `PeerSessionMessage`, `ClientRpcRequest`, `ClientRpcResponse`) derived via contravariant `DiscriminationCriteria[ClusterWireMessage]` under `FLAT` match mode for byte-0 rejection of out-of-phase wire messages.
+
+## [2026-12-02T17:00:00Z]
+
+- Updated [byte-streaming-primitives.md](byte-streaming-primitives.md) to codify idempotency and thread-safety alongside the non-blocking contract of `ByteSource.close()` and `ByteSink.Allocator`.
+- Updated [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md) to document post-delivery `Receiver.StagedResources` ownership transfer across `receiveWithResources` / `receiveWithAttachmentAndResources` and fail-fast rejection (`UnexpectedStagedResourceException`) on plain `Receiver.receive` / `Receiver.receiveWithAttachment`.
 
 ## [2026-11-30T22:55:00Z]
 

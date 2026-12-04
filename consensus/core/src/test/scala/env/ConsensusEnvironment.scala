@@ -199,6 +199,7 @@ class ConsensusEnvironment(
 		val n = node(ref)
 		n.isDown = true
 		n.stepDoer.forgetPendingTasks()
+		n.clearInMemoryResourceTrackingOnCrash()
 	}
 
 	/** Restarts node `ref` from its durable storage state. */

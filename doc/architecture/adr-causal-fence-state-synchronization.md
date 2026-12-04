@@ -3,7 +3,7 @@ type: "Decision"
 title: "CausalFence and the Decoupled Mutation Contract"
 description: "Architectural decision and specification for safe, non-blocking sequential state mutation using CausalFence."
 tags: [ "design-history", "concurrency", "consensus", "sequencer" ]
-timestamp: "2026-10-30T19:10:00Z"
+timestamp: "2026-12-04T01:10:00Z"
 ---
 
 # ADR: CausalFence and the Decoupled Mutation Contract
@@ -54,9 +54,7 @@ This contract is an intentional, asymmetric performance optimization:
 - **Asymmetric Burden on Mutating Callers:** In exchange for zero-overhead execution on the dominant hot path, callers that execute state-mutating logic bear the architectural burden of explicit self-deferral. Seldom-traveled paths—such as
   fallback branches of command replication (appending no-op records), electorate transition completions (transitioning from joint to sole electorates), and sequential electorate transition chaining—must explicitly wrap their continuations
   in `Capture_defer`.
-- **Role Exit Decoupling & Re-Entrancy Prevention:** During role transitions (e.g., leader abdication), in-flight watermark awaiters must be resolved in a decoupled manner (e.g., via `sequencer.run`). Because observers react to abdication
-  by delegating vacated commands to the incoming role—which synchronously triggers role evaluations and state fence mutations—resolving awaiters synchronously inside `handleExit` creates re-entrant state mutations on the caller's call stack
-  (such as an enclosing `onAppendRecords` turn). Decoupling awaiter seizure ensures that role transitions and enclosing RPC turns complete atomically before vacated operations are processed.
+- **Role Exit Decoupling & Re-Entrancy Prevention:** During role transitions (e.g., leader abdication), in-flight watermark awaiters and vacated client response captors must be resolved in a decoupled manner (e.g., via `sequencer.run`). Deferring resolution guarantees that enclosing role transitions (e.g., `Abdicating` -> `Follower`) and outer RPC turns (such as an enclosing `onAppendRecords` turn) complete atomically before commit-watermark observers trigger role evaluations or state-fence mutations, and before vacated client captors inspect the settled active role to complete directly with `RedirectTo` (when following an active leader or still leading) or `Unable(LEADERSHIP_VACATED, ...)`. Already-adopted commands are never re-dispatched internally on leadership vacation.
 
 #### Rejection of Alternative 1: Synchronous Inline Re-Anchoring
 

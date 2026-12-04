@@ -23,11 +23,12 @@ import scala.util.control.NonFatal
 /** Component definition module implementing [[ConsensusClusterBridgeCdm]] over Java NIO.2 TCP channels.\
  * Coordinates peer and client handshakes, single-threaded [[sequencer]]-confined RPC state, adaptive record-batch encoding, and out-of-line [[ByteSource]] streaming via [[PipelinedTransmitter]] and [[Receiver]].\
  * Upholds both the "Never Block the Sequencer" and "Never Block NIO.2 Socket Threads" invariants: DNS resolution ([[contactAddressOf]]), socket and file lifecycle calls, temporary staging file cleanup, pipelined inbound framing/deserialization continuations, outbound [[PipelinedTransmitter]] serialization, and non-empty [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] batch codec work all execute off [[sequencer]] and off the shared [[AsynchronousChannelGroup]] socket threads; hot-path socket I/O runs with `timeout = 0` and outbound peer RPCs use deadline ticks under a single coarse [[SchedulingExtension]] + [[CoarseClock]] watchdog rather than per-operation kernel or sequencer timers. */
-trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnectionCdm, Nio2ClientConnectionCdm, Nio2ConnectionEstablishmentCdm { thisCdm =>
+trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnectionCdm, Nio2ClientConnectionCdm, Nio2ConnectionEstablishmentCdm { thisBridgeCdm =>
 
 	/** Scheduling sequencer confining all consensus state transitions, RPC bookkeeping, and coarse watchdog ticks for this bridge module. */
 	override val sequencer: SchedulingDoer
 
+	// Abstract serializer givens for the abstract types, synthesized automatically in implementations of this trait.
 	/** Wire serializer for [[ParticipantId]] values exchanged in handshakes, snapshots, and consensus RPCs. */
 	given participantIdSerializer: Serializer[ParticipantId] = deferred
 	/** Wire deserializer for [[ParticipantId]] values exchanged in handshakes, snapshots, and consensus RPCs. */
@@ -54,7 +55,7 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 	val bridgeConfig: ClusterBridgeConfig = ClusterBridgeConfig.Default
 
 	/** Wire protocol definitions, discriminators, and derived codecs bound to this component definition module's domain types. */
-	val wireProtocol: ClusterWireProtocol[thisCdm.type] = new ClusterWireProtocol[thisCdm.type](thisCdm)
+	val wireProtocol: ClusterWireProtocol[thisBridgeCdm.type] = new ClusterWireProtocol[thisBridgeCdm.type](thisBridgeCdm)
 	import wireProtocol.{*, given}
 	import Nio2ClusterBridgeCdm.*
 
@@ -92,28 +93,10 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 		AsynchronousChannelGroup.withFixedThreadPool(bridgeConfig.channelGroupThreadCount, factory)
 	}
 
-	/** Quietly closes any staged batch or snapshot [[ByteSource]] resources carried by an unexpected inbound request message. */
-	private[nio2] def closeInboundRequestResourcesQuietly(message: ClusterWireMessage): Unit = {
-		message match {
-			case AppendRecords(_, _, _, _, RecordBatch.EncodedOutOfLine(source, nestedSources), _, _) =>
-				try source.close() catch { case NonFatal(_) => () }
-				closeInboundNestedSourcesQuietly(nestedSources)
-			case InstallSnapshot(_, _, snapshot, batch, _, _) =>
-				batch match {
-					case RecordBatch.EncodedOutOfLine(source, nestedSources) =>
-						try source.close() catch { case NonFatal(_) => () }
-						closeInboundNestedSourcesQuietly(nestedSources)
-					case _ => ()
-				}
-				try snapshot.stateMachineSnapshot.close() catch { case NonFatal(_) => () }
-			case _ => ()
-		}
-	}
-
 	/** NIO.2 implementation of [[ClusterBridge]] bound to a single local participant.\
 	 * Accepts inbound peer and client connections, initiates outbound peer connections off [[sequencer]] on demand, and routes all consensus RPC state transitions on [[sequencer]] without blocking.
 	 * @param boundParticipantId the [[ParticipantId]] of the local consensus participant served by this bridge.*/
-	class Nio2ClusterBridge(override val boundParticipantId: ParticipantId) extends thisCdm.ClusterBridge {
+	open class Nio2ClusterBridge(override val boundParticipantId: ParticipantId) extends thisBridgeCdm.ClusterBridge {
 
 		/** Bound consensus participant inbound port receiving inbound RPCs and client commands on [[sequencer]], or `null` when unbound. */
 		private var boundParticipantInboundPort: ParticipantInboundPort | Null = null
@@ -129,7 +112,7 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 			bridgeConfig = bridgeConfig
 		)
 		/** Sequencer-confined measurement-only envelope byte-length measurer for batch placement headroom calculation. */
-		private val envelopeMeasurer: EnvelopeMeasurer[thisCdm.type] = new EnvelopeMeasurer[thisCdm.type](wireProtocol, bridgeConfig.sizeOfBuffersInRing)
+		private val envelopeMeasurer: EnvelopeMeasurer[thisBridgeCdm.type] = new EnvelopeMeasurer[thisBridgeCdm.type](wireProtocol, bridgeConfig.sizeOfBuffersInRing)
 		/** Sequencer-confined per-record encoding cache shared across unaligned follower batches on this bridge instance. */
 		private[nio2] val encodedRecordCache: EncodedRecordCache = new EncodedRecordCache(bridgeConfig.encodedRecordCacheMaxBytes)
 		/** Coarse watchdog clock, stall sweep runner, and handshake timeout tracker. */
@@ -320,8 +303,7 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 			else {
 				val conn = peerRegistry.getOrCreate(destinationId)
 				val pendingRpc = createAndRegisterPendingRpc[R](conn, timeoutDuration, timeoutTicks)
-				val corrId = pendingRpc.correlationId
-				conn.enqueueOrTransmitBatch(corrId, batch, snapshotOrNull, buildMessage)
+				conn.enqueueOrTransmitBatch(pendingRpc.correlationId, batch, snapshotOrNull, buildMessage)
 				pendingRpc
 			}
 		}
@@ -332,8 +314,7 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 			timeoutDuration: MilliDuration,
 			timeoutTicks: Long
 		): PendingRpc[R] = {
-			// Start the coarse watchdog before stamping deadlineTick because outbound RPCs may arrive before start()'s
-			// asynchronous sequencer.run executes (or in outbound-only tests without start()); otherwise coarseClock would not advance.
+			// Start the coarse watchdog before stamping `deadlineTick` because outbound RPCs may arrive before start()'s asynchronous `sequencer.run` executes (or in outbound-only tests without `start()`); otherwise `coarseClock` would not advance.
 			watchdog.ensureStarted()
 			conn.registerNextPending[R](watchdog.currentTick + timeoutTicks, timeoutDuration)
 		}
@@ -349,15 +330,6 @@ object Nio2ClusterBridgeCdm {
 			case PipelinedTransmitter.SerializationProblem(_, problem, _) => problem
 			case PipelinedTransmitter.TransmissionFailure(_, cause) => cause
 			case PipelinedTransmitter.ByteSourceProblem(_, cause) => cause
-		}
-	}
-
-	/** Quietly closes all inbound-staged nested [[ByteSource]] instances carried by an unconsumed or rejected out-of-line batch. */
-	private[nio2] def closeInboundNestedSourcesQuietly(sources: IArray[ByteSource]): Unit = {
-		var index = 0
-		while index < sources.length do {
-			try sources(index).close() catch { case NonFatal(_) => () }
-			index += 1
 		}
 	}
 }

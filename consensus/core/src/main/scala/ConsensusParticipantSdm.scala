@@ -82,8 +82,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 	/** Describes the interface that a [[ConsensusParticipant]] relies on to interact with the state machine. */
 	trait StateMachine {
 		/** Applies the given [[ClientCommand]] to the state machine.\
-		 * @return a [[sequencer.Capture]] that yields the [[StateMachineResponse]]
-		 */
+		 * The state machine borrows `command` strictly for the lifetime of the returned [[sequencer.Capture]].\
+		 * Because [[Workspace]] retains the command for replication to lagging peers and recovery replay, implementations must neither close resources inside `command` nor retain references to embedded [[readren.common.ByteSource]] handles after the returned [[sequencer.Capture]] completes (symmetric with [[installSnapshot]]).
+		 * @return a [[sequencer.Capture]] that yields the [[StateMachineResponse]]. */
 		def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse]
 
 		/** Returns a [[sequencer.Task]] that yields the [[RecordIndex]] most recently passed to [[applyClientCommand]] whose corresponding [[sequencer.Capture]] is completed.\
@@ -279,6 +280,44 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		 * CAUTION: This variable depends on the [[PrimaryState]] (as well as external states); mutations to the [[PrimaryState]] modify its value. To ensure deterministic causal ordering relative to these mutations, a [[StatefulRole]] must only access this variable within consumers synchronously subscribed to the [[sequencer.Capture]] returned by [[sequencer.CausalFence.causalAnchor]] or [[sequencer.CausalFence.advance]]-like methods on the [[StatefulRole.primaryStateFence]]. This ensures the variable is read in synchronization with the specific PrimaryState mutation it depends on. */
 		private var highestAppliedCommandIndex: RecordIndex = 0
 
+		/** Tracks the asynchronous [[Workspace.release]] invocation so [[StatefulRole.handleExit]] awaits both the primary-state fence and any deferred command-applier settle before completing [[workspaceReleaseCompletion]]. */
+		private var pendingWorkspaceReleaseCapture: sequencer.Capture[Unit] = sequencer.Capture_unit
+
+		/** Releases `ws` immediately when [[decoupledCommandsApplierCompletion]] is already settled, or defers [[Workspace.release]] until the active command applier finishes, recording the resulting capture in [[pendingWorkspaceReleaseCapture]]. */
+		private val releaseWorkspaceCallback: WS => sequencer.Capture[Unit] = ws => {
+			val releaseCapture: sequencer.Capture[Unit] = {
+				if decoupledCommandsApplierCompletion.isCompleted then ws.release()
+				else {
+					decoupledCommandsApplierCompletion.transformWith(new sequencer.MonoTransformer[Unit, sequencer.Capture[Unit]] {
+						override def mapSuccess(a: Unit): sequencer.Capture[Unit] = ws.release()
+						override def mapError(e: Throwable): sequencer.Capture[Unit] = ws.release()
+					})
+				}
+			}
+			pendingWorkspaceReleaseCapture = releaseCapture
+			releaseCapture
+		}
+
+		/** Quietly invokes [[discardClientCommand]] for a single [[ClientCommand]] without letting non-fatal user exceptions disrupt consensus transitions. */
+		private def discardCommandQuietly(command: ClientCommand): Unit = {
+			try discardClientCommand(command)
+			catch {
+				case NonFatal(e) => scribe.error(s"$boundParticipantId: discardClientCommand threw unexpectedly for command $command:", e)
+			}
+		}
+
+		/** Quietly invokes [[discardClientCommand]] for every [[CommandRecord]] contained in `records`. */
+		private def discardCommandRecordsQuietly(records: IArray[Record]): Unit = {
+			var i = 0
+			while i < records.length do {
+				records(i) match {
+					case commandRecord: CommandRecord[ClientCommand] @unchecked => discardCommandQuietly(commandRecord.command)
+					case _ => ()
+				}
+				i += 1
+			}
+		}
+
 		/** The current role of this [[ConsensusParticipant]].
 		 * @note The [[currentRole]] state is neither entirely derived from the [[PrimaryState]] nor orthogonal to it. They are interrelated.
 		 * CAUTION: [[PrimaryState]] mutations depend on the value of this variable. Therefore, this variable value must be in sync with the [[PrimaryState]] by means of the [[StatefulRole.primaryStateFence]] game changing invariant. */
@@ -444,15 +483,38 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		 * All [[Role]] methods are executed within the sequencer thread to ensure thread safety.
 		 */
 		private sealed abstract class Role { thisRole =>
+			/** Handles a client command submission while this participant is in this [[Role]].
+			 * @param command the [[ClientCommand]] submitted by the client.
+			 * @param attemptFlag tracks whether this submission is an initial attempt, a redirect, or a leadership-vacated retry.
+			 * @return a [[sequencer.Capture]] yielding the [[ResponseToClient]]. */
 			def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient]
 
 			def onHowAreYou(inquirerId: ParticipantId, inquirerInfo: StateInfo)(using Trace.Context): sequencer.Capture[StateInfo]
 
 			def onRequestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo)(using Trace.Context): sequencer.Capture[Ballot]
 
-			def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult]
+			/** Handles an inbound [[ParticipantInboundPort.onAppendRecords]] request while this participant is in this [[Role]].
+			 * @param inquirerId identifier of the peer sending the request.
+			 * @param inquirerTerm the [[Term]] of the sending peer.
+			 * @param prevRecordIndex index of the log record immediately preceding `batch`.
+			 * @param prevRecordTerm term of the log record at `prevRecordIndex`.
+			 * @param batch records proposed for fusion into the local log.
+			 * @param leaderCommit highest commit index reported by the sending peer.
+			 * @param termAtLeaderCommit term of the record at `leaderCommit`.
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands has already been resolved by a prior [[PrimaryState.tryFusingRecords]] pass and must not be discarded again if this role rejects the request.
+			 * @return a [[sequencer.Capture]] yielding the [[AppendResult]]. */
+			def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult]
 
-			def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult]
+			/** Handles an inbound [[ParticipantInboundPort.onInstallSnapshot]] request while this participant is in this [[Role]].
+			 * @param inquirerId identifier of the peer sending the request.
+			 * @param inquirerTerm the [[Term]] of the sending peer.
+			 * @param snapshot the [[SnapshotData]] proposed to replace the local log prefix.
+			 * @param batch tail records following `snapshot`.
+			 * @param leaderCommit highest commit index reported by the sending peer.
+			 * @param termAtLeaderCommit term of the record at `leaderCommit`.
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands has already been resolved by a prior fusion or log-replacement pass and must not be discarded again on rejection or role re-dispatch.
+			 * @return a [[sequencer.Capture]] yielding the [[AppendResult]]. */
+			def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult]
 
 			def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[ParticipantId])(using Trace.Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]]
 
@@ -527,13 +589,15 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 			override def handleExit()(using Trace.Context): Unit = {
 				if !currentRole.isInstanceOf[StatefulRole] then {
-					workspaceReleaseCompletion = (for {
+					workspaceReleaseCompletion = for {
 						_ <- workspaceReleaseCompletion // Monotonically chains onto prior release completion capturer to ensure all previous workspace releases complete before advancing this fence, guaranteeing a single observable completion handle for quiescence and disposal.
-						_ <- primaryStateFence.advance(_.withWorkspaceReleased())
-					} yield ()).recover {
-						case _: GracefullyReleased => Maybe(())
-						case _ => Maybe.empty
-					}
+						releaseResult <- primaryStateFence.advance(_.withWorkspaceReleased()).reconcile
+						_ <- pendingWorkspaceReleaseCapture
+						_ <- releaseResult match {
+							case Success(_) | Failure(_: GracefullyReleased) => sequencer.Capture_unit
+							case Failure(other) => sequencer.Failed(other)
+						}
+					} yield ()
 				}
 			}
 
@@ -712,6 +776,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @param prevRecordTerm Term of the preceding record
 			 * @param batch The batch of records to append
 			 * @param leaderCommit       Commit index reported by the leader
+			 * @param termAtLeaderCommit Term of the record at `leaderCommit`.
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands was already resolved before re-dispatching to this role.
 			 * @return a [[sequencer.Capture]] yielding the [[AppendResult]] with:
 			 *  - the `success` field with true if, and only if, all the following are true when the appending was processed (specifically, when this participant's `primaryStateFence` was crossed):
 			 *    * the [[PrimaryState]] is valid;
@@ -720,25 +786,30 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 *    * the term of the log record at `prevRecordIndex` is equal to `prevRecordTerm`;
 			 *  - the `term` field with `max(inquirerTerm, currentTerm)`.
 			 *  - the `roleOrdinal` field tells the current role of this participant. */
-			override final def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override final def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				Trace.trace(s"onAppendRecords($inquirerId, @$inquirerTerm, $prevRecordIndex, $prevRecordTerm, ${batch.mkString("[", ", ", "]")}, $leaderCommit, $termAtLeaderCommit) called")
 
-				val reporterAndUpdater = new primaryStateFence.Updater[PrimaryState] with FusionReport {
-					def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+				val handler = new primaryStateFence.Updater[PrimaryState] with FusionReport with sequencer.MonoTransformer[PrimaryState, sequencer.Capture[AppendResult]] {
+					override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
 						val currentTerm = primaryState0.currentTerm
 						// If the appending is not allowed (either the inquirer term is stale, the current role isn't stateful, or this participant is and will continue leading); then do not mutate the primary state.
 						if inquirerTerm < currentTerm || (currentRole ne thisStatefulRole) || (currentRole.rank == ER_LEADING && inquirerTerm == currentTerm) then Maybe.empty
 						// Else (if inquirerTerm >= currentTerm && currentRole.isInstanceOf[StatefulRole] && (currentRole.rank != ER_LEADING || inquirerTerm > currentTerm)), do the appending.
 						else primaryState0.tryFusingRecords(inquirerTerm, prevRecordIndex, prevRecordTerm, batch, commitIndex, this)
 					}
-				}
-				for {
-					primaryState1 <- primaryStateFence.advanceIfWith(reporterAndUpdater)
-					response <- {
-						if currentRole ne thisStatefulRole then currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit)
-						else handleAppendOutcome(primaryState1, inquirerId, inquirerTerm, Maybe.empty, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, reporterAndUpdater)
+
+					override def mapSuccess(primaryState1: PrimaryState): sequencer.Capture[AppendResult] = {
+						val batchConsumed = isBatchAlreadyConsumed || isBatchConsumed
+						if currentRole ne thisStatefulRole then currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, batchConsumed)
+						else handleAppendOutcome(primaryState1, inquirerId, inquirerTerm, Maybe.empty, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, this, batchConsumed)
 					}
-				} yield response
+
+					override def mapError(e: Throwable): sequencer.Capture[AppendResult] = {
+						if !isBatchAlreadyConsumed && !isBatchConsumed then discardCommandRecordsQuietly(batch)
+						sequencer.Failed(e)
+					}
+				}
+				primaryStateFence.advanceIfWith(handler).transformWith(handler)
 			}
 
 			/** Handles an [[ParticipantInboundPort.onInstallSnapshot]] RPC from a peer by replacing the local log and the [[StateMachine]]' state with the snapshot data; provided some conditions are met.
@@ -752,11 +823,11 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 *   - Derives the electorate from the updated [[PrimaryState]] and [[commitIndex]]
 			 *   - Updates the role accordingly.
 			 * If the [[StateMachine]]'s commands applier is running, then waits the applier to finish before doing anything other than updating the [[PrimaryState.currentTerm]] with is updated immediately without wait.
-			 */
-			override final def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands was already resolved before re-dispatching to this role. */
+			override final def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				Trace.trace(s"onInstallSnapshot(inquirerId=$inquirerId, inquirerTerm=$inquirerTerm, $snapshot, ${batch.mkString("[", ", ", "]")}, leaderCommit=$leaderCommit, termAtCommitIndex=$termAtLeaderCommit) called")
-				val updater = new primaryStateFence.Updater[PrimaryState] with FusionReport {
-					def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+				val handler = new primaryStateFence.Updater[PrimaryState] with FusionReport with sequencer.MonoTransformer[PrimaryState, sequencer.Capture[AppendResult]] {
+					override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
 						val currentTerm = primaryState0.currentTerm
 						val currentRole = thisConsensusParticipant.currentRole
 						// If the appending is not allowed (either the inquirer term is stale, the role changed, or this participant is and will continue leading); then do not mutate the primary state.
@@ -779,23 +850,30 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						else {
 							isSnapshotUpdated = true
 							isFused = true
+							isBatchConsumed = true
 							if inquirerTerm > currentTerm then isTermUpdated = true
 							Maybe(primaryState0.withLogReplaced(inquirerTerm, snapshot, batch))
 						}
 					}
-				}
-				for {
-					primaryState1 <- primaryStateFence.advanceIfWith(updater)
-					response <- {
-						if currentRole ne thisStatefulRole then currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+
+					override def mapSuccess(primaryState1: PrimaryState): sequencer.Capture[AppendResult] = {
+						val batchConsumed = isBatchAlreadyConsumed || isBatchConsumed
+						if currentRole ne thisStatefulRole then currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, batchConsumed)
 						else {
-							// Release the StateMachine snapshot if it won't be used.
-							if !updater.isSnapshotUpdated && !updater.haveToWaitCommandApplier then snapshot.stateMachineSnapshot.close()
+							// Release the StateMachine snapshot if it won't be used (avoid closing if already adopted by primaryState1).
+							if !isSnapshotUpdated && !haveToWaitCommandApplier && !primaryState1.latestSnapshot.exists(_.stateMachineSnapshot eq snapshot.stateMachineSnapshot) then snapshot.stateMachineSnapshot.close()
 							// Update the derived state, apply committed commands, and yield the response to the inquirer.
-							handleAppendOutcome(primaryState1, inquirerId, inquirerTerm, Maybe(snapshot), snapshot.lastIncludedRecordIndex, snapshot.lastIncludedRecordTerm, batch, leaderCommit, termAtLeaderCommit, updater)
+							handleAppendOutcome(primaryState1, inquirerId, inquirerTerm, Maybe(snapshot), snapshot.lastIncludedRecordIndex, snapshot.lastIncludedRecordTerm, batch, leaderCommit, termAtLeaderCommit, this, batchConsumed)
 						}
 					}
-				} yield response
+
+					override def mapError(e: Throwable): sequencer.Capture[AppendResult] = {
+						if !isSnapshotUpdated then snapshot.stateMachineSnapshot.close()
+						if !isBatchAlreadyConsumed && !isBatchConsumed then discardCommandRecordsQuietly(batch)
+						sequencer.Failed(e)
+					}
+				}
+				primaryStateFence.advanceIfWith(handler).transformWith(handler)
 			}
 
 			/** Finalizes the participant's state and formulates the response after either [[onAppendRecords]] or [[onInstallSnapshot]] has been invoked.
@@ -818,8 +896,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @param leaderCommit     The highest commit index known by the leader.
 			 * @param termAtLeaderCommit The term of the record at the leader's commit index.
 			 * @param fusionReport     A report describing what happened during the primary state update.
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands has already been resolved by fusion or log replacement and must not be discarded again.
 			 * @return A [[sequencer.Capture]] yielding the [[AppendResult]] to be sent back to the leader. */
-			private def handleAppendOutcome(primaryState1: PrimaryState, inquirerId: ParticipantId, inquirerTerm: Term, maybeSnapshot: Maybe[SnapshotData[ParticipantId]], prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, fusionReport: FusionReport)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			private def handleAppendOutcome(primaryState1: PrimaryState, inquirerId: ParticipantId, inquirerTerm: Term, maybeSnapshot: Maybe[SnapshotData[ParticipantId]], prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, fusionReport: FusionReport, isBatchAlreadyConsumed: Boolean)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				assert(primaryStateFence.committedState.is(primaryState1))
 				// If the local snapshot was updated or a record was fused.
 				if fusionReport.isFused then {
@@ -866,14 +945,23 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					if fusionReport.isTermUpdated then thisStatefulRole.onTermUpdated(primaryState1, Maybe(inquirerId))
 					// If the received snapshot is useful but not installed because the commands-applier is running, then wait it to finish and then restart. // TODO Is it necessary to signal the commands-applier to stop because whatever it is doing will be discarded?
 					if fusionReport.haveToWaitCommandApplier then {
-						decoupledCommandsApplierCompletion.flatMap { _ =>
-							maybeSnapshot.fold(currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit)) { snapshot =>
-								currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+						decoupledCommandsApplierCompletion.transformWith(new sequencer.MonoTransformer[Unit, sequencer.Capture[AppendResult]] {
+							override def mapSuccess(dummy: Unit): sequencer.Capture[AppendResult] = {
+								maybeSnapshot.fold(currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)) { snapshot =>
+									currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
+								}
 							}
-						}
+
+							override def mapError(e: Throwable): sequencer.Capture[AppendResult] = {
+								maybeSnapshot.foreach(_.stateMachineSnapshot.close())
+								if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
+								sequencer.Failed(e)
+							}
+						})
 					}
 					// Else, surely either the inquirer's term is stale, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
 					else {
+						if !isBatchAlreadyConsumed && !fusionReport.isBatchConsumed then discardCommandRecordsQuietly(batch)
 						// This point is reached if either the inquirer's term is stale, earlier records are needed, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
 						val successOrIndexForNextAttempt: RecordIndex =
 							if primaryState1.firstEmptyRecordIndex < prevRecordIndex then primaryState1.firstEmptyRecordIndex // This happens when no snapshot was received and earlier records are needed. Tell the leader to start from the local log's first empty index.
@@ -986,7 +1074,24 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							Trace.trace(s"$boundParticipantId: Starting log compaction up to index $lastIncludedIndex at term ${primaryState0.currentTerm}.")
 							machine.takeSnapshot()
 						}
-						primaryState2 <- primaryStateFence.advance(primaryState1 => primaryState1.withLogTruncated(primaryState1.currentTerm, lastIncludedIndex, snapshot))
+						primaryState2 <- {
+							val compactor = new primaryStateFence.UnconditionalUpdater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
+								private var handedToPrimaryState: Boolean = false
+
+								override def update(primaryState1: PrimaryState): sequencer.Mono[PrimaryState] = {
+									val result = primaryState1.withLogTruncated(primaryState1.currentTerm, lastIncludedIndex, snapshot)
+									handedToPrimaryState = true
+									result
+								}
+
+								override def onSuccess(primaryState2: PrimaryState): Unit = ()
+
+								override def onError(e: Throwable): Unit = {
+									if !handedToPrimaryState then snapshot.close()
+								}
+							}
+							primaryStateFence.advanceWith(compactor).andThen(compactor)
+						}
 					} yield Trace.trace(s"$boundParticipantId: Compacted log up to index $lastIncludedIndex at term ${primaryState2.currentTerm}.")
 					completionCapture.triggerSyncCallbacks(
 						_ => (),
@@ -1230,15 +1335,18 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 
 			/** Updates the [[Role]] of this [[ConsensusParticipant]] and then returns the [[sequencer.Capture]] returned by the [[Role.onCommandFromClient]] method applied to the updated [[Role]].
-			 * @return a [[sequencer.Capture]] returned by [[Role.onCommandFromClient]] applied to the updated [[Role]] */
+			 * @param command the [[ClientCommand]] submitted by the client.
+			 * @param attemptFlag tracks whether this submission is an initial attempt, a redirect, or a leadership-vacated retry.
+			 * @return a [[sequencer.Capture]] returned by [[Role.onCommandFromClient]] applied to the updated [[Role]]. */
 			final def updateRoleAndThenCallsOnCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Context): sequencer.Capture[ResponseToClient] = {
 				Trace.step("updateRoleAndThenCallsOnCommandFromClient") {
 					Trace.trace(s"Current role=${RoleOrdinal_nameOf(ordinal)}, attemptFlag=$attemptFlag.")
-					for {
-						_ <- updateRole()
-						result <- {
-							if currentRole.ordinal >= FOLLOWER then currentRole.onCommandFromClient(command, FIRST_ATTEMPT)
-							else {
+					updateRole().transformWith(new sequencer.MonoTransformer[Unit, sequencer.Capture[ResponseToClient]] {
+						override def mapSuccess(dummy: Unit): sequencer.Capture[ResponseToClient] = {
+							if currentRole.ordinal >= FOLLOWER then {
+								currentRole.onCommandFromClient(command, FIRST_ATTEMPT)
+							} else {
+								discardCommandQuietly(command)
 								val nextAttemptFlag = if attemptFlag == REDIRECTED then LEADERSHIP_VACATED else attemptFlag
 								currentRole match {
 									case stateful: StatefulRole =>
@@ -1256,13 +1364,18 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 											nextAttemptFlag,
 											retiring.probableNewElectorateMembers ++ clusterBridge.getOtherProbableParticipants
 										))
+
 									case stateless =>
 										sequencer.Keeper(Unable(nextAttemptFlag, clusterBridge.getOtherProbableParticipants))
 								}
 							}
-
 						}
-					} yield result
+
+						override def mapError(e: Throwable): sequencer.Capture[ResponseToClient] = {
+							discardCommandQuietly(command)
+							sequencer.Failed(e)
+						}
+					})
 				}
 			}
 
@@ -1313,17 +1426,23 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @note About the safety of reusing the same [[TermRef]] instance for different calls: The value is guaranteed to reflect the expected value provided it is read within the synchronous part of a synchronously subscribed consumer to the [[sequencer.Capture]] returned by [[updateTermIfLessThan]]. See the game-changing-invariant in [[Doer.CausalFence]]. */
 			final protected def updateTermIfLessThan(seenTerm: Term, previousTermRef: TermRef = defaultPreviousTermRef)(using Trace.Context): sequencer.Capture[PrimaryState] =
 				Trace.step("updateTermIfLessThan") {
-					for primaryState1 <- primaryStateFence.advanceIf { (primaryState0: PrimaryState) =>
-						previousTermRef.elem = primaryState0.currentTerm
-						if currentRole.isInstanceOf[StatefulRole] && seenTerm > primaryState0.currentTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
-						else Maybe.empty
-					} yield {
-						if primaryState1.currentTerm > previousTermRef.elem then currentRole match {
-							case stateful: StatefulRole => stateful.onTermUpdated(primaryState1, Maybe.empty)
-							case _ =>
+					val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
+						override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+							previousTermRef.elem = primaryState0.currentTerm
+							if currentRole.isInstanceOf[StatefulRole] && seenTerm > primaryState0.currentTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
+							else Maybe.empty
 						}
-						primaryState1
+
+						override def onSuccess(primaryState1: PrimaryState): Unit = {
+							if primaryState1.currentTerm > previousTermRef.elem then currentRole match {
+								case stateful: StatefulRole => stateful.onTermUpdated(primaryState1, Maybe.empty)
+								case _ =>
+							}
+						}
+
+						override def onError(e: Throwable): Unit = ()
 					}
+					primaryStateFence.advanceIfWith(handler).andThen(handler)
 				}
 
 			/** Called by [[updateTermIfLessThan]] and [[onInstallSnapshot]] when the [[PrimaryState.currentTerm]] is updated because a higher term was observed.\
@@ -1383,12 +1502,14 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				yieldsBlankBallot(PRE_INIT)
 			}
 
-			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
+				if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 				sequencer.Keeper(AppendResult_Rejected(PRE_INIT, Long.MaxValue, ordinal))
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				snapshot.stateMachineSnapshot.close()
+				if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 				sequencer.Keeper(AppendResult_Rejected(PRE_INIT, Long.MaxValue, ordinal))
 			}
 
@@ -1396,6 +1517,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * This implementation responds with a rejection that propagates the received `attemptFlag` or-ing the [[FALLBACK]] bit to alert the participant with which the client would try next.
 			 * Why the [[FALLBACK]] bit? Because the behavior of a [[Quiesced]] and a non-existent participant should be similar, given [[Quiesced]] is just a transient state before becoming inexistent. */
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
+				discardCommandQuietly(command)
 				sequencer.Keeper(Unable(attemptFlag | FALLBACK, clusterBridge.getOtherProbableParticipants))
 			}
 
@@ -1461,20 +1583,22 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			/** @inheritdoc
 			 * This implementation responds with a rejection that propagates the received `attemptFlag`. */
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
+				discardCommandQuietly(command)
 				sequencer.Keeper(Unable(
 					attemptFlag,
 					probableNewElectorateMembers ++ clusterBridge.getOtherProbableParticipants
 				))
 			}
 
-			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				// Check if the received records contain a later [[ElectorateChange]] that includes this participant.
 				if doesAnElectorateChangeExistIn(prevRecordIndex + 1, batch) then {
 					// If yes, become starting and redirect the append records request to the new role.
 					become(Starting)
-						.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit)
+						.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
 				} else {
-					// If not, return a rejection.
+					// If not, discard batch commands and return a rejection.
+					if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 					sequencer.Keeper(AppendResult_Rejected(finalTerm, excludingElectorateIndex + 1, ordinal))
 				}
 			}
@@ -1494,16 +1618,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				false
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				// Check if the received records or the snapshot contain a later [[ElectorateChange]] that includes this participant.
 				if doesAnElectorateChangeExistIn(snapshot.lastIncludedRecordIndex + 1, batch)
 					|| snapshot.latestElectorateChangeIndex > excludingElectorateIndex && snapshot.latestElectorateChange.newParticipants.contains(boundParticipantId)
 				then {
 					// If yes, become starting and redirect the append records request to the new role.
-					become(Starting).onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+					become(Starting).onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
 				} else {
-					// If not, return a rejection.
+					// If not, release snapshot, discard batch commands, and return a rejection.
 					snapshot.stateMachineSnapshot.close()
+					if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 					sequencer.Keeper(AppendResult_Rejected(finalTerm, excludingElectorateIndex + 1, ordinal))
 				}
 			}
@@ -1535,62 +1660,68 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				Trace.step("Starting.onEnter") {
 					notifyListeners(_.onStarting(previous.ordinal))
 
-					val startupCapture = for {
-						loadedWorkspace <- storage.load
-						recoveredHighestAppliedCommandIndex <- machine.recoverIndexOfLastAppliedCommand
-					} yield (loadedWorkspace, recoveredHighestAppliedCommandIndex)
+					def handleStartupError(e: Throwable): Unit = {
+						Trace.error(s"$boundParticipantId: Unexpected error while loading the consensus-service's workspace or recovering state machine:", e)
+						become(Quiesced(Failure(e)))
+						startingCompletedCovenant.captureSync(Maybe.empty)
+					}
 
-					startupCapture.triggerSync(new sequencer.MonoObserver[(WS, RecordIndex)] {
-						override def onSuccess(startupData: (WS, RecordIndex)): Unit = {
-							val (loadedWorkspace, recoveredHighestAppliedCommandIndex) = startupData
-							val primaryState = new PrimaryState(loadedWorkspace, coordinatingStorage)
-							val indexOfLatestElectorateChange = primaryState.indexOfLatestElectorateChange
-							val snapshotCommitIndex = loadedWorkspace.latestSnapshot.fold(0L)(_.lastIncludedRecordIndex)
-							highestAppliedCommandIndex = recoveredHighestAppliedCommandIndex
-							commitIndex = recoveredHighestAppliedCommandIndex.max(snapshotCommitIndex)
-							if indexOfLatestElectorateChange == 0 then {
-								loadedWorkspace.setTermAndVote(PRE_INIT, Maybe.empty)
-								if maybeInitialParticipants.isDefined && !maybeInitialParticipants.get.contains(boundParticipantId) then {
-									become(Quiesced(Success(s"Start-up aborted because this ConsensusParticipant instance does not belong to the initial cluster-electorate.")))
-									startingCompletedCovenant.captureSync(Maybe.empty)
-								} else {
-									val isSeed = maybeInitialParticipants.isDefined
-									val newParticipants = maybeInitialParticipants.getOrElse(Set.empty)
-									val rulingElectorateChange = new JointElectorateChange[ParticipantId](PRE_INIT, "Initial-Electorate", Set.empty, newParticipants)
-									val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
-									latestDerivedElectorate = Maybe(electorate)
-									val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
-									notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, isSeed))
-									if isSeed then become(Isolated(primaryStateFence))
-									else become(Joining(primaryStateFence))
-									startingCompletedCovenant.captureSync(Maybe(primaryState))
-								}
-							} else {
-								val rulingElectorateChange = primaryState.latestElectorateChange.get match {
-									// If the top electorate change in the log is a sole-kind one, then the previous joint electorate change rules until the commitIndex crosses the index of the top sole-kind one.
-									case sec: SoleElectorateChange[ParticipantId] @unchecked =>
-										if commitIndex >= indexOfLatestElectorateChange then sec
-										else sec.recreateCouple
+					storage.load.triggerSync(new sequencer.MonoObserver[WS] {
+						override def onSuccess(loadedWorkspace: WS): Unit = {
+							machine.recoverIndexOfLastAppliedCommand.triggerSync(new sequencer.MonoObserver[RecordIndex] {
+								override def onSuccess(recoveredHighestAppliedCommandIndex: RecordIndex): Unit = {
+									val primaryState = new PrimaryState(loadedWorkspace, coordinatingStorage, releaseWorkspaceCallback)
+									val indexOfLatestElectorateChange = primaryState.indexOfLatestElectorateChange
+									val snapshotCommitIndex = loadedWorkspace.latestSnapshot.fold(0L)(_.lastIncludedRecordIndex)
+									highestAppliedCommandIndex = recoveredHighestAppliedCommandIndex
+									commitIndex = recoveredHighestAppliedCommandIndex.max(snapshotCommitIndex)
+									if indexOfLatestElectorateChange == 0 then {
+										loadedWorkspace.setTermAndVote(PRE_INIT, Maybe.empty)
+										if maybeInitialParticipants.isDefined && !maybeInitialParticipants.get.contains(boundParticipantId) then {
+											workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+											become(Quiesced(Success(s"Start-up aborted because this ConsensusParticipant instance does not belong to the initial cluster-electorate.")))
+											startingCompletedCovenant.captureSync(Maybe.empty)
+										} else {
+											val isSeed = maybeInitialParticipants.isDefined
+											val newParticipants = maybeInitialParticipants.getOrElse(Set.empty)
+											val rulingElectorateChange = new JointElectorateChange[ParticipantId](PRE_INIT, "Initial-Electorate", Set.empty, newParticipants)
+											val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
+											latestDerivedElectorate = Maybe(electorate)
+											val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
+											notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, isSeed))
+											if isSeed then become(Isolated(primaryStateFence))
+											else become(Joining(primaryStateFence))
+											startingCompletedCovenant.captureSync(Maybe(primaryState))
+										}
+									} else {
+										val rulingElectorateChange = primaryState.latestElectorateChange.get match {
+											// If the top electorate change in the log is a sole-kind one, then the previous joint electorate change rules until the commitIndex crosses the index of the top sole-kind one.
+											case sec: SoleElectorateChange[ParticipantId] @unchecked =>
+												if commitIndex >= indexOfLatestElectorateChange then sec
+												else sec.recreateCouple
 
-									// If the top electorate change in the log is a joint one, then it rules immediately.
-									case jec: JointElectorateChange[ParticipantId] @unchecked =>
-										jec
+											// If the top electorate change in the log is a joint one, then it rules immediately.
+											case jec: JointElectorateChange[ParticipantId] @unchecked =>
+												jec
+										}
+										val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
+										latestDerivedElectorate = Maybe(electorate)
+										val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
+										notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, false))
+										if electorate.isBoundIncluded then become(Isolated(primaryStateFence))
+										else become(Joining(primaryStateFence))
+										startingCompletedCovenant.captureSync(Maybe(primaryState))
+									}
 								}
-								val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
-								latestDerivedElectorate = Maybe(electorate)
-								val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
-								notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, false))
-								if electorate.isBoundIncluded then become(Isolated(primaryStateFence))
-								else become(Joining(primaryStateFence))
-								startingCompletedCovenant.captureSync(Maybe(primaryState))
-							}
+
+								override def onError(e: Throwable): Unit = {
+									workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+									handleStartupError(e)
+								}
+							})
 						}
 
-						override def onError(e: Throwable): Unit = {
-							Trace.error(s"$boundParticipantId: Unexpected error while loading the consensus-service's workspace or recovering state machine:", e)
-							become(Quiesced(Failure(e)))
-							startingCompletedCovenant.captureSync(Maybe.empty)
-						}
+						override def onError(e: Throwable): Unit = handleStartupError(e)
 					})
 				}
 			}
@@ -1613,17 +1744,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				} yield response
 			}
 
-			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				for {
 					_ <- startingCompletedCovenant
-					response <- currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit)
+					response <- currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
 				} yield response
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				for {
 					_ <- startingCompletedCovenant
-					response <- currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit)
+					response <- currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
 				} yield response
 			}
 
@@ -1679,6 +1810,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			/** @inheritdoc
 			 * This implementation responds with a rejection that propagates the received `attemptFlag`. */
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
+				discardCommandQuietly(command)
 				sequencer.Keeper(Unable(attemptFlag, latestDerivedElectorate.fold(clusterBridge.getOtherProbableParticipants)(_.otherProbableParticipants)))
 			}
 
@@ -1718,13 +1850,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
 				checkWithin()
-				for {
-					primaryState <- primaryStateFence.causalAnchor()
-					response <- {
+				primaryStateFence.causalAnchor().transformWith(new sequencer.MonoTransformer[PrimaryState, sequencer.Capture[ResponseToClient]] {
+					override def mapSuccess(primaryState: PrimaryState): sequencer.Capture[ResponseToClient] = {
 						if currentRole ne thisIsolated then currentRole.onCommandFromClient(command, attemptFlag)
 						else updateRoleAndThenCallsOnCommandFromClient(command, attemptFlag)
 					}
-				} yield response
+
+					override def mapError(e: Throwable): sequencer.Capture[ResponseToClient] = {
+						discardCommandQuietly(command)
+						sequencer.Failed(e)
+					}
+				})
 			}
 
 			override def requestElectorateChange(primaryState0: PrimaryState, requestId: ElectorateChangeRequestId, desiredParticipants: Set[ParticipantId])(using Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
@@ -1776,10 +1912,12 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				notifyListeners(_.onAbdicating(endedTerm))
 
 				if autonomous then {
-					primaryStateFence.advanceIf { primaryState0 =>
-						if primaryState0.currentTerm >= latestTermSeen then Maybe.empty
-						else Maybe(primaryState0.withTermUpdated(latestTermSeen))
-					}.triggerSync(new sequencer.MonoObserver[PrimaryState] {
+					val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
+						override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+							if primaryState0.currentTerm >= latestTermSeen then Maybe.empty
+							else Maybe(primaryState0.withTermUpdated(latestTermSeen))
+						}
+
 						override def onSuccess(primaryState1: PrimaryState): Unit = {
 							if currentRole eq thisAbdicating then {
 								// check if excluded from the new electorate.
@@ -1791,8 +1929,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							}
 						}
 
-						override def onError(e: Throwable): Unit = become(Quiesced(Failure(e)))
-					})
+						override def onError(e: Throwable): Unit = {
+							e match {
+								case _: GracefullyReleased =>
+									Trace.debug(s"$boundParticipantId: Term update during abdication cancelled because workspace was gracefully released.")
+								case other =>
+									Trace.error(s"$boundParticipantId: Fatal error updating term during abdication:", other)
+							}
+							become(Quiesced(Failure(e)))
+						}
+					}
+					primaryStateFence.advanceIfWith(handler).triggerSync(handler)
 				}
 			}
 		}
@@ -1819,14 +1966,20 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 
 			override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
-				for {
-					primaryState <- primaryStateFence.causalAnchor()
-					response <- {
+				primaryStateFence.causalAnchor().transformWith(new sequencer.MonoTransformer[PrimaryState, sequencer.Capture[ResponseToClient]] {
+					override def mapSuccess(primaryState: PrimaryState): sequencer.Capture[ResponseToClient] = {
 						if currentRole ne thisFollower then currentRole.onCommandFromClient(command, attemptFlag)
-						else if attemptFlag == FIRST_ATTEMPT then sequencer.Keeper(RedirectTo(ListSet(followeeId) ++ deriveElectorateFrom(primaryState).otherProbableParticipants))
-						else updateRoleAndThenCallsOnCommandFromClient(command, attemptFlag)
+						else if attemptFlag == FIRST_ATTEMPT then {
+							discardCommandQuietly(command)
+							sequencer.Keeper(RedirectTo(ListSet(followeeId) ++ deriveElectorateFrom(primaryState).otherProbableParticipants))
+						} else updateRoleAndThenCallsOnCommandFromClient(command, attemptFlag)
 					}
-				} yield response
+
+					override def mapError(e: Throwable): sequencer.Capture[ResponseToClient] = {
+						discardCommandQuietly(command)
+						sequencer.Failed(e)
+					}
+				})
 			}
 
 			override def requestElectorateChange(primaryState0: PrimaryState, requestId: ElectorateChangeRequestId, desiredParticipants: Set[ParticipantId])(using Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
@@ -1928,14 +2081,32 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * Because records are committed monotonically in ascending index order, awaiters in this queue are ordered by non-decreasing [[RecordBecomesCommittedCaptor.targetIndex]], allowing [[updateCommitIndex]] to inspect and drain ready awaiters strictly from the head. */
 			private val recordBecomesCommittedCaptors: mutable.ArrayDeque[RecordBecomesCommittedCaptor] = mutable.ArrayDeque.empty
 
-			/** Factory method for constructing a [[ClientCommandResponseCaptor]] to prevents the compiler to synthesize a companion object. */
-			private inline def ClientCommandResponseCaptor(commandRecordIndex: RecordIndex, clientCommand: ClientCommand): ClientCommandResponseCaptor = new ClientCommandResponseCaptor(commandRecordIndex, clientCommand)
+			/** Factory method for constructing a [[ClientCommandResponseCaptor]] to prevent the compiler from synthesizing a companion object. */
+			private inline def ClientCommandResponseCaptor(commandRecordIndex: RecordIndex): ClientCommandResponseCaptor = new ClientCommandResponseCaptor(commandRecordIndex)
 
-			/** Captures the asynchronous outcome of a client command submitted to this leader.\
-			 * Retains [[clientCommand]] alongside [[commandRecordIndex]] so that if this leader abdicates before the command is applied, the request can be vacated and transparently re-routed to the new leader via [[handleExit]].
-			 * @param commandRecordIndex the log index assigned to this command in the leader's local log.
-			 * @param clientCommand the original client command payload. */
-			private class ClientCommandResponseCaptor(val commandRecordIndex: RecordIndex, val clientCommand: ClientCommand) extends sequencer.Captor[ResponseToClient]
+			/** Captures the asynchronous outcome of a client command submitted to this leader.
+			 * @param commandRecordIndex the log index assigned to this command in the leader's local log. */
+			private class ClientCommandResponseCaptor(val commandRecordIndex: RecordIndex) extends sequencer.Captor[ResponseToClient]
+
+			/** Builds the [[ResponseToClient]] for commands already adopted into the [[Workspace]] when this [[Leader]] vacates leadership without re-dispatching the adopted [[ClientCommand]]. */
+			private def buildVacatedLeadershipResponse(): ResponseToClient = {
+				val otherProbable = latestDerivedElectorate.fold(clusterBridge.getOtherProbableParticipants)(_.otherProbableParticipants)
+				currentRole match {
+					case follower: Follower =>
+						RedirectTo(ListSet(follower.followeeId) ++ otherProbable)
+					case _: Leader =>
+						RedirectTo(ListSet(boundParticipantId) ++ otherProbable)
+					case retiring: Retiring =>
+						Unable(LEADERSHIP_VACATED, retiring.probableNewElectorateMembers ++ clusterBridge.getOtherProbableParticipants)
+					case _: Quiesced =>
+						Unable(LEADERSHIP_VACATED | FALLBACK, clusterBridge.getOtherProbableParticipants)
+					case isolated: Isolated =>
+						val others = isolated.maybeNominatedPeer.fold(otherProbable)(nominated => ListSet(nominated) ++ otherProbable)
+						Unable(LEADERSHIP_VACATED, others)
+					case _ =>
+						Unable(LEADERSHIP_VACATED, otherProbable)
+				}
+			}
 
 			/** A FIFO queue of in-flight client response captors awaiting state-machine application of their committed commands.\
 			 * Entries are queued in strictly ascending order of [[ClientCommandResponseCaptor.commandRecordIndex]]. Upon sequential state-machine execution in [[handleCommandRecordApplied]], the head captor is dequeued and resolved with [[ConsensusParticipantSdm.ResponseToClient.Processed]]. */
@@ -2014,7 +2185,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				pendingClientResponses.clear()
 				super.handleExit()
 
-				// Decoupled Mutation Contract / Re-Entrance Prevention: Observers of `recordBecomesCommittedCaptors` and `pendingClientResponses` react to abdication (`currentRole ne thisLeader`) by immediately delegating vacated in-flight commands to `currentRole.onCommandFromClient(..., LEADERSHIP_VACATED)`. If awaiters were seized synchronously here, that delegation would execute re-entrance inside `handleExit`, triggering `updateRole` and mutating the primary state fence while the outer caller (e.g., `onAppendRecords`) is still suspended on the call stack. Deferring seizure to `sequencer.run` ensures the outer role transition and RPC turn complete atomically before vacated commands are handled.
+				// Decoupled Mutation Contract / Re-Entrance Prevention: Deferring awaiter seizure and vacated client notifications to `sequencer.run` ensures the enclosing role transition (e.g., `Abdicating` -> `Follower` inside `handleAppendOutcome`) and outer RPC turn complete atomically before commit awaiters react or vacated clients inspect `currentRole`. Already-adopted commands are never re-dispatched because `Workspace` owns their lifecycle.
 				val dummyPrimaryState = sequencer.Capture_ready(initialPrimaryState) // Any PrimaryState instance is valid because continuations discard the payload when `currentRole ne thisLeader`.
 				if awaitersToSeize.nonEmpty then {
 					sequencer.run {
@@ -2023,13 +2194,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				}
 				if clientsToVacate.nonEmpty then {
 					sequencer.run {
-						clientsToVacate.foreach { captor =>
-							currentRole.onCommandFromClient(captor.clientCommand, LEADERSHIP_VACATED).triggerSync(new sequencer.MonoObserver[ResponseToClient] {
-								override def onSuccess(resp: ResponseToClient): Unit = captor.captureSync(resp)
-
-								override def onError(ex: Throwable): Unit = captor.trapSync(ex)
-							})
-						}
+						val response = buildVacatedLeadershipResponse()
+						clientsToVacate.foreach(_.captureSync(response))
 					}
 				}
 			}
@@ -2199,7 +2365,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 								}
 							}
 
-							override def onError(e: Throwable): Unit = Trace.error("Should never happen")
+							override def onError(e: Throwable): Unit = Trace.error("Should never happen:", e)
 						})
 						allPermitQuiescenceAcknowledgesSubscription = Maybe(subscription)
 					}
@@ -2422,8 +2588,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 
 			def onCommandFromClient(clientCommand: ClientCommand, attemptFlag: CommandAttemptFlag)(using Trace.Context): sequencer.Capture[ResponseToClient] = {
-				class PsUpdater extends primaryStateFence.Updater[PrimaryState] {
-					var commandRecordIndex: RecordIndex = 0
+				val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoTransformer[PrimaryState, sequencer.Capture[ResponseToClient]] {
+					private var commandRecordIndex: RecordIndex = 0
 
 					override def update(primaryState0: PrimaryState): Maybe[primaryStateFence.doer.Mono[PrimaryState]] = {
 						if currentRole ne thisLeader then Maybe.empty
@@ -2434,23 +2600,26 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							Maybe(primaryState0.withSingleRecordAppended(currentTerm, CommandRecord(currentTerm, clientCommand)))
 						}
 					}
-				}
-				val psUpdater = new PsUpdater
-				for {
-					// First, append the command to the log if it wasn't already
-					primaryState1 <- primaryStateFence.advanceIfWith(psUpdater)
-					// Second, replicate it if not already, and then, if replication was successful, apply the command to the state machine assuming it is idempotent.
-					response <- {
-						if currentRole ne thisLeader then currentRole.onCommandFromClient(clientCommand, LEADERSHIP_VACATED)
-						else {
-							val commandRecordIndex = psUpdater.commandRecordIndex
-							val clientCaptor = new ClientCommandResponseCaptor(commandRecordIndex, clientCommand)
+
+					override def mapSuccess(primaryState1: PrimaryState): sequencer.Capture[ResponseToClient] = {
+						if currentRole ne thisLeader then {
+							if commandRecordIndex > 0 then sequencer.Keeper(buildVacatedLeadershipResponse())
+							else currentRole.onCommandFromClient(clientCommand, LEADERSHIP_VACATED)
+						} else {
+							val clientCaptor = new ClientCommandResponseCaptor(commandRecordIndex)
 							pendingClientResponses.addOne(clientCaptor)
 							driveReplicationPipelines(primaryState1)
 							clientCaptor
 						}
 					}
-				} yield response
+
+					override def mapError(e: Throwable): sequencer.Capture[ResponseToClient] = {
+						if commandRecordIndex == 0 then discardCommandQuietly(clientCommand)
+						sequencer.Failed(e)
+					}
+				}
+				// First, append the command to the log if it wasn't already; second, replicate and await application to the state machine.
+				primaryStateFence.advanceIfWith(handler).transformWith(handler)
 			}
 
 			/** Fulfills the pending client response captor associated with the newly applied command.\
@@ -2855,13 +3024,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				else if thisLeader.isGhost && latestDerivedElectorate.get.members.isEmpty then {
 					Trace.trace(s"Ghost leader promoting term from ${thisLeader.leadedTerm} to $seenTerm to finalize shutdown.")
 					thisLeader.leadedTerm = seenTerm
-					primaryStateFence.advanceIf { (primaryState0: PrimaryState) =>
-						if primaryState0.currentTerm < seenTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
-						else Maybe.empty
-					}.triggerSyncCallbacks(
-						_ => (),
-						e => Trace.error("Failed to promote term in ghost leader:", e)
-					)
+					val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
+						override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+							if primaryState0.currentTerm < seenTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
+							else Maybe.empty
+						}
+
+						override def onSuccess(primaryState1: PrimaryState): Unit = ()
+
+						override def onError(e: Throwable): Unit = Trace.error("Failed to promote term in ghost leader:", e)
+					}
+					primaryStateFence.advanceIfWith(handler).triggerSync(handler)
 					thisLeader
 				} else {
 					Trace.trace(s"About to abdicate due to a higher term seen.")

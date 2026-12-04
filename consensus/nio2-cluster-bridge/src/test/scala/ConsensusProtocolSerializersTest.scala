@@ -22,6 +22,7 @@ object ConsensusProtocolSerializersTest {
 		override type ParticipantId = String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 	}
 

@@ -7,7 +7,7 @@ import munit.ScalaCheckEffectSuite
 import org.scalacheck.Gen
 import org.scalacheck.Test.Parameters
 import org.scalacheck.effect.PropF
-import readren.common.{BufferByteSource, Maybe, ScribeConfig}
+import readren.common.{BufferByteSource, ByteSource, Maybe, ScribeConfig}
 import readren.sequencer.providers.CooperativeFlatPollingSchedulerDp
 import readren.sequencer.{Doer, MilliDuration, MilliTime, MonotonicClock}
 import scribe.message.LoggableMessage
@@ -188,6 +188,34 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 				node.startIfNotRunning().onBehalfOf(netSequencer)
 			}
 			netSequencer.Capture_sequenceToArray(starters)
+		}
+
+		/** Quiesces every active [[Node]], clears lingering channel packets, and verifies zero leaked commands or unclosed snapshot sources across all nodes. */
+		def quiesceAndVerifyNoResourceLeaks(): netSequencer.Capture[Maybe[String]] = {
+			netSequencer.Capture_defer { () =>
+				numberOfTravelingMessages = 0
+				for i <- 0 until clusterSize do {
+					for j <- 0 until clusterSize do channelBySenderByReceiver(i)(j).clear()
+				}
+				val nodesStoppers = for i <- 0 until clusterSize yield {
+					val node = getNode(i)
+					val stopsNode = node.sequencer.Capture_defer(() => if node.isDown then node.sequencer.Capture_unit else node.participant.quiesce())
+					netSequencer.Capture_from(node.sequencer)(stopsNode)
+				}
+				netSequencer.Capture_sequenceToArray(nodesStoppers).flatMap { _ =>
+					val leakCheckers = for i <- 0 until clusterSize yield {
+						val node = getNode(i)
+						val checkNode = node.sequencer.Capture_apply(() => node.checkNoResourceLeaks())
+						netSequencer.Capture_from(node.sequencer)(checkNode)
+					}
+					netSequencer.Capture_sequenceToArray(leakCheckers).map { results =>
+						val leaks = ArrayBuffer.empty[String]
+						results.foreach(_.foreach(leaks.addOne))
+						if leaks.isEmpty then Maybe.empty
+						else Maybe(s"Resource leak(s) detected: ${leaks.mkString("; ")}")
+					}
+				}
+			}
 		}
 
 		/** Stops all the running [[Node]]s and clears all [[Channel]]s used to simulate the TCP communication between them. */
@@ -761,6 +789,80 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 		override val sequencer: ScheduSequen = net.doerProvider.provide(s"node-sequencer-$myId")
 
+		/** [[ByteSource]] wrapper tracking snapshot lifecycle and reporting first disposal back to the owning [[Node]]. */
+		final class TrackedSnapshotByteSource(
+			val rawBytes: Array[Byte],
+			onClose: TrackedSnapshotByteSource => Unit
+		) extends ByteSource {
+			var closeCount: Int = 0
+			private val delegate = new BufferByteSource(java.nio.ByteBuffer.wrap(rawBytes))
+			override val size: Long = delegate.size
+			override def openAsyncReader(): ByteSource.AsyncReader = delegate.openAsyncReader()
+			override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
+			override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
+			override def close(): Unit = {
+				closeCount += 1
+				if closeCount == 1 then onClose(this)
+				delegate.close()
+			}
+		}
+
+		private val liveCommands = new java.util.IdentityHashMap[TestClientCommand, java.lang.Boolean]()
+		private val discardedCommands = new java.util.IdentityHashMap[TestClientCommand, java.lang.Boolean]()
+		private val liveSnapshots = new java.util.IdentityHashMap[TrackedSnapshotByteSource, java.lang.Boolean]()
+
+		/** Extracts raw snapshot bytes cleanly regardless of whether `source` is tracked or a plain [[BufferByteSource]]. */
+		private def readAllBytesFrom(source: ByteSource): Array[Byte] = {
+			source match {
+				case tracked: TrackedSnapshotByteSource => tracked.rawBytes
+				case bbs: BufferByteSource =>
+					val dup = bbs.buffer.duplicate()
+					val arr = new Array[Byte](dup.remaining())
+					dup.get(arr)
+					arr
+				case other =>
+					val ch = other.openChannel()
+					try {
+						val out = new java.io.ByteArrayOutputStream()
+						val buf = java.nio.ByteBuffer.allocate(1024)
+						while ch.read(buf) != -1 do {
+							buf.flip()
+							while buf.hasRemaining do out.write(buf.get())
+							buf.clear()
+						}
+						out.toByteArray
+					} finally ch.close()
+			}
+		}
+
+		/** Registers a live in-memory [[TestClientCommand]] owned by this node's active runtime or workspace. */
+		private def registerLiveCommand(command: TestClientCommand): Unit = {
+			liveCommands.put(command, java.lang.Boolean.TRUE)
+		}
+
+		/** Registers a live [[TrackedSnapshotByteSource]] owned by this node's active runtime or workspace. */
+		private def registerLiveSnapshot(snapshot: TrackedSnapshotByteSource): Unit = {
+			liveSnapshots.put(snapshot, java.lang.Boolean.TRUE)
+		}
+
+		/** Checks whether this node has zero leaked in-memory commands or unclosed snapshot sources. */
+		def checkNoResourceLeaks(): Maybe[String] = {
+			sequencer.checkWithin()
+			if liveCommands.isEmpty && liveSnapshots.isEmpty then Maybe.empty
+			else Maybe(s"$myId(liveCommands=${liveCommands.size()}, liveSnapshots=${liveSnapshots.size()})")
+		}
+
+		override def discardClientCommand(command: ClientCommand): Unit = {
+			sequencer.checkWithin()
+			if discardedCommands.containsKey(command) then {
+				throw new AssertionError(s"Node $myId double-discarded command $command")
+			}
+			if liveCommands.remove(command) eq null then {
+				throw new AssertionError(s"Node $myId discarded unowned or unregistered command $command")
+			}
+			discardedCommands.put(command, java.lang.Boolean.TRUE)
+		}
+
 		var statesChangesListener: NodeStateChangesListener = new NodeStateChangesListener() {
 			override def onLogTruncated(index: RecordIndex, firstRemovedRecord: Record): Unit = ()
 		}
@@ -804,6 +906,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 			override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] = {
 				sequencer.checkWithin()
+				assert(!discardedCommands.containsKey(command), s"Node $myId applied an already-discarded command $command at index $index")
 				if index > highestAppliedCommandIndex then highestAppliedCommandIndex = index
 				if command.serial > highestAppliedCommandSerial then {
 					assert(command.serial - highestAppliedCommandSerial == 1, s"command.serial=${command.serial}, highestAppliedCommandSerial=$highestAppliedCommandSerial")
@@ -832,16 +935,26 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 				out.writeInt(highestAppliedCommandSerial)
 				out.writeLong(highestAppliedCommandIndex)
 				out.flush()
-				sequencer.Keeper(BufferByteSource(bytes.toByteArray))
+				val snap = new TrackedSnapshotByteSource(bytes.toByteArray, s => liveSnapshots.remove(s))
+				registerLiveSnapshot(snap)
+				sequencer.Keeper(snap)
 			}
 
 			override def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
+				data match {
+					case tracked: TrackedSnapshotByteSource =>
+						assert(tracked.closeCount == 0, s"Node $myId installed an already-closed snapshot")
+					case _ => ()
+				}
 				val channel = data.openChannel()
 				val in = java.io.ObjectInputStream(java.nio.channels.Channels.newInputStream(channel))
-				highestAppliedCommandSerial = in.readInt()
-				highestAppliedCommandIndex = in.readLong()
-				in.close()
+				try {
+					highestAppliedCommandSerial = in.readInt()
+					highestAppliedCommandIndex = in.readLong()
+				} finally {
+					in.close()
+				}
 				sequencer.Capture_ready(Doer.successUnit)
 			}
 		}
@@ -856,7 +969,51 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 			override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
 				sequencer.checkWithin()
-				this.boundParticipantInboundPort = participantInboundPort
+				this.boundParticipantInboundPort = new ParticipantInboundPort {
+					private def cloneAndTrackBatch(batch: IArray[Record]): IArray[Record] = {
+						batch.map {
+							case cr: CommandRecord[TestClientCommand] @unchecked =>
+								val cloned = new TestClientCommand(cr.command.serial, cr.command.clientId)
+								registerLiveCommand(cloned)
+								CommandRecord(cr.term, cloned)
+							case other => other
+						}
+					}
+
+					override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] = {
+						val cloned = new TestClientCommand(command.serial, command.clientId)
+						registerLiveCommand(cloned)
+						participantInboundPort.onCommandFromClient(cloned, attemptFlag)
+					}
+
+					override def onHowAreYou(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
+						participantInboundPort.onHowAreYou(inquirerId, inquirerInfo)
+
+					override def onRequestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[Ballot] =
+						participantInboundPort.onRequestBallot(inquirerId, inquirerInfo)
+
+					override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] =
+						participantInboundPort.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+
+					override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
+						val clonedSource = new TrackedSnapshotByteSource(readAllBytesFrom(snapshot.stateMachineSnapshot), s => liveSnapshots.remove(s))
+						registerLiveSnapshot(clonedSource)
+						val clonedSnap = SnapshotData(
+							snapshot.lastIncludedRecordIndex,
+							snapshot.lastIncludedRecordTerm,
+							snapshot.latestElectorateChange,
+							snapshot.latestElectorateChangeIndex,
+							clonedSource
+						)
+						participantInboundPort.onInstallSnapshot(inquirerId, inquirerTerm, clonedSnap, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+					}
+
+					override def onQuiescencePermitted(grantorId: ParticipantId, indexOfGrantedSec: RecordIndex): Unit =
+						participantInboundPort.onQuiescencePermitted(grantorId, indexOfGrantedSec)
+
+					override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipantsSet: Set[ParticipantId]): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] =
+						participantInboundPort.requestElectorateChange(requestId, desiredParticipantsSet)
+				}
 			}
 
 			/** Called by the [[ConsensusParticipant]] when it is leaving existence. */
@@ -959,16 +1116,24 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		 * Uses an in-memory [[TestWorkspace]] for storing the participant's log and state.
 		 */
 		object storage extends Storage {
-			private[ConsensusParticipantSdmTest] var memory: WS = TestWorkspace()
+			private var savedMemory: WS = TestWorkspace()
+			private[ConsensusParticipantSdmTest] var activeWorkspace: WS | Null = null
+
+			/** Returns the active working [[TestWorkspace]] while mounted, or the durable [[savedMemory]] snapshot between restarts. */
+			private[ConsensusParticipantSdmTest] def memory: WS = {
+				if activeWorkspace ne null then activeWorkspace.nn else savedMemory
+			}
 
 			override def load: sequencer.Capture[WS] = {
 				sequencer.checkWithin()
-				sequencer.Keeper(memory)
+				val loaded = savedMemory.deepCopy(registerInNodeTracker = true)
+				activeWorkspace = loaded
+				sequencer.Keeper(loaded)
 			} // TODO add a delay
 
 			override def save(workspace: WS): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
-				memory = workspace
+				savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 				sequencer.Keeper(Doer.successUnit) // TODO add a delay
 			}
 		}
@@ -984,6 +1149,23 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			private val logBuffer: mutable.ArrayBuffer[Record] = mutable.ArrayBuffer.empty
 			private var _logBufferOffset: RecordIndex = 1
 			private var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
+
+			/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+				val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
+				evicted.iterator.foreach {
+					case commandRecord: CommandRecord[ClientCommand] @unchecked =>
+						if !evictedSeen.containsKey(commandRecord.command) then {
+							evictedSeen.put(commandRecord.command, java.lang.Boolean.TRUE)
+							val stillRetained = retained.exists {
+								case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
+								case _ => false
+							}
+							if !stillRetained then discardClientCommand(commandRecord.command)
+						}
+					case _ => ()
+				}
+			}
 
 			override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = {
 				sequencer.checkWithin()
@@ -1058,20 +1240,25 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 				if writeIndex < logBuffer.size then {
 					val firstRemovedRecord = logBuffer(writeIndex)
 					statesChangesListener.onLogTruncated(fromIndex, firstRemovedRecord)
+					val retained = logBuffer.slice(0, writeIndex)
+					val evicted = logBuffer.slice(writeIndex, logBuffer.size)
 					logBuffer.takeInPlace(writeIndex)
+					discardEvicted(evicted, retained)
 				}
 			}
 
 			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
 				sequencer.checkWithin()
+				val evicted = logBuffer.toArray
+				logBuffer.clear()
+				logBuffer.addAll(tailRecords)
+				discardEvicted(evicted, tailRecords)
 				maybeLatestSnapshot.foreach { old =>
 					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
 				}
 				maybeLatestSnapshot = Maybe(snapshot)
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				_logBufferOffset = newOffset
-				logBuffer.clear()
-				logBuffer.addAll(tailRecords)
 			}
 
 			override def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit = {
@@ -1079,9 +1266,12 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				val dropCount = (newOffset - _logBufferOffset).toInt
 				if dropCount > 0 then {
+					val actualDrop = dropCount.min(logBuffer.size)
+					val evicted = logBuffer.slice(0, actualDrop)
 					if dropCount >= logBuffer.size then logBuffer.clear()
 					else logBuffer.dropInPlace(dropCount)
 					_logBufferOffset = newOffset
+					discardEvicted(evicted, logBuffer)
 				}
 				maybeLatestSnapshot.foreach { old =>
 					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
@@ -1090,10 +1280,49 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			}
 
 			override def release(): sequencer.Capture[Unit] = {
+				sequencer.checkWithin()
 				scribe.info(s"workspace-$myId: was released")
+				val remaining = logBuffer.toArray
+				logBuffer.clear()
+				discardEvicted(remaining, Array.empty[Record])
 				maybeLatestSnapshot.foreach(_.stateMachineSnapshot.close())
 				maybeLatestSnapshot = Maybe.empty
+				if storage.activeWorkspace eq this then storage.activeWorkspace = null
 				sequencer.Capture_unit
+			}
+
+			/** Creates an isolated deep copy of this workspace to prevent aliasing between working memory and durable storage.
+			 * @param registerInNodeTracker when `true`, registers cloned commands and snapshots as live resources owned by the loading node; when `false`, copies into un-tracked durable storage. */
+			def deepCopy(registerInNodeTracker: Boolean = false): TestWorkspace = {
+				val cp = new TestWorkspace()
+				cp.currentTerm = this.currentTerm
+				cp._votedFor = this._votedFor
+				cp._logBufferOffset = this._logBufferOffset
+				this.logBuffer.foreach {
+					case cr: CommandRecord[TestClientCommand] @unchecked =>
+						val clonedCmd = new TestClientCommand(cr.command.serial, cr.command.clientId)
+						if registerInNodeTracker then registerLiveCommand(clonedCmd)
+						cp.logBuffer.addOne(CommandRecord(cr.term, clonedCmd))
+					case other =>
+						cp.logBuffer.addOne(other)
+				}
+				cp.maybeLatestSnapshot = this.maybeLatestSnapshot.map { snap =>
+					val rawBytes = readAllBytesFrom(snap.stateMachineSnapshot)
+					val copiedSource: ByteSource =
+						if registerInNodeTracker then {
+							val tracked = new TrackedSnapshotByteSource(rawBytes, s => liveSnapshots.remove(s))
+							registerLiveSnapshot(tracked)
+							tracked
+						} else new BufferByteSource(java.nio.ByteBuffer.wrap(rawBytes))
+					SnapshotData(
+						snap.lastIncludedRecordIndex,
+						snap.lastIncludedRecordTerm,
+						snap.latestElectorateChange,
+						snap.latestElectorateChangeIndex,
+						copiedSource
+					)
+				}
+				cp
 			}
 		}
 
@@ -1425,7 +1654,10 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 					val maxDriveAttempts = net.getNode(0).retiringParticipantMaxRetriesUnderEmptyElectorate
 					val driveTotalTime = retirementDriveRetryPeriod * (maxDriveAttempts + 1) * (maxDriveAttempts + 2) / 2
 					val maxNodeSettleTime = (authTotalTime + driveTotalTime) * net.clusterSize
-					net.shutDownGracefully(maxRetries, maxNodeSettleTime)
+					for {
+						shutdownErr <- net.shutDownGracefully(maxRetries, maxNodeSettleTime)
+						leakCheckErr <- shutdownErr.fold(net.quiesceAndVerifyNoResourceLeaks())(err => net.netSequencer.Keeper(Maybe(err)))
+					} yield leakCheckErr
 				} { errorMsg =>
 					net.netSequencer.Keeper(Maybe(errorMsg))
 				}

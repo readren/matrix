@@ -230,7 +230,7 @@ class ReceiverSuite extends FunSuite {
 		)
 
 		var firstOutcome: WireFrameMessage | Fault | Null = null
-		receiver.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { outcome =>
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (outcome, _) =>
 			firstOutcome = outcome
 		}
 
@@ -381,7 +381,7 @@ class ReceiverSuite extends FunSuite {
 		val receiver = new Receiver(channel, context, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), byteSinkAllocator = spyAllocator)
 
 		var outcome: WireFrameMessage | Fault | Null = null
-		receiver.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o =>
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) =>
 			outcome = o
 		}(using failingDeser)
 
@@ -446,7 +446,7 @@ class ReceiverSuite extends FunSuite {
 
 		val outcomes = ArrayBuffer[WireDeferredMessage | Fault]()
 		for _ <- 1 to 2 do {
-			receiver.receive[WireDeferredMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o =>
+			receiver.receiveWithResources[WireDeferredMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) =>
 				outcomes += o
 			}
 		}
@@ -477,7 +477,7 @@ class ReceiverSuite extends FunSuite {
 			val limits = AllocationLimits(maxByteSourceBytes = maxByteSourceBytes)
 			val receiver = new Receiver(channel, context, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), allocationLimits = limits, blockingIoExecutor = (task: Runnable) => task.run())
 			var out: WireDeferredMessage | Fault | Null = null
-			receiver.receive[WireDeferredMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o => out = o }
+			receiver.receiveWithResources[WireDeferredMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) => out = o }
 			val closeDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
 			while channel.closeInvocationCount.get() < 1 && System.nanoTime() < closeDeadline do Thread.sleep(1)
 			assertEquals(channel.closeInvocationCount.get(), 1)
@@ -526,7 +526,7 @@ class ReceiverSuite extends FunSuite {
 		val (_, _, _, extraCtx) = createContext(extraSubstreamChannel)
 		val extraRx = new Receiver(extraSubstreamChannel, extraCtx, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), blockingIoExecutor = (task: Runnable) => task.run())
 		var extraOut: WireFrameMessage | Fault | Null = null
-		extraRx.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o => extraOut = o }
+		extraRx.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) => extraOut = o }
 		assertEquals(extraSubstreamChannel.closeInvocationCount.get(), 1)
 		assert(extraOut.isInstanceOf[Receiver.DeserializerAndFrameMismatch])
 
@@ -542,7 +542,7 @@ class ReceiverSuite extends FunSuite {
 		val mmSinks = new ArrayBuffer[SpySink]()
 		val mmRx = new Receiver(sizeMismatchChannel, mmCtx, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), byteSinkAllocator = n => { val s = new SpySink(n); mmSinks += s; s }, blockingIoExecutor = (task: Runnable) => task.run())
 		var mmOut: WireFrameMessage | Fault | Null = null
-		mmRx.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o => mmOut = o }
+		mmRx.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) => mmOut = o }
 		assertEquals(sizeMismatchChannel.closeInvocationCount.get(), 1)
 		assert(mmOut.isInstanceOf[Receiver.DeserializerAndFrameMismatch])
 		assert(mmSinks.head.discarded.get())
@@ -625,7 +625,7 @@ class ReceiverSuite extends FunSuite {
 			// 2. Pipelined msg2 (in writeEndBuffer) must dispatch onto workerExec without touching callerThread.
 			val latch2 = new CountDownLatch(1)
 			val out2 = new AtomicReference[WireFrameMessage | Fault | Null](null)
-			receiver.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o =>
+			receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) =>
 				out2.set(o)
 				latch2.countDown()
 			}(using trackingDeser)
@@ -700,7 +700,7 @@ class ReceiverSuite extends FunSuite {
 			)
 
 			var out1: WireFrameMessage | Fault | Null = null
-			receiver.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o => out1 = o }
+			receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) => out1 = o }
 			assert(out1.isInstanceOf[WireFrameMessage])
 
 			// msg2 sits in streamTransferLeftover and must run on workerExec.
@@ -766,7 +766,7 @@ class ReceiverSuite extends FunSuite {
 		val (_, _, _, abortCtx) = createContext(abortChannel)
 		val abortRx = new Receiver(abortChannel, abortCtx, capacityOfBufferInRing = 64, ringMaxLength = RingLength(4))
 		var abortOut: WireFrameMessage | Fault | Null = null
-		abortRx.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { o => abortOut = o }
+		abortRx.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { (o, _) => abortOut = o }
 		abortOut match {
 			case m: WireFrameMessage => assert(util.Arrays.equals(m.payload, validPayload))
 			case other => fail(s"Expected valid message after 5000 streamAbortedByPeer skips, got $other")
@@ -814,7 +814,7 @@ class ReceiverSuite extends FunSuite {
 			val rx1 = new Receiver(chan1, ctx1, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), byteSinkAllocator = asyncAllocator)
 			val outcomeRef = new AtomicReference[WireFrameMessage | Fault | Null](null)
 			val done1 = new CountDownLatch(1)
-			rx1.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { o =>
+			rx1.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { (o, _) =>
 				outcomeRef.set(o)
 				done1.countDown()
 			}
@@ -883,7 +883,7 @@ class ReceiverSuite extends FunSuite {
 			val rx2 = new Receiver(chan2, ctx2, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), byteSinkAllocator = rollbackAlloc, blockingIoExecutor = (r: Runnable) => r.run())
 			val done2 = new CountDownLatch(1)
 			val out2 = new AtomicReference[(ByteSource, ByteSource) | Fault | Null](null)
-			rx2.receive[(ByteSource, ByteSource)](ProtocolVersion.OF_THIS_PROJECT) { o =>
+			rx2.receiveWithResources[(ByteSource, ByteSource)](ProtocolVersion.OF_THIS_PROJECT) { (o, _) =>
 				out2.set(o)
 				done2.countDown()
 			}
@@ -974,5 +974,213 @@ class ReceiverSuite extends FunSuite {
 		assertEquals(queuedCloses.size(), 1)
 		queuedCloses.poll().run()
 		assertEquals(faultCloseChan.closeInvocationCount.get(), 1)
+	}
+
+	test("plain receive fails fast with UnexpectedStagedResourceException before allocating ByteSink for FixedSink and DynamicBundle") {
+		// 1. FixedSink case (stageOutOfLineByteSource with size > 0)
+		val fixedWire = encodeFrames(List(Array[Byte](1, 0, 10)), Transmitter.STREAM_FOLLOWS_SENTINEL_ENCODED) ++ Array.fill[Byte](16)(1.toByte)
+		val fixedChannel = new ScriptedReadSocketChannel(List(fixedWire))
+		val (_, _, _, fixedContext) = createContext(fixedChannel)
+		val fixedAllocCount = new AtomicInteger(0)
+		val countingAllocator: ByteSink.Allocator = expectedSize => {
+			fixedAllocCount.incrementAndGet()
+			new SpySink(expectedSize)
+		}
+		val fixedReceiver = new Receiver(fixedChannel, fixedContext, capacityOfBufferInRing = 256, ringMaxLength = RingLength(8), byteSinkAllocator = countingAllocator, blockingIoExecutor = (r: Runnable) => r.run())
+
+		var fixedOutcome: WireFrameMessage | Fault | Null = null
+		fixedReceiver.receive[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { outcome =>
+			fixedOutcome = outcome
+		}
+		fixedOutcome match {
+			case Receiver.DeserializationProblem(exc: Receiver.UnexpectedStagedResourceException) =>
+				assert(exc.getMessage.contains("receiveWithResources"))
+			case other =>
+				fail(s"Expected DeserializationProblem(UnexpectedStagedResourceException), got $other")
+		}
+		assertEquals(fixedAllocCount.get(), 0)
+		assertEquals(fixedChannel.closeInvocationCount.get(), 1)
+
+		// 2. DynamicBundle case (stageDeferredByteSources with count > 0)
+		val deferredControl = Array[Byte](0, 0, 0, 1) ++ encodeVlqUnsignedInt(2)
+		val deferredWire = encodeFrames(List(deferredControl), Transmitter.STREAM_FOLLOWS_SENTINEL_ENCODED) ++ Array.fill[Byte](16)(2.toByte)
+		val deferredChannel = new ScriptedReadSocketChannel(List(deferredWire))
+		val (_, _, _, deferredContext) = createContext(deferredChannel)
+		val deferredAllocCount = new AtomicInteger(0)
+		val deferredReceiver = new Receiver(
+			deferredChannel,
+			deferredContext,
+			capacityOfBufferInRing = 256,
+			ringMaxLength = RingLength(8),
+			byteSinkAllocator = expectedSize => {
+				deferredAllocCount.incrementAndGet()
+				new SpySink(expectedSize)
+			},
+			blockingIoExecutor = (r: Runnable) => r.run()
+		)
+
+		var deferredOutcome: WireDeferredMessage | Fault | Null = null
+		deferredReceiver.receive[WireDeferredMessage](ProtocolVersion.OF_THIS_PROJECT, 1L, TimeUnit.SECONDS) { outcome =>
+			deferredOutcome = outcome
+		}
+		deferredOutcome match {
+			case Receiver.DeserializationProblem(_: Receiver.UnexpectedStagedResourceException) => ()
+			case other => fail(s"Expected DeserializationProblem(UnexpectedStagedResourceException), got $other")
+		}
+		assertEquals(deferredAllocCount.get(), 0)
+		assertEquals(deferredChannel.closeInvocationCount.get(), 1)
+	}
+
+	test("receiveWithResources delivers StagedResources.Empty for non-streaming and Fault outcomes, and closes staged sources idempotently") {
+		val closedCounts = new ArrayBuffer[AtomicInteger]()
+		val trackingAllocator: ByteSink.Allocator = expectedSize => {
+			val closeCounter = new AtomicInteger(0)
+			closedCounts += closeCounter
+			val delegate = new SpySink(expectedSize)
+			new ByteSink {
+				override def expectedSize: Long = delegate.expectedSize
+				override def write[A](src: ByteBuffer, attachment: A, handler: CompletionHandler[Integer, ? >: A]): Int =
+					delegate.write(src, attachment, handler)
+				override def seal[A](attachment: A, handler: CompletionHandler[Void, ? >: A]): Boolean =
+					delegate.seal(attachment, handler)
+				override def discard(): Unit = delegate.discard()
+				override val byteSource: ByteSource = new ByteSource {
+					override val size: Long = delegate.byteSource.size
+					override def openAsyncReader(): ByteSource.AsyncReader = delegate.byteSource.openAsyncReader()
+					override def openChannel() = delegate.byteSource.openChannel()
+					override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.byteSource.transferTo(target)
+					override def close(): Unit = closeCounter.incrementAndGet()
+				}
+			}
+		}
+
+		def encodeSingleStreamMsg(payload: Array[Byte]): Array[Byte] = {
+			val out = new ByteArrayOutputStream()
+			out.write(encodeFrames(List(Array[Byte](1, 0, payload.length.toByte)), Transmitter.STREAM_FOLLOWS_SENTINEL_ENCODED))
+			out.write(Transmitter.SUBSTREAM_BEGIN_TAG)
+			VLQ.encodeUnsignedLong(payload.length.toLong, b => out.write(b & 0xff))
+			out.write(payload.length)
+			out.write(payload)
+			out.write(0)
+			out.write(Transmitter.SUBSTREAM_END_TAG)
+			out.toByteArray
+		}
+
+		val plainMsg = encodeFrames(List(encodePlainPayloadControlBytes(Array[Byte](1, 2, 3))), Array(0.toByte))
+		val streamMsg = encodeSingleStreamMsg(Array[Byte](10, 20, 30, 40))
+		val followUpPlain = encodeFrames(List(encodePlainPayloadControlBytes(Array[Byte](7, 8))), Array(0.toByte))
+
+		val channel = new ScriptedReadSocketChannel(List(plainMsg ++ streamMsg ++ followUpPlain))
+		val (_, _, _, context) = createContext(channel)
+		val receiver = new Receiver(channel, context, capacityOfBufferInRing = 512, ringMaxLength = RingLength(8), byteSinkAllocator = trackingAllocator)
+
+		var out1: WireFrameMessage | Fault | Null = null
+		var res1: Receiver.StagedResources = Receiver.StagedResources.Empty
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { (o, r) =>
+			out1 = o
+			res1 = r
+		}
+		assert(out1.isInstanceOf[WireFrameMessage])
+		assert(res1.isEmpty)
+
+		var out2: WireFrameMessage | Fault | Null = null
+		var res2: Receiver.StagedResources = Receiver.StagedResources.Empty
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { (o, r) =>
+			out2 = o
+			res2 = r
+		}
+		assert(out2.isInstanceOf[WireFrameMessage])
+		assert(res2.nonEmpty)
+		assertEquals(closedCounts.size, 1)
+		assertEquals(closedCounts.head.get(), 0)
+		res2.closeQuietly()
+		res2.closeQuietly()
+		assertEquals(closedCounts.head.get(), 2)
+
+		var out3: WireFrameMessage | Fault | Null = null
+		var res3: Receiver.StagedResources = Receiver.StagedResources.Empty
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { (o, r) =>
+			out3 = o
+			res3 = r
+		}
+		assert(out3.isInstanceOf[WireFrameMessage])
+		assert(res3.isEmpty)
+
+		// EOF fault after pipelined stream delivers StagedResources.Empty.
+		var out4: WireFrameMessage | Fault | Null = null
+		var res4: Receiver.StagedResources = res2
+		receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) { (o, r) =>
+			out4 = o
+			res4 = r
+		}
+		assert(out4.isInstanceOf[Receiver.ChannelClosedByPeer])
+		assert(res4.isEmpty)
+	}
+
+	test("receiveWithResources isolates StagedResources across re-entrant trampoline iterations") {
+		val closedCounts = new ArrayBuffer[AtomicInteger]()
+		val trackingAllocator: ByteSink.Allocator = expectedSize => {
+			val closeCounter = new AtomicInteger(0)
+			closedCounts += closeCounter
+			val delegate = new SpySink(expectedSize)
+			new ByteSink {
+				override def expectedSize: Long = delegate.expectedSize
+				override def write[A](src: ByteBuffer, attachment: A, handler: CompletionHandler[Integer, ? >: A]): Int =
+					delegate.write(src, attachment, handler)
+				override def seal[A](attachment: A, handler: CompletionHandler[Void, ? >: A]): Boolean =
+					delegate.seal(attachment, handler)
+				override def discard(): Unit = delegate.discard()
+				override val byteSource: ByteSource = new ByteSource {
+					override val size: Long = delegate.byteSource.size
+					override def openAsyncReader(): ByteSource.AsyncReader = delegate.byteSource.openAsyncReader()
+					override def openChannel() = delegate.byteSource.openChannel()
+					override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.byteSource.transferTo(target)
+					override def close(): Unit = closeCounter.incrementAndGet()
+				}
+			}
+		}
+
+		def encodeSingleStreamMsg(payload: Array[Byte]): Array[Byte] = {
+			val out = new ByteArrayOutputStream()
+			out.write(encodeFrames(List(Array[Byte](1, 0, payload.length.toByte)), Transmitter.STREAM_FOLLOWS_SENTINEL_ENCODED))
+			out.write(Transmitter.SUBSTREAM_BEGIN_TAG)
+			VLQ.encodeUnsignedLong(payload.length.toLong, b => out.write(b & 0xff))
+			out.write(payload.length)
+			out.write(payload)
+			out.write(0)
+			out.write(Transmitter.SUBSTREAM_END_TAG)
+			out.toByteArray
+		}
+
+		val msg1 = encodeSingleStreamMsg(Array[Byte](1, 2, 3))
+		val msg2 = encodeFrames(List(encodePlainPayloadControlBytes(Array[Byte](9))), Array(0.toByte))
+		val msg3 = encodeSingleStreamMsg(Array[Byte](4, 5, 6, 7))
+		val channel = new ScriptedReadSocketChannel(List(msg1 ++ msg2 ++ msg3))
+		val (_, _, _, context) = createContext(channel)
+		val receiver = new Receiver(channel, context, capacityOfBufferInRing = 512, ringMaxLength = RingLength(8), byteSinkAllocator = trackingAllocator)
+
+		val capturedResources = new ArrayBuffer[Receiver.StagedResources]()
+		def pumpThree(): Unit = {
+			if capturedResources.size < 3 then {
+				receiver.receiveWithResources[WireFrameMessage](ProtocolVersion.OF_THIS_PROJECT) {
+					case (_: WireFrameMessage, stagedResources) =>
+						capturedResources += stagedResources
+						pumpThree()
+					case (other, _) =>
+						fail(s"Unexpected fault: $other")
+				}
+			}
+		}
+		pumpThree()
+
+		assertEquals(capturedResources.size, 3)
+		assertEquals(closedCounts.size, 2)
+		assert(capturedResources(0).nonEmpty)
+		assert(capturedResources(1).isEmpty)
+		assert(capturedResources(2).nonEmpty)
+
+		capturedResources(0).closeQuietly()
+		assertEquals(closedCounts(0).get(), 1)
+		assertEquals(closedCounts(1).get(), 0)
 	}
 }

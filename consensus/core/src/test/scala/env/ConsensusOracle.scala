@@ -187,4 +187,8 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 	/** Formats a diagnostic string of all active non-quiesced node roles. */
 	def formatNonQuiescedNodesDiagnostic: String =
 		env.allNodes.filter(n => !n.isDown && n.participant != null && n.participant.getRoleOrdinal != QUIESCED).map(n => s"${n.myId}:${n.participant.getRoleOrdinal}").mkString(", ")
+
+	/** Verifies that every node in the cluster has zero leaked in-memory commands or unclosed snapshot sources. */
+	def checkNoResourceLeaks(): Unit =
+		env.allNodes.foreach(_.assertNoResourceLeaks())
 }

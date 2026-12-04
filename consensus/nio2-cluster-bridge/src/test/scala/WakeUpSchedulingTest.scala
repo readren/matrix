@@ -22,6 +22,7 @@ class WakeUpSchedulingTest extends FunSuite with SchedulingDoerProviderSuiteSupp
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 
 		override val sequencer: SchedulingDoer = schedulingDoerProvider.provide("test-sequencer")

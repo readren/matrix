@@ -3,7 +3,7 @@ package env
 
 import protocol.*
 
-import readren.common.{BufferByteSource, Maybe}
+import readren.common.{BufferByteSource, ByteSource, Maybe}
 import readren.consensus.{ConsensusParticipantSdm, TestClientCommand}
 import readren.sequencer.Doer
 
@@ -29,6 +29,93 @@ class EnvironmentNode(
 	override type StateMachineResponse = Int
 	override type ClientId = String
 	override type WS = TestWorkspace
+
+	/** [[ByteSource]] wrapper tracking snapshot lifecycle and reporting first disposal back to the owning [[EnvironmentNode]]. */
+	final class TrackedSnapshotByteSource(
+		val rawBytes: Array[Byte],
+		onClose: TrackedSnapshotByteSource => Unit
+	) extends ByteSource {
+		var closeCount: Int = 0
+		private val delegate = new BufferByteSource(java.nio.ByteBuffer.wrap(rawBytes))
+		override val size: Long = delegate.size
+		override def openAsyncReader(): ByteSource.AsyncReader = delegate.openAsyncReader()
+		override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
+		override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
+		override def close(): Unit = {
+			closeCount += 1
+			if closeCount == 1 then onClose(this)
+			delegate.close()
+		}
+	}
+
+	private val liveCommands = new java.util.IdentityHashMap[TestClientCommand, java.lang.Boolean]()
+	private val discardedCommands = new java.util.IdentityHashMap[TestClientCommand, java.lang.Boolean]()
+	private val liveSnapshots = new java.util.IdentityHashMap[TrackedSnapshotByteSource, java.lang.Boolean]()
+
+	/** Extracts raw snapshot bytes cleanly regardless of whether `source` is tracked or a plain [[BufferByteSource]]. */
+	private def readAllBytesFrom(source: ByteSource): Array[Byte] = {
+		source match {
+			case tracked: TrackedSnapshotByteSource => tracked.rawBytes
+			case bbs: BufferByteSource =>
+				val dup = bbs.buffer.duplicate()
+				val arr = new Array[Byte](dup.remaining())
+				dup.get(arr)
+				arr
+			case other =>
+				val ch = other.openChannel()
+				try {
+					val out = new java.io.ByteArrayOutputStream()
+					val buf = java.nio.ByteBuffer.allocate(1024)
+					while ch.read(buf) != -1 do {
+						buf.flip()
+						while buf.hasRemaining do out.write(buf.get())
+						buf.clear()
+					}
+					out.toByteArray
+				} finally ch.close()
+		}
+	}
+
+	/** Registers a live in-memory [[TestClientCommand]] owned by this node's active runtime or workspace. */
+	private[env] def registerLiveCommand(command: TestClientCommand): Unit = {
+		liveCommands.put(command, java.lang.Boolean.TRUE)
+	}
+
+	/** Registers a live [[TrackedSnapshotByteSource]] owned by this node's active runtime or workspace. */
+	private[env] def registerLiveSnapshot(snapshot: TrackedSnapshotByteSource): Unit = {
+		liveSnapshots.put(snapshot, java.lang.Boolean.TRUE)
+	}
+
+	/** Discards all in-memory tracked resource handles when a node crashes abruptly. */
+	private[env] def clearInMemoryResourceTrackingOnCrash(): Unit = {
+		liveCommands.clear()
+		discardedCommands.clear()
+		liveSnapshots.clear()
+	}
+
+	/** Returns the count of live un-discarded [[TestClientCommand]] instances currently attributed to this node. */
+	def liveCommandsCount: Int = liveCommands.size()
+
+	/** Returns the count of live unclosed [[TrackedSnapshotByteSource]] instances currently attributed to this node. */
+	def liveSnapshotsCount: Int = liveSnapshots.size()
+
+	/** Verifies that this node has zero leaked in-memory commands or unclosed snapshot sources. */
+	def assertNoResourceLeaks(): Unit = {
+		if liveCommands.size() > 0 || liveSnapshots.size() > 0 then {
+			throw new AssertionError(s"Node $myId leaked resources: liveCommands=${liveCommands.size()}, liveSnapshots=${liveSnapshots.size()}")
+		}
+	}
+
+	override def discardClientCommand(command: ClientCommand): Unit = {
+		sequencer.checkWithin()
+		if discardedCommands.containsKey(command) then {
+			throw new AssertionError(s"Node $myId double-discarded command $command")
+		}
+		if liveCommands.remove(command) eq null then {
+			throw new AssertionError(s"Node $myId discarded unowned or unregistered command $command")
+		}
+		discardedCommands.put(command, java.lang.Boolean.TRUE)
+	}
 
 	override val maxInFlightAppendsPerPeer: Int = env.maxInFlightAppendsPerPeer
 	override val logCompactionThreshold: Int = env.logCompactionThreshold
@@ -111,6 +198,7 @@ class EnvironmentNode(
 
 		override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] = {
 			sequencer.checkWithin()
+			assert(!discardedCommands.containsKey(command), s"Node $myId applied an already-discarded command $command at index $index")
 			if index > highestAppliedCommandIndex then highestAppliedCommandIndex = index
 			if command.serial > highestAppliedCommandSerial then highestAppliedCommandSerial = command.serial
 			env.oracle.onCommandApplied(thisNode, command, index)
@@ -134,16 +222,26 @@ class EnvironmentNode(
 			out.writeInt(highestAppliedCommandSerial)
 			out.writeLong(highestAppliedCommandIndex)
 			out.flush()
-			sequencer.Keeper(BufferByteSource(bytes.toByteArray))
+			val snap = new TrackedSnapshotByteSource(bytes.toByteArray, s => liveSnapshots.remove(s))
+			registerLiveSnapshot(snap)
+			sequencer.Keeper(snap)
 		}
 
 		override def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit] = {
 			sequencer.checkWithin()
+			data match {
+				case tracked: TrackedSnapshotByteSource =>
+					assert(tracked.closeCount == 0, s"Node $myId installed an already-closed snapshot")
+				case _ => ()
+			}
 			val channel = data.openChannel()
 			val in = java.io.ObjectInputStream(java.nio.channels.Channels.newInputStream(channel))
-			highestAppliedCommandSerial = in.readInt()
-			highestAppliedCommandIndex = in.readLong()
-			in.close()
+			try {
+				highestAppliedCommandSerial = in.readInt()
+				highestAppliedCommandIndex = in.readLong()
+			} finally {
+				in.close()
+			}
 			sequencer.Capture_ready(Doer.successUnit)
 		}
 	}
@@ -164,6 +262,23 @@ class EnvironmentNode(
 
 		/** Most recent compaction or installed snapshot stored in this workspace. */
 		var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
+
+		/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+		private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+			val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
+			evicted.iterator.foreach {
+				case commandRecord: CommandRecord[ClientCommand] @unchecked =>
+					if !evictedSeen.containsKey(commandRecord.command) then {
+						evictedSeen.put(commandRecord.command, java.lang.Boolean.TRUE)
+						val stillRetained = retained.exists {
+							case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
+							case _ => false
+						}
+						if !stillRetained then discardClientCommand(commandRecord.command)
+					}
+				case _ => ()
+			}
+		}
 
 		override def getCurrentTerm: Term = currentTerm
 
@@ -214,27 +329,35 @@ class EnvironmentNode(
 			if writeIndex < logBuffer.size then {
 				val firstRemoved = logBuffer(writeIndex)
 				env.oracle.onLogTruncated(thisNode, fromIndex, firstRemoved)
+				val retained = logBuffer.slice(0, writeIndex)
+				val evicted = logBuffer.slice(writeIndex, logBuffer.size)
 				logBuffer.takeInPlace(writeIndex)
+				discardEvicted(evicted, retained)
 			}
 		}
 
 		override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+			val evicted = logBuffer.toArray
+			logBuffer.clear()
+			logBuffer.addAll(tailRecords)
+			discardEvicted(evicted, tailRecords)
 			maybeLatestSnapshot.foreach { old =>
 				if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
 			}
 			maybeLatestSnapshot = Maybe(snapshot)
 			_logBufferOffset = snapshot.lastIncludedRecordIndex + 1
-			logBuffer.clear()
-			logBuffer.addAll(tailRecords)
 		}
 
 		override def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit = {
 			val newOffset = snapshot.lastIncludedRecordIndex + 1
 			val dropCount = (newOffset - _logBufferOffset).toInt
 			if dropCount > 0 then {
+				val actualDrop = dropCount.min(logBuffer.size)
+				val evicted = logBuffer.slice(0, actualDrop)
 				if dropCount >= logBuffer.size then logBuffer.clear()
 				else logBuffer.dropInPlace(dropCount)
 				_logBufferOffset = newOffset
+				discardEvicted(evicted, logBuffer)
 			}
 			maybeLatestSnapshot.foreach { old =>
 				if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
@@ -243,19 +366,45 @@ class EnvironmentNode(
 		}
 
 		override def release(): sequencer.Capture[Unit] = {
+			val remaining = logBuffer.toArray
+			logBuffer.clear()
+			discardEvicted(remaining, Array.empty[Record])
 			maybeLatestSnapshot.foreach(_.stateMachineSnapshot.close())
 			maybeLatestSnapshot = Maybe.empty
 			sequencer.Capture_unit
 		}
 
-		/** Creates an isolated deep copy of this workspace to prevent aliasing between working memory and durable storage. */
-		def deepCopy(): TestWorkspace = {
+		/** Creates an isolated deep copy of this workspace to prevent aliasing between working memory and durable storage.
+		 * @param registerInNodeTracker when `true`, registers cloned commands and snapshots as live resources owned by the loading node; when `false`, copies into un-tracked durable storage. */
+		def deepCopy(registerInNodeTracker: Boolean = false): TestWorkspace = {
 			val cp = new TestWorkspace()
 			cp.currentTerm = this.currentTerm
 			cp._votedFor = this._votedFor
 			cp._logBufferOffset = this._logBufferOffset
-			cp.logBuffer.addAll(this.logBuffer)
-			cp.maybeLatestSnapshot = this.maybeLatestSnapshot
+			this.logBuffer.foreach {
+				case cr: CommandRecord[TestClientCommand] @unchecked =>
+					val clonedCmd = new TestClientCommand(cr.command.serial, cr.command.clientId)
+					if registerInNodeTracker then registerLiveCommand(clonedCmd)
+					cp.logBuffer.addOne(CommandRecord(cr.term, clonedCmd))
+				case other =>
+					cp.logBuffer.addOne(other)
+			}
+			cp.maybeLatestSnapshot = this.maybeLatestSnapshot.map { snap =>
+				val rawBytes = readAllBytesFrom(snap.stateMachineSnapshot)
+				val copiedSource: ByteSource =
+					if registerInNodeTracker then {
+						val tracked = new TrackedSnapshotByteSource(rawBytes, s => liveSnapshots.remove(s))
+						registerLiveSnapshot(tracked)
+						tracked
+					} else new BufferByteSource(java.nio.ByteBuffer.wrap(rawBytes))
+				SnapshotData(
+					snap.lastIncludedRecordIndex,
+					snap.lastIncludedRecordTerm,
+					snap.latestElectorateChange,
+					snap.latestElectorateChangeIndex,
+					copiedSource
+				)
+			}
 			cp
 		}
 	}
@@ -267,14 +416,14 @@ class EnvironmentNode(
 
 		override def load: sequencer.Capture[TestWorkspace] = {
 			sequencer.checkWithin()
-			sequencer.Keeper(savedMemory.deepCopy())
+			sequencer.Keeper(savedMemory.deepCopy(registerInNodeTracker = true))
 		}
 
 		override def save(workspace: TestWorkspace): sequencer.Capture[Unit] = {
 			sequencer.checkWithin()
 			val exceedsThreshold = workspace.getCurrentTerm >= autoSucceedUntilTerm || workspace.firstEmptyRecordIndex > autoSucceedUntilRecordIndex
 			if !exceedsThreshold then {
-				savedMemory = workspace.deepCopy()
+				savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 				env.oracle.onStorageSaved(thisNode)
 				sequencer.Capture_ready(Doer.successUnit)
 			} else {
@@ -289,7 +438,7 @@ class EnvironmentNode(
 					records = workspace.getRecordsBetween(workspace.logBufferOffset, workspace.firstEmptyRecordIndex),
 					snapshot = workspace.latestSnapshot,
 					completeOp = () => {
-						savedMemory = workspace.deepCopy()
+						savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 						env.oracle.onStorageSaved(thisNode)
 						stepDoer.executeSequentially(() => captor.captureSync(()))
 					},
@@ -326,7 +475,51 @@ class EnvironmentNode(
 		}
 
 		override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
-			this.boundParticipantInboundPort = participantInboundPort
+			this.boundParticipantInboundPort = new ParticipantInboundPort {
+				private def cloneAndTrackBatch(batch: IArray[Record]): IArray[Record] = {
+					batch.map {
+						case cr: CommandRecord[TestClientCommand] @unchecked =>
+							val cloned = new TestClientCommand(cr.command.serial, cr.command.clientId)
+							registerLiveCommand(cloned)
+							CommandRecord(cr.term, cloned)
+						case other => other
+					}
+				}
+
+				override def onCommandFromClient(command: ClientCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] = {
+					val cloned = new TestClientCommand(command.serial, command.clientId)
+					registerLiveCommand(cloned)
+					participantInboundPort.onCommandFromClient(cloned, attemptFlag)
+				}
+
+				override def onHowAreYou(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[StateInfo] =
+					participantInboundPort.onHowAreYou(inquirerId, inquirerInfo)
+
+				override def onRequestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[Ballot] =
+					participantInboundPort.onRequestBallot(inquirerId, inquirerInfo)
+
+				override def onAppendRecords(inquirerId: ParticipantId, inquirerTerm: Term, prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] =
+					participantInboundPort.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+
+				override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
+					val clonedSource = new TrackedSnapshotByteSource(readAllBytesFrom(snapshot.stateMachineSnapshot), s => liveSnapshots.remove(s))
+					registerLiveSnapshot(clonedSource)
+					val clonedSnap = SnapshotData(
+						snapshot.lastIncludedRecordIndex,
+						snapshot.lastIncludedRecordTerm,
+						snapshot.latestElectorateChange,
+						snapshot.latestElectorateChangeIndex,
+						clonedSource
+					)
+					participantInboundPort.onInstallSnapshot(inquirerId, inquirerTerm, clonedSnap, cloneAndTrackBatch(batch), leaderCommit, termAtLeaderCommit)
+				}
+
+				override def onQuiescencePermitted(grantorId: ParticipantId, indexOfGrantedSec: RecordIndex): Unit =
+					participantInboundPort.onQuiescencePermitted(grantorId, indexOfGrantedSec)
+
+				override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipantsSet: Set[ParticipantId]): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] =
+					participantInboundPort.requestElectorateChange(requestId, desiredParticipantsSet)
+			}
 		}
 
 		override def removeBound(): Unit = {

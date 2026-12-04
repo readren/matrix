@@ -157,7 +157,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 					val handshake = ClientHandshake(config.supportedVersions)
 					trans.transmit(handshake, ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) { _ => () }(using clusterWireMessageSerializer)
 
-					recv.receive[ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) {
+					recv.receive[HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) {
 						case HandshakeAck(_, remoteAgreedVersion, _) =>
 							if !config.supportedVersions.contains(remoteAgreedVersion) then {
 								close()
@@ -184,11 +184,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 								case other =>
 									promise.tryFailure(new IOException(s"Client handshake fault: $other"))
 							}
-
-						case other =>
-							close()
-							promise.tryFailure(new IOException(s"Unexpected initial message from server: $other"))
-					}(using clusterWireMessageDeserializer)
+					}(using handshakeResponseDeserializer)
 				}
 			}
 
@@ -210,19 +206,18 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 				val r = receiver
 				if r != null && isConnected then {
 					try {
-						r.receive[ClusterWireMessage](agreedVersion, config.receiverTimeout, TimeUnit.MILLISECONDS) {
-							case resp: ClientRpcResponse =>
-								val p = pendingResponses.remove(resp.correlationId.toShort)
-								if p != null then p.success(resp)
-								startReceiving()
+						r.receiveWithResources[ClientRpcResponse](agreedVersion, config.receiverTimeout, TimeUnit.MILLISECONDS) { (outcome, stagedResources) =>
+							outcome match {
+								case resp: ClientRpcResponse =>
+									val p = pendingResponses.remove(resp.correlationId.toShort)
+									if (p eq null) || !p.trySuccess(resp) then stagedResources.closeQuietly()
+									startReceiving()
 
-							case fault: Receiver.Fault =>
-								failAllPending(new IOException(s"Client connection fault: $fault"))
-								close()
-
-							case other =>
-								startReceiving()
-						}(using clusterWireMessageDeserializer)
+								case fault: Receiver.Fault =>
+									failAllPending(new IOException(s"Client connection fault: $fault"))
+									close()
+							}
+						}(using clientRpcResponseDeserializer)
 					} catch {
 						case NonFatal(e) =>
 							receiveLoopPermits.set(0)

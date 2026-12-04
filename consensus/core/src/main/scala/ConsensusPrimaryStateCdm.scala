@@ -6,6 +6,7 @@ import readren.common.*
 import readren.common.Trace.Context
 
 import scala.annotation.publicInBinary
+import scala.util.control.NonFatal
 
 /**
  * Component Definition Module (CDM) for consensus log persistence,
@@ -20,6 +21,10 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 	/**
 	 * Specifies the unit of work that a consensus participant requires to manage its persistent state.
+	 *
+	 * == Ownership Invariant ==
+	 * A [[Workspace]] is the sole owner of both its active snapshot ([[latestSnapshot]]) and every [[CommandRecord.command]] adopted via [[appendRecord]] or [[resetLog]].\
+	 * Implementations must release associated resources (invoking [[discardClientCommand]] for in-memory workspaces, or unlinking WAL/staging storage for durable workspaces) when entries are truncated via [[truncateSuffix]] or [[truncatePrefix]], replaced via [[resetLog]], superseded after durable persistence, or purged via [[release]].
 	 *
 	 * Instances of this trait must be accessed only within a `primaryStateUpdater` passed to the
 	 * [[sequencer.CausalFence.advance]] method of the [[sequencer.CausalFence]] instance.
@@ -55,16 +60,16 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		/** Returns the records in the log starting at `from` and up to `until` exclusive. */
 		def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record]
 
-		/** Appends a record. */
+		/** Appends a record, transferring ownership of any [[CommandRecord.command]] to this [[Workspace]]. */
 		def appendRecord(record: Record): Unit
 
-		/** Discards all records in the log buffer starting from the specified index (inclusive). */
+		/** Discards all records in the log buffer starting from the specified index (inclusive), releasing any adopted [[CommandRecord.command]] resources in the truncated suffix. */
 		def truncateSuffix(fromIndex: RecordIndex): Unit
 
-		/** Replaces the whole log with the provided snapshot and tail records. */
+		/** Replaces the whole log with the provided snapshot and tail records, closing any superseded snapshot and releasing any replaced [[CommandRecord.command]] resources while transferring ownership of `snapshot` and `tailRecords` to this [[Workspace]]. */
 		def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit
 
-		/** Truncates the log by replacing its earlier records with the provided snapshot.
+		/** Truncates the log by replacing its earlier records with the provided snapshot, closing any superseded snapshot and releasing any compacted [[CommandRecord.command]] resources.\
 		 * After this call, [[logBufferOffset]] must return `snapshot.lastIncludedRecordIndex + 1`.
 		 * @param snapshot the consolidated [[SnapshotData]] to replace the truncated records */
 		def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit
@@ -72,7 +77,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		/** @return the [[SnapshotData]] produced by the last call to [[truncatePrefix]]. */
 		def latestSnapshot: Maybe[SnapshotData[ParticipantId]]
 
-		/** Called to inform that this [[Workspace]] instance will not be referenced anymore and may be purged. */
+		/** Called to inform that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained snapshot and releasing all retained [[CommandRecord.command]] resources. */
 		def release(): sequencer.Capture[Unit]
 	}
 
@@ -98,6 +103,8 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 	trait FusionReport {
 		/** True if records were appended to the local log buffer. */
 		var isFused: Boolean = false
+		/** True if ownership of the incoming batch has been resolved (skipped prefix discarded and adopted suffix stored in the workspace). */
+		var isBatchConsumed: Boolean = false
 		/** True if the local [[Term]] was updated to match or exceed the provider's term. */
 		var isTermUpdated: Boolean = false
 		/** True if the local snapshot was updated and tail records were appended. */
@@ -120,10 +127,12 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 	 * Mutating the [[PrimaryState]] must be executed strictly within the safe temporal windows provided by the causal fence `advance` mechanism.
 	 *
 	 * @param workspace the underlying persistence unit holding term, vote, and log buffer.
-	 * @param storage the persistence storage SPI used to persist workspace mutations. */
+	 * @param storage the persistence storage SPI used to persist workspace mutations.
+	 * @param releaseWorkspace coordinates purging `workspace` safely once no command applier is active. */
 	final class PrimaryState(
 		@publicInBinary protected val workspace: WS,
-		storage: Storage
+		storage: Storage,
+		releaseWorkspace: WS => sequencer.Capture[Unit] = _.release()
 	) extends LogTermLookup { thisPrimaryState =>
 
 		/** The [[Term]] of this [[PrimaryState]]. Immutable after construction. */
@@ -298,6 +307,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 			if isConsistent then {
 				reportReceptacle.isFused = true
+				reportReceptacle.isBatchConsumed = true
 				// Find the first index where the local log conflicts with the batch
 				var readIndex = indexInBatchOfFirstRecordToFuse
 				var compareIndex = prevRecordIndex + indexInBatchOfFirstRecordToFuse + 1
@@ -311,6 +321,22 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 				} do {
 					readIndex += 1
 					compareIndex += 1
+				}
+				// Discard any skipped/duplicate batch prefix that will not be appended to the workspace, checking against reference aliasing at the matching log slot.
+				val firstAdoptedBatchIndex = readIndex.min(batch.length)
+				var skippedIndex = 0
+				while skippedIndex < firstAdoptedBatchIndex do {
+					batch(skippedIndex) match {
+						case commandRecord: CommandRecord[ClientCommand] @unchecked =>
+							val correspondingLogIndex = prevRecordIndex + skippedIndex + 1
+							val isAliasedInWorkspace = correspondingLogIndex >= workspace.logBufferOffset && correspondingLogIndex < workspace.firstEmptyRecordIndex && (workspace.getRecordAt(correspondingLogIndex) match {
+								case existing: CommandRecord[ClientCommand] @unchecked => existing.command eq commandRecord.command
+								case _ => false
+							})
+							if !isAliasedInWorkspace then discardCommandQuietly(commandRecord.command)
+						case _ => ()
+					}
+					skippedIndex += 1
 				}
 				// If the batch has records that are not in the local log, append them
 				if readIndex < batch.length then {
@@ -380,8 +406,17 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		/** Informs that this [[PrimaryState]]'s [[Workspace]] will not be referenced anymore and may be purged.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
 		def withWorkspaceReleased(): sequencer.Capture[PrimaryState] = {
-			workspace.release()
+			releaseWorkspace(workspace)
 			sequencer.Failed(new GracefullyReleased)
+		}
+
+		/** Quietly invokes [[discardClientCommand]] for `command`, logging and absorbing any non-fatal exception so record-fusion cleanup cannot disrupt consensus state transitions.
+		 * @param command the [[ClientCommand]] whose host-managed resources should be released. */
+		private def discardCommandQuietly(command: ClientCommand): Unit = {
+			try discardClientCommand(command)
+			catch {
+				case NonFatal(e) => scribe.error(s"discardClientCommand threw unexpectedly for command $command:", e)
+			}
 		}
 
 		/** Saves the [[Workspace]] of this [[PrimaryState]] in persistent storage.
@@ -394,11 +429,11 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 				}
 
 				override def onSuccess(a: Unit): Unit = {
-					thisCaptor.captureSync(new PrimaryState(workspace, storage))
+					thisCaptor.captureSync(new PrimaryState(workspace, storage, releaseWorkspace))
 				}
 
 				override def onError(e: Throwable): Unit = {
-					workspace.release()
+					releaseWorkspace(workspace)
 					thisCaptor.trapSync(e)
 				}
 			}

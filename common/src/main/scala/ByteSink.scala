@@ -62,7 +62,8 @@ object ByteSink {
 	/** Factory strategy for provisioning a [[ByteSink]] based on the expected byte length of an incoming stream. */
 	trait Allocator {
 
-		/** Allocates and configures a [[ByteSink]] suitable for staging a stream of the specified size.
+		/** Allocates and configures a [[ByteSink]] suitable for staging a stream of the specified size.\
+		 * The [[ByteSink.byteSource]] projected by every allocated sink MUST uphold [[ByteSource.close]]'s non-blocking, idempotent, and thread-safe contract.
 		 * @param expectedSize the expected total length of the byte stream.
 		 * @return a fresh [[ByteSink]] instance. */
 		def allocate(expectedSize: Long): ByteSink

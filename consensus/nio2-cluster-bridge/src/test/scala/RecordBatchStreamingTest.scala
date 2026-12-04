@@ -5,22 +5,24 @@ import munit.ScalaCheckSuite
 import readren.common.*
 import readren.consensus.ConsensusWireTypesCdm
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.RingLengthExceededException
+import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver, RingLengthExceededException}
 import readren.nexus.cluster.misc.RingLength
 import readren.nexus.cluster.serialization.*
 import readren.nexus.cluster.serialization.CommonSerializers.given
+import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
 import readren.sequencer.SchedulingDoer
 
 import java.io.IOException
 import java.net.{InetSocketAddress, SocketAddress}
 import java.nio.ByteBuffer
-import java.nio.channels.{ClosedChannelException, CompletionHandler, ReadableByteChannel}
+import java.nio.channels.{AsynchronousServerSocketChannel, AsynchronousSocketChannel, ClosedChannelException, CompletionHandler, ReadableByteChannel}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
 import java.util.Comparator
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{TimeUnit, *}
 import scala.collection.mutable.ArrayBuffer
+import scala.compiletime.uninitialized
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, Promise}
 
@@ -38,6 +40,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		override type ParticipantId = String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 	}
 
@@ -294,6 +297,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 
 		override val sequencer: SchedulingDoer = schedulerDp.provide(s"seq-$nodeId")
@@ -868,6 +872,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = BinaryCommand
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 
 		override val sequencer: SchedulingDoer = schedulerDp.provide(s"bin-seq-$nodeId")
@@ -1737,6 +1742,721 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		} finally {
 			leader.stop()
 			follower.stop()
+		}
+	}
+
+	testWithSchedulingProvider("Handshake plain receive rejects unexpected InstallSnapshot before allocating staging files") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-hs-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val stagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => stagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val serverConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 512,
+				inboundStagingAllocator = trackAlloc
+			)
+			val server = new BinaryBridgeHarnessNode("server-node", schedulerDp, addressMap, serverConfig)
+			server.start()
+
+			val snapDisk = leakGuard.createTempFile("rbs-handshake-dos-", ".bin")
+			Files.write(snapDisk, Array.fill[Byte](200)(4: Byte))
+			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
+			val clientChannel = AsynchronousSocketChannel.open()
+			try {
+				clientChannel.connect(server.bridge.localAddress).get(5, TimeUnit.SECONDS)
+				val txCtx = new PipelinedTransmitter.Context {
+					override def myAddress: SocketAddress = clientChannel.getLocalAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.some(server.bridge.localAddress)
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, Maybe.some(server.bridge.localAddress))
+				}
+				val rxCtx = new Receiver.Context {
+					override def myAddress: SocketAddress = clientChannel.getLocalAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.some(server.bridge.localAddress)
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, Maybe.some(server.bridge.localAddress))
+				}
+				val transmitter = new PipelinedTransmitter[server.wireProtocol.ClusterWireMessage](clientChannel, txCtx)
+				val receiver = new Receiver(clientChannel, rxCtx)
+
+				val eofPromise = Promise[Receiver.Fault]()
+				receiver.receive[server.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case f: Receiver.Fault => eofPromise.trySuccess(f)
+					case other => eofPromise.tryFailure(new AssertionError(s"Expected fault on closed handshake channel, got $other"))
+				}(using server.wireProtocol.clusterWireMessageDeserializer)
+
+				val bogusSnapshot = server.wireProtocol.InstallSnapshot(
+					correlationId = CorrelationId(1.toShort),
+					inquirerTerm = term(1),
+					snapshot = SnapshotData[String](1L, term(1), SoleElectorateChange[String](term(1), "req", term(1), Set("a"), Set("a")), 1L, snapSource),
+					batch = IArray.empty[Record],
+					leaderCommit = 1L,
+					termAtLeaderCommit = term(1)
+				)
+				transmitter.transmit(bogusSnapshot, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using server.wireProtocol.clusterWireMessageSerializer)
+
+				val fault = Await.result(eofPromise.future, 5.seconds)
+				assert(fault.isInstanceOf[Receiver.ChannelClosedByPeer] || fault.isInstanceOf[Receiver.ReceptionFailure], s"Expected server teardown, got $fault")
+				assertEquals(stagedPaths.size(), 0, "Handshake plain receive must reject streaming message before allocating any ByteSink")
+			} finally {
+				snapSource.close()
+				try clientChannel.close() catch { case _: Throwable => () }
+				server.stop()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("Unbound ParticipantInboundPort closes staged ByteSource inside opaque ClientCommand") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-unbound-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val stagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => stagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val serverConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 512,
+				inboundStagingAllocator = trackAlloc
+			)
+			val server = new BinaryBridgeHarnessNode("server-node", schedulerDp, addressMap, serverConfig)
+			server.startUnbound()
+
+			val cmdDisk = leakGuard.createTempFile("rbs-unbound-cmd-", ".bin")
+			Files.write(cmdDisk, Array.fill[Byte](200)(6: Byte))
+			val cmdSource = new FileByteSource(cmdDisk, size = 200L, deleteOnClose = true)
+			val client = new ClusterClient(server)(server.bridge.localAddress)
+			try {
+				Await.result(client.connect(5000L), 5.seconds)
+				client.sendCommand(BinaryCommand("unbound-opaque", cmdSource))
+
+				val allocDeadline = System.currentTimeMillis() + 5000L
+				while stagedPaths.isEmpty && System.currentTimeMillis() < allocDeadline do Thread.sleep(10)
+				assertEquals(stagedPaths.size(), 1, "Expected 1 disk-staged ByteSource inside opaque ClientCommand")
+				assertEventuallyDeleted(stagedPaths.get(0))
+			} finally {
+				cmdSource.close()
+				client.close()
+				server.stop()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("ClusterClient rejects out-of-phase InstallSnapshot at discriminator before staging files") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-client-dos-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val clientStagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => clientStagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val clientConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 512,
+				inboundStagingAllocator = trackAlloc
+			)
+			val dummySdm = new BinaryBridgeHarnessNode("dummy-sdm", schedulerDp, addressMap, clientConfig)
+			val serverSocket = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))
+			val serverAddress = serverSocket.getLocalAddress
+			val acceptFuture = serverSocket.accept()
+
+			val snapDisk = leakGuard.createTempFile("rbs-client-dos-", ".bin")
+			Files.write(snapDisk, Array.fill[Byte](200)(3: Byte))
+			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
+			val client = new ClusterClient(dummySdm)(serverAddress, clientConfig)
+			var serverConn: AsynchronousSocketChannel | Null = null
+			try {
+				val connectFuture = client.connect(5000L)
+				serverConn = acceptFuture.get(5, TimeUnit.SECONDS)
+				val rxCtx = new Receiver.Context {
+					override def myAddress: SocketAddress = serverAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.empty
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.empty)
+				}
+				val txCtx = new PipelinedTransmitter.Context {
+					override def myAddress: SocketAddress = serverAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.empty
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.empty)
+				}
+				val serverRx = new Receiver(serverConn, rxCtx)
+				val serverTx = new PipelinedTransmitter[dummySdm.wireProtocol.ClusterWireMessage](serverConn, txCtx)
+
+				val handshakePromise = Promise[dummySdm.wireProtocol.HandshakeRequest]()
+				serverRx.receive[dummySdm.wireProtocol.HandshakeRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case m: dummySdm.wireProtocol.HandshakeRequest => handshakePromise.trySuccess(m)
+					case f: Receiver.Fault => handshakePromise.tryFailure(new RuntimeException(s"Fault: $f"))
+				}(using dummySdm.wireProtocol.handshakeRequestDeserializer)
+				assert(Await.result(handshakePromise.future, 5.seconds).isInstanceOf[dummySdm.wireProtocol.ClientHandshake])
+
+				val ack = dummySdm.wireProtocol.HandshakeAck("dummy-sdm", ProtocolVersion.OF_THIS_PROJECT, clientConfig.localReceiverControlCapacity)
+				serverTx.transmit(ack, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using dummySdm.wireProtocol.clusterWireMessageSerializer)
+				Await.result(connectFuture, 5.seconds)
+
+				val clientCloseObserved = Promise[Receiver.Fault]()
+				serverRx.receive[dummySdm.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case f: Receiver.Fault => clientCloseObserved.trySuccess(f)
+					case other => clientCloseObserved.tryFailure(new AssertionError(s"Expected client close fault, got $other"))
+				}(using dummySdm.wireProtocol.clusterWireMessageDeserializer)
+
+				val unexpectedStream = dummySdm.wireProtocol.InstallSnapshot(
+					correlationId = CorrelationId(1.toShort),
+					inquirerTerm = term(1),
+					snapshot = SnapshotData[String](1L, term(1), SoleElectorateChange[String](term(1), "req", term(1), Set("a"), Set("a")), 1L, snapSource),
+					batch = IArray.empty[Record],
+					leaderCommit = 1L,
+					termAtLeaderCommit = term(1)
+				)
+				serverTx.transmit(unexpectedStream, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using dummySdm.wireProtocol.clusterWireMessageSerializer)
+
+				val fault = Await.result(clientCloseObserved.future, 5.seconds)
+				assert(fault.isInstanceOf[Receiver.ChannelClosedByPeer] || fault.isInstanceOf[Receiver.ReceptionFailure], s"Expected client connection teardown, got $fault")
+				assertEquals(clientStagedPaths.size(), 0, "Client must reject out-of-phase InstallSnapshot at byte 0 before staging")
+			} finally {
+				snapSource.close()
+				client.close()
+				if serverConn != null then try serverConn.close() catch { case _: Throwable => () }
+				try serverSocket.close() catch { case _: Throwable => () }
+			}
+		}
+	}
+
+	testWithSchedulingProvider("ClusterClient closes staged ByteSource on unmatched SubmitClientCommandReply") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-client-unmatched-") { leakGuard =>
+			val clientStagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => clientStagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val clientConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 512,
+				inboundStagingAllocator = trackAlloc
+			)
+			object ReplyStreamSdm extends Nio2ClusterBridgeCdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = String
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = ByteSource
+				override val sequencer: SchedulingDoer = schedulerDp.provide("reply-stream-seq")
+				override val bridgeConfig: ClusterBridgeConfig = clientConfig
+				override given participantIdSerializer: Serializer[ParticipantId] = strSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
+				override given clientCommandSerializer: Serializer[ClientCommand] = strSerializer
+				override given clientCommandDeserializer: Deserializer[ClientCommand] = strDeserializer
+				override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = summon[Serializer[ByteSource]]
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = summon[Deserializer[ByteSource]]
+				override def contactAddressOf(id: ParticipantId): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
+				override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
+			}
+
+			val serverSocket = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))
+			val serverAddress = serverSocket.getLocalAddress
+			val acceptFuture = serverSocket.accept()
+
+			val replyDisk = leakGuard.createTempFile("rbs-client-unmatched-reply-", ".bin")
+			Files.write(replyDisk, Array.fill[Byte](200)(11: Byte))
+			val replySource = new FileByteSource(replyDisk, size = 200L, deleteOnClose = true)
+			val client = new ClusterClient(ReplyStreamSdm)(serverAddress, clientConfig)
+			var serverConn: AsynchronousSocketChannel | Null = null
+			try {
+				val connectFuture = client.connect(5000L)
+				serverConn = acceptFuture.get(5, TimeUnit.SECONDS)
+				val rxCtx = new Receiver.Context {
+					override def myAddress: SocketAddress = serverAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.empty
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.empty)
+				}
+				val txCtx = new PipelinedTransmitter.Context {
+					override def myAddress: SocketAddress = serverAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.empty
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.empty)
+				}
+				val serverRx = new Receiver(serverConn, rxCtx)
+				val serverTx = new PipelinedTransmitter[ReplyStreamSdm.wireProtocol.ClusterWireMessage](serverConn, txCtx)
+
+				val handshakePromise = Promise[ReplyStreamSdm.wireProtocol.HandshakeRequest]()
+				serverRx.receive[ReplyStreamSdm.wireProtocol.HandshakeRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case m: ReplyStreamSdm.wireProtocol.HandshakeRequest => handshakePromise.trySuccess(m)
+					case f: Receiver.Fault => handshakePromise.tryFailure(new RuntimeException(s"Fault: $f"))
+				}(using ReplyStreamSdm.wireProtocol.handshakeRequestDeserializer)
+				assert(Await.result(handshakePromise.future, 5.seconds).isInstanceOf[ReplyStreamSdm.wireProtocol.ClientHandshake])
+
+				val ack = ReplyStreamSdm.wireProtocol.HandshakeAck("reply-sdm", ProtocolVersion.OF_THIS_PROJECT, clientConfig.localReceiverControlCapacity)
+				serverTx.transmit(ack, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using ReplyStreamSdm.wireProtocol.clusterWireMessageSerializer)
+				Await.result(connectFuture, 5.seconds)
+
+				val unmatchedReply = ReplyStreamSdm.wireProtocol.SubmitClientCommandReply(
+					CorrelationId(99.toShort),
+					ReplyStreamSdm.Processed(1L, replySource)
+				)
+				serverTx.transmit(unmatchedReply, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using ReplyStreamSdm.wireProtocol.clusterWireMessageSerializer)
+
+				val allocDeadline = System.currentTimeMillis() + 5000L
+				while clientStagedPaths.isEmpty && System.currentTimeMillis() < allocDeadline do Thread.sleep(10)
+				assertEquals(clientStagedPaths.size(), 1, "Expected 1 client-staged ByteSource from unmatched SubmitClientCommandReply")
+				assertEventuallyDeleted(clientStagedPaths.get(0))
+			} finally {
+				replySource.close()
+				client.close()
+				if serverConn != null then try serverConn.close() catch { case _: Throwable => () }
+				try serverSocket.close() catch { case _: Throwable => () }
+			}
+		}
+	}
+
+	testWithSchedulingProvider("Established ClientConnection rejects out-of-phase InstallSnapshot at byte 0 before allocating staging files") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-cc-dos-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val stagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => stagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val serverConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 512,
+				inboundStagingAllocator = trackAlloc
+			)
+			val server = new BinaryBridgeHarnessNode("server-node", schedulerDp, addressMap, serverConfig)
+			server.start()
+
+			val snapDisk = leakGuard.createTempFile("rbs-client-conn-dos-", ".bin")
+			Files.write(snapDisk, Array.fill[Byte](200)(12: Byte))
+			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
+			val clientChannel = AsynchronousSocketChannel.open()
+			try {
+				clientChannel.connect(server.bridge.localAddress).get(5, TimeUnit.SECONDS)
+				val txCtx = new PipelinedTransmitter.Context {
+					override def myAddress: SocketAddress = clientChannel.getLocalAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.some(server.bridge.localAddress)
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, Maybe.some(server.bridge.localAddress))
+				}
+				val rxCtx = new Receiver.Context {
+					override def myAddress: SocketAddress = clientChannel.getLocalAddress
+					override def oPeerAddress: Maybe[SocketAddress] = Maybe.some(server.bridge.localAddress)
+					override def channelId: ChannelId = new ChannelId(ChannelOrigin.INITIATED, Maybe.some(server.bridge.localAddress))
+				}
+				val transmitter = new PipelinedTransmitter[server.wireProtocol.ClusterWireMessage](clientChannel, txCtx)
+				val receiver = new Receiver(clientChannel, rxCtx)
+
+				val ackPromise = Promise[server.wireProtocol.HandshakeResponse]()
+				receiver.receive[server.wireProtocol.HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case m: server.wireProtocol.HandshakeResponse => ackPromise.trySuccess(m)
+					case f: Receiver.Fault => ackPromise.tryFailure(new RuntimeException(s"Handshake fault: $f"))
+				}(using server.wireProtocol.handshakeResponseDeserializer)
+				transmitter.transmit(
+					server.wireProtocol.ClientHandshake(serverConfig.supportedVersions),
+					ProtocolVersion.OF_THIS_PROJECT
+				) { _ => () }(using server.wireProtocol.clusterWireMessageSerializer)
+				assert(Await.result(ackPromise.future, 5.seconds).isInstanceOf[server.wireProtocol.HandshakeAck])
+
+				val serverClosePromise = Promise[Receiver.Fault]()
+				receiver.receive[server.wireProtocol.HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case f: Receiver.Fault => serverClosePromise.trySuccess(f)
+					case other => serverClosePromise.tryFailure(new AssertionError(s"Expected connection close fault, got $other"))
+				}(using server.wireProtocol.handshakeResponseDeserializer)
+
+				val bogusSnapshot = server.wireProtocol.InstallSnapshot(
+					correlationId = CorrelationId(1.toShort),
+					inquirerTerm = term(1),
+					snapshot = SnapshotData[String](1L, term(1), SoleElectorateChange[String](term(1), "req", term(1), Set("a"), Set("a")), 1L, snapSource),
+					batch = IArray.empty[Record],
+					leaderCommit = 1L,
+					termAtLeaderCommit = term(1)
+				)
+				transmitter.transmit(bogusSnapshot, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using server.wireProtocol.clusterWireMessageSerializer)
+
+				val fault = Await.result(serverClosePromise.future, 5.seconds)
+				assert(fault.isInstanceOf[Receiver.ChannelClosedByPeer] || fault.isInstanceOf[Receiver.ReceptionFailure], s"Expected server teardown, got $fault")
+				assertEquals(stagedPaths.size(), 0, "Established ClientConnection must reject out-of-phase InstallSnapshot at byte 0 before staging")
+			} finally {
+				snapSource.close()
+				try clientChannel.close() catch { case _: Throwable => () }
+				server.stop()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("Out-of-line InstallSnapshot adoption deletes batchSource skeleton immediately while snapshot and nested sources remain readable") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-adopt-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val stagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => stagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val leaderConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor,
+				stagedBatchInlineThreshold = RingLength(1)
+			)
+			val followerConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor,
+				stagedBatchInlineThreshold = RingLength(1),
+				inboundStagingAllocator = trackAlloc
+			)
+			val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, leaderConfig)
+			val follower = new BinaryBridgeHarnessNode("follower-node", schedulerDp, addressMap, followerConfig)
+			leader.start()
+			follower.start()
+
+			val snapDisk = leakGuard.createTempFile("rbs-adopt-snap-", ".bin")
+			val snapBytes = Array.fill[Byte](200)(5: Byte)
+			Files.write(snapDisk, snapBytes)
+			val cmdDisk = leakGuard.createTempFile("rbs-adopt-cmd-", ".bin")
+			val cmdBytes = Array.fill[Byte](200)(8: Byte)
+			Files.write(cmdDisk, cmdBytes)
+			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
+			val cmdSource = new FileByteSource(cmdDisk, size = 200L, deleteOnClose = true)
+			try {
+				val snap = SnapshotData[String](10L, term(1), SoleElectorateChange[String](term(1), "req", term(1), Set("leader-node"), Set("leader-node", "follower-node")), 9L, snapSource)
+				val batch = IArray[Record](CommandRecord(term(1), BinaryCommand("adopt-" + ("D" * 260), cmdSource)))
+				val snapResPromise = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".installSnapshot(term(1), snap, batch, 10L, term(1)).andThen(snapResPromise.success, snapResPromise.failure)
+				}
+				val res = Await.result(snapResPromise.future, 10.seconds)
+				assert(res.isInstanceOf[AppendResult_Accepted])
+				assertEquals(stagedPaths.size(), 3, "Expected snapshot, batch skeleton, and nested command staging files")
+				// Order of allocation during InstallSnapshot deserialization: 0 = stateMachineSnapshot, 1 = batchSource skeleton, 2 = nested command payload.
+				assertEventuallyDeleted(stagedPaths.get(1))
+				assert(Files.exists(stagedPaths.get(2)), "Adopted nested ByteSource must remain open and readable until follower consumes it")
+
+				val (_, receivedSnapBytes, receivedBatch) = follower.receivedSnapshots.get(0)
+				assertEquals(receivedSnapBytes.toSeq, snapBytes.toSeq)
+				val adoptedNested = receivedBatch.head.asInstanceOf[CommandRecord[BinaryCommand]].command.payload
+				drainAndVerifySource(adoptedNested, cmdBytes)
+				assertEventuallyDeleted(stagedPaths.get(0))
+				assertEventuallyDeleted(stagedPaths.get(2))
+			} finally {
+				snapSource.close()
+				cmdSource.close()
+				leader.stop()
+				follower.stop()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("ConsensusParticipant with discardClientCommand and Workspace ownership eagerly deletes staged FileByteSources on RedirectTo, partial-fusion duplicate skip, and quiesce") { schedulerDp =>
+		StagingDirectoryLeakGuard.withGuard("matrix-rbs-discard-") { leakGuard =>
+			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
+			val followerStagedPaths = new CopyOnWriteArrayList[Path]()
+			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
+			val trackAlloc: ByteSink.Allocator = expectedSize => {
+				val sink = baseAlloc.allocate(expectedSize)
+				sink match {
+					case fbs: FileByteSink => followerStagedPaths.add(fbs.path)
+					case _ => ()
+				}
+				sink
+			}
+			val transportConfig = ClusterBridgeConfig(
+				sizeOfBuffersInRing = 256,
+				maxRingLengthForTransmission = RingLength(16),
+				maxRingLengthForReception = RingLength(16),
+				recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor,
+				stagedBatchInlineThreshold = RingLength(1),
+				inboundStagingAllocator = trackAlloc
+			)
+
+			val discardedTags = new CopyOnWriteArrayList[String]()
+			val discardedCommandSources = new CopyOnWriteArrayList[ByteSource]()
+
+			class BinaryConsensusFollower(nodeId: String) extends ConsensusParticipantSdm with Nio2ClusterBridgeCdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = BinaryCommand
+				override def discardClientCommand(command: ClientCommand): Unit = {
+					sequencer.checkWithin()
+					discardedTags.add(command.tag)
+					discardedCommandSources.add(command.payload)
+					command.payload.close()
+				}
+				override type StateMachineResponse = String
+
+				override val sequencer: SchedulingDoer = schedulerDp.provide(s"discard-seq-$nodeId")
+				override val bridgeConfig: ClusterBridgeConfig = transportConfig
+
+				private val bsSerializer: Serializer[ByteSource] = summon
+				private val bsDeserializer: Deserializer[ByteSource] = summon
+				override given participantIdSerializer: Serializer[ParticipantId] = strSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
+				override given clientCommandSerializer: Serializer[ClientCommand] = (cmd: BinaryCommand, writer: Serializer.Writer) => {
+					strSerializer.serialize(cmd.tag, writer)
+					writer.write(cmd.payload)(using bsSerializer, ValueOrReferenceTest.whenReference)
+					writer.putBoolean(false)
+				}
+				override given clientCommandDeserializer: Deserializer[ClientCommand] = (reader: Deserializer.Reader) => {
+					val tag = strDeserializer.deserialize(reader)
+					val payload = reader.read[ByteSource](using bsDeserializer, ValueOrReferenceTest.whenReference)
+					reader.readBoolean()
+					BinaryCommand(tag, payload, None)
+				}
+				override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSerializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
+
+				override def contactAddressOf(id: ParticipantId): SocketAddress =
+					addressMap.getOrDefault(id, new InetSocketAddress("127.0.0.1", 0))
+				override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
+
+				val bridge: Nio2ClusterBridge = new Nio2ClusterBridge(nodeId)
+				override type WS = MemoryWorkspace
+
+				final class MemoryWorkspace extends Workspace {
+					var currentTerm: Term = PRE_INIT
+					var votedFor: Maybe[ParticipantId] = Maybe.empty
+					val logBuffer = new scala.collection.mutable.ArrayBuffer[Record]()
+					var _offset: RecordIndex = 1L
+					var maybeSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
+
+					/** Invokes [[discardClientCommand]] for each evicted [[CommandRecord]] whose command instance is not aliased in `retained`. */
+					private def discardEvictedCommands(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+						evicted.iterator.foreach {
+							case cr: CommandRecord[ClientCommand] @unchecked =>
+								val stillRetained = retained.exists {
+									case r: CommandRecord[ClientCommand] @unchecked => r.command eq cr.command
+									case _ => false
+								}
+								if !stillRetained then discardClientCommand(cr.command)
+							case _ => ()
+						}
+					}
+
+					override def getCurrentTerm: Term = currentTerm
+					override def setCurrentTerm(t: Term): Unit = currentTerm = t
+					override def getVotedFor: Maybe[ParticipantId] = votedFor
+					override def setVotedFor(v: Maybe[ParticipantId]): Unit = votedFor = v
+					override def logBufferOffset: RecordIndex = _offset
+					override def firstEmptyRecordIndex: RecordIndex = _offset + logBuffer.size
+					override def getRecordAt(index: RecordIndex): Record = logBuffer((index - _offset).toInt)
+					override def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record] =
+						IArray.from(logBuffer.slice((from - _offset).toInt, (until - _offset).toInt))
+					override def appendRecord(record: Record): Unit = logBuffer.addOne(record)
+					override def truncateSuffix(fromIndex: RecordIndex): Unit = {
+						val cut = (fromIndex - _offset).toInt
+						if cut < logBuffer.size then {
+							val retained = logBuffer.slice(0, cut)
+							val evicted = logBuffer.slice(cut, logBuffer.size)
+							logBuffer.takeInPlace(cut)
+							discardEvictedCommands(evicted, retained)
+						}
+					}
+					override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+						val oldRecords = logBuffer.toArray
+						logBuffer.clear()
+						logBuffer.addAll(tailRecords)
+						discardEvictedCommands(oldRecords, tailRecords)
+						maybeSnapshot.foreach { old =>
+							if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
+						}
+						maybeSnapshot = Maybe(snapshot)
+						_offset = snapshot.lastIncludedRecordIndex + 1L
+					}
+					override def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit = {
+						val newOffset = snapshot.lastIncludedRecordIndex + 1L
+						val dropCount = (newOffset - _offset).toInt
+						if dropCount > 0 then {
+							val actualDrop = dropCount.min(logBuffer.size)
+							val evicted = logBuffer.slice(0, actualDrop)
+							if dropCount >= logBuffer.size then logBuffer.clear()
+							else logBuffer.dropInPlace(dropCount)
+							_offset = newOffset
+							discardEvictedCommands(evicted, logBuffer)
+						}
+						maybeSnapshot.foreach { old =>
+							if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
+						}
+						maybeSnapshot = Maybe(snapshot)
+					}
+					override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = maybeSnapshot
+					override def release(): sequencer.Capture[Unit] = {
+						val remaining = logBuffer.toArray
+						logBuffer.clear()
+						discardEvictedCommands(remaining, Array.empty[Record])
+						maybeSnapshot.foreach(_.stateMachineSnapshot.close())
+						maybeSnapshot = Maybe.empty
+						sequencer.Capture_unit
+					}
+				}
+
+				val ws = new MemoryWorkspace
+
+				object memStorage extends Storage {
+					override def load: sequencer.Capture[WS] = sequencer.Keeper(ws)
+					override def save(workspace: WS): sequencer.Capture[Unit] = sequencer.Capture_unit
+				}
+
+				object machine extends StateMachine {
+					override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] =
+						sequencer.Keeper(s"ok-${command.tag}")
+					override def recoverIndexOfLastAppliedCommand: sequencer.Capture[RecordIndex] = sequencer.Keeper(0L)
+					override def takeSnapshot(): sequencer.Capture[SnapshotByteSource] =
+						sequencer.Keeper(new BufferByteSource(ByteBuffer.allocate(0)))
+					override def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit] =
+						sequencer.Capture_unit
+				}
+
+				val becameFollowerPromise = Promise[Unit]()
+				var participant: ConsensusParticipant = uninitialized
+				@volatile var stopped: Boolean = false
+
+				/** Boots [[participant]] and [[bridge]] on [[sequencer]], registers the bound socket address in `addressMap`, and awaits startup completion. */
+				def start(): Unit = {
+					val startedPromise = Promise[Unit]()
+					sequencer.run {
+						val listener = new DefaultNotificationListener {
+							override def onBecameFollower(previous: RoleOrdinal, term: Term, leaderId: ParticipantId): Unit =
+								becameFollowerPromise.trySuccess(())
+						}
+						participant = new ConsensusParticipant(
+							bridge,
+							memStorage,
+							machine,
+							Maybe(Set("leader-node", "follower-node")),
+							Seq(listener)
+						)
+						bridge.start()
+						addressMap.put(nodeId, bridge.localAddress)
+						startedPromise.trySuccess(())
+					}
+					Await.result(startedPromise.future, 5.seconds)
+				}
+
+				/** Disposes [[participant]] on [[sequencer]] (awaiting deferred workspace release) and closes [[bridge]] idempotently. */
+				def stop(): Unit = {
+					if !stopped then {
+						stopped = true
+						val done = Promise[Unit]()
+						sequencer.run {
+							if participant != null then participant.dispose().andThen(_ => done.trySuccess(()), done.tryFailure)
+							else done.trySuccess(())
+						}
+						Await.result(done.future, 10.seconds)
+						bridge.close()
+					}
+				}
+			}
+
+			val leader = new BinaryBridgeHarnessNode("leader-node", schedulerDp, addressMap, ClusterBridgeConfig(sizeOfBuffersInRing = 256, maxRingLengthForTransmission = RingLength(16), maxRingLengthForReception = RingLength(16), recordBatchEncodingSelector = _ => RecordBatchEncodingStrategy.StagedOnCodecExecutor, stagedBatchInlineThreshold = RingLength(1)))
+			val follower = new BinaryConsensusFollower("follower-node")
+			leader.start()
+			follower.start()
+
+			val f1Disk = leakGuard.createTempFile("rbs-disc-1-", ".bin")
+			val f1Bytes = Array.fill[Byte](200)(1: Byte)
+			Files.write(f1Disk, f1Bytes)
+			val f2Disk = leakGuard.createTempFile("rbs-disc-client-", ".bin")
+			Files.write(f2Disk, Array.fill[Byte](200)(2: Byte))
+			val f3Disk = leakGuard.createTempFile("rbs-disc-dup-", ".bin")
+			Files.write(f3Disk, Array.fill[Byte](200)(3: Byte))
+			val f4Disk = leakGuard.createTempFile("rbs-disc-new-", ".bin")
+			val f4Bytes = Array.fill[Byte](200)(4: Byte)
+			Files.write(f4Disk, f4Bytes)
+
+			val s1 = new FileByteSource(f1Disk, size = 200L, deleteOnClose = true)
+			val s2 = new FileByteSource(f2Disk, size = 200L, deleteOnClose = true)
+			val s3 = new FileByteSource(f3Disk, size = 200L, deleteOnClose = true)
+			val s4 = new FileByteSource(f4Disk, size = 200L, deleteOnClose = true)
+			val client = new ClusterClient(follower)(follower.bridge.localAddress)
+			try {
+				// 1. Append initial EC (idx 1) + cmd-1 (idx 2, staged file index 1 on follower after batchSource index 0)
+				val ec = SoleElectorateChange[String](term(1), "ec", term(1), Set("leader-node", "follower-node"), Set("leader-node", "follower-node"))
+				val append1 = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".appendRecords(
+						term(1), 0L, PRE_INIT,
+						IArray(ec, CommandRecord(term(1), BinaryCommand("cmd-1-" + ("A" * 260), s1))),
+						1L, term(1)
+					).andThen(append1.success, append1.failure)
+				}
+				assert(Await.result(append1.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+				Await.result(follower.becameFollowerPromise.future, 5.seconds)
+				assertEquals(followerStagedPaths.size(), 2)
+				assertEventuallyDeleted(followerStagedPaths.get(0)) // batchSource skeleton
+				val retainedCmd1Path = followerStagedPaths.get(1)
+				assert(Files.exists(retainedCmd1Path), "Adopted cmd-1 temp file must stay open in follower workspace")
+
+				// 2. Submit client command carrying FileByteSource to Follower -> RedirectTo + eager discard deletes follower staged file!
+				Await.result(client.connect(5000L), 5.seconds)
+				val clientReply = Await.result(client.sendCommand(BinaryCommand("client-rejected", s2)), 5.seconds)
+				assert(clientReply.isInstanceOf[follower.RedirectTo])
+				assertEquals(followerStagedPaths.size(), 3)
+				val rejectedClientPath = followerStagedPaths.get(2)
+				assertEventuallyDeleted(rejectedClientPath)
+				assert(discardedTags.contains("client-rejected"))
+				assert(Files.exists(retainedCmd1Path))
+
+				// 3. Send out-of-line AppendRecords with [dup(idx 2), new(idx 3)] -> dup discarded immediately, new stays open!
+				val append2 = Promise[AppendResult]()
+				leader.sequencer.run {
+					import leader.bridge.*
+					"follower-node".appendRecords(
+						term(1), 1L, term(1),
+						IArray(
+							CommandRecord(term(1), BinaryCommand("cmd-1-dup-" + ("B" * 260), s3)),
+							CommandRecord(term(1), BinaryCommand("cmd-2-new-" + ("C" * 260), s4))
+						),
+						1L, term(1)
+					).andThen(append2.success, append2.failure)
+				}
+				assert(Await.result(append2.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
+				assertEquals(followerStagedPaths.size(), 6)
+				assertEventuallyDeleted(followerStagedPaths.get(3)) // batchSource 2 skeleton
+				assertEventuallyDeleted(followerStagedPaths.get(4)) // skipped duplicate cmd-1-dup
+				val retainedCmd2Path = followerStagedPaths.get(5)
+				assert(Files.exists(retainedCmd2Path), "Adopted cmd-2-new temp file must remain open in workspace")
+				assertEquals(discardedTags.size(), 2)
+
+				// 4. Quiesce/dispose follower -> workspace release discards remaining cmd-1 and cmd-2-new, deleting their temp files!
+				follower.stop()
+				assertEventuallyDeleted(retainedCmd1Path)
+				assertEventuallyDeleted(retainedCmd2Path)
+				assertEquals(discardedTags.size(), 4)
+			} finally {
+				s1.close()
+				s2.close()
+				s3.close()
+				s4.close()
+				client.close()
+				leader.stop()
+				if !follower.stopped then follower.stop()
+			}
 		}
 	}
 }

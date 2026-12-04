@@ -103,6 +103,36 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 		}
 	}
 
+	test("Task: reconcile and reconcileGuarded transform both successes and failures") {
+		val generators = getGenerators
+		import generators.*
+
+		PropF.forAllF { (task: Task[Int], onSuccess: Int => String, onErrorLabel: String) =>
+			val transformer = new MonoTransformer[Int, String] {
+				override def mapSuccess(value: Int): String = onSuccess(value)
+
+				override def mapError(cause: Throwable): String = s"$onErrorLabel:${cause.getMessage}"
+			}
+			val expectedTask = task.reconcile.map(_.fold(transformer.mapError, transformer.mapSuccess))
+
+			val emptyMaybeTransformer = new MonoTransformer[Int, Maybe[Int]] {
+				override def mapSuccess(value: Int): Maybe[Int] = Maybe.empty
+
+				override def mapError(cause: Throwable): Maybe[Int] = Maybe.empty
+			}
+			val expectedEmptyTask: Task[Maybe[Int]] = Task_ready(Maybe.empty)
+
+			for {
+				_ <- checkEquality(doer)(task.reconcile(transformer), expectedTask)
+				_ <- checkEquality(doer)(task.reconcileGuarded(transformer), expectedTask)
+				_ <- checkEquality(doer)(task.guarded.reconcile(transformer), expectedTask)
+				_ <- checkEquality(doer)(task.reconcile(emptyMaybeTransformer), expectedEmptyTask)
+				_ <- checkEquality(doer)(task.reconcileGuarded(emptyMaybeTransformer), expectedEmptyTask)
+				_ <- checkEquality(doer)(task.guarded.reconcile(emptyMaybeTransformer), expectedEmptyTask)
+			} yield ()
+		}
+	}
+
 	test("Task: any pair of task can be combined") {
 		val generators = getGenerators
 		import generators.*
@@ -210,6 +240,13 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 				_ <- check("flatMap", sTask.flatMap(f1))
 				_ <- check("flatMapGuarded", sTask.flatMapGuarded(f1), true)
 
+				_ <- check("reconcile1", sTask.reconcile(new T))
+				_ <- check("reconcile2", fTask.reconcile(new T))
+				_ <- check("reconcileGuarded1", sTask.reconcileGuarded(new T), true)
+				_ <- check("reconcileGuarded2", fTask.reconcileGuarded(new T), true)
+				_ <- check("guarded.reconcile1", sTask.guarded.reconcile(new T), true)
+				_ <- check("guarded.reconcile2", fTask.guarded.reconcile(new T), true)
+
 				_ <- check("transform1", sTask.transform(new T))
 				_ <- check("transform2", fTask.transform(new T))
 				_ <- check("guarded.transform3", sTask.guarded.transform(new T), true)
@@ -253,6 +290,12 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 			val randomBool = (randomInt % 2) == 0
 			val randomTryInt = if randomBool then Success(randomInt) else Failure(thrownExceptionParam)
 
+			val nonThrowingReconciler = new MonoTransformer[Int, Int] {
+				override def mapSuccess(value: Int): Int = value
+
+				override def mapError(cause: Throwable): Int = randomInt
+			}
+
 			for {
 				_ <- check("ready", Task_ready(randomInt))
 				_ <- check("fail", Task_fail(thrownExceptionParam))
@@ -272,6 +315,10 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 
 				_ <- check("flatMap", t1.flatMap(_ => t2))
 				_ <- check("flatMapGuarded", t1.flatMapGuarded(_ => t2))
+
+				_ <- check("reconcile", t1.reconcile(nonThrowingReconciler))
+				_ <- check("reconcileGuarded", t1.reconcileGuarded(nonThrowingReconciler))
+				_ <- check("guarded.reconcile", t1.guarded.reconcile(nonThrowingReconciler))
 
 				_ <- check("transform", t1.transform(new T))
 				_ <- check("guarded.transform", t1.guarded.transform(new T))
@@ -393,6 +440,28 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 					spy.run();
 					Keeper(integerValue + 1)
 				}))
+				_ <- checkOperation("successfulCapture.reconcile")(spy => successCapture.reconcile(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
+				_ <- checkOperation("successfulCapture.reconcileGuarded")(spy => successCapture.reconcileGuarded(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
 				_ <- checkOperation("successfulCapture.transform")(spy => successCapture.transform(new MonoTransformer[Int, scala.util.Try[Int]] {
 					def mapSuccess(a: Int): Try[Int] = {
 						spy.run();
@@ -429,9 +498,53 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 					spy.run();
 					Keeper(integerValue + 1)
 				}))
+				_ <- checkOperation("successfulCapture.guarded.reconcile")(spy => successCapture.guarded.reconcile(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
 
 				// Operations on failing Capture
 				_ <- checkOperation("failingCapture.andThen")(spy => failureCapture.andThen(successValue => spy.run(), failureCause => spy.run()))
+				_ <- checkOperation("failingCapture.reconcile")(spy => failureCapture.reconcile(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
+				_ <- checkOperation("failingCapture.reconcileGuarded")(spy => failureCapture.reconcileGuarded(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
+				_ <- checkOperation("failingCapture.guarded.reconcile")(spy => failureCapture.guarded.reconcile(new MonoTransformer[Int, Int] {
+					override def mapSuccess(a: Int): Int = {
+						spy.run()
+						a + 1
+					}
+
+					override def mapError(e: Throwable): Int = {
+						spy.run()
+						successfulInteger
+					}
+				}))
 				_ <- checkOperation("failingCapture.transform")(spy => failureCapture.transform(new MonoTransformer[Int, scala.util.Try[Int]] {
 					def mapSuccess(a: Int): Try[Int] = {
 						spy.run();
@@ -474,6 +587,242 @@ trait MonoTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 				}
 			} yield ()
 		}
+	}
+
+	test("Capture: reconcile and reconcileGuarded transform successes, failures, and guarded exceptions") {
+		val generators = getGenerators
+		import generators.*
+
+		PropF.forAllF(
+			for {
+				expectedInt <- smallIntGen
+				sourceOutcome <- genTryFrom(expectedInt, "sourceCaptureOutcome")
+				sourceCapture <- genCaptureFrom(sourceOutcome)
+			} yield (expectedInt, sourceOutcome, sourceCapture)
+		) { case (expectedInt, sourceOutcome, sourceCapture) =>
+			val nonFatalException = new RuntimeException(s"reconcile failure: $expectedInt")
+
+			val transformer = new MonoTransformer[Int, String] {
+				override def mapSuccess(value: Int): String = s"ok:$value"
+
+				override def mapError(cause: Throwable): String = s"err:${cause.getMessage}"
+			}
+			val expectedString = sourceOutcome.fold(transformer.mapError, transformer.mapSuccess)
+
+			val emptyMaybeTransformer = new MonoTransformer[Int, Maybe[Int]] {
+				override def mapSuccess(value: Int): Maybe[Int] = Maybe.empty
+
+				override def mapError(cause: Throwable): Maybe[Int] = Maybe.empty
+			}
+
+			val throwingTransformer = new MonoTransformer[Int, String] {
+				override def mapSuccess(value: Int): String = throw nonFatalException
+
+				override def mapError(cause: Throwable): String = throw nonFatalException
+			}
+
+			def verifyCaptureOutcome[Result](
+				operationName: String,
+				expectedOutcome: Try[Result],
+				afterSubscribe: () => Unit = () => ()
+			)(buildCapture: => Capture[Result]): Future[Unit] = {
+				val promise = Promise[Unit]()
+				given Promise[Unit] = promise
+
+				doer.run {
+					val capture = buildCapture
+					capture.subscribeSync(new MonoObserver[Result] {
+						override def onSuccess(result: Result): Unit = expectedOutcome match {
+							case Success(expectedValue) if java.util.Objects.equals(result, expectedValue) => promise.trySuccess(())
+							case _ => break(s"$operationName: expected $expectedOutcome, got Success($result)")
+						}
+
+						override def onError(cause: Throwable): Unit = expectedOutcome match {
+							case Failure(expectedCause) if cause ==== expectedCause => promise.trySuccess(())
+							case _ => break(s"$operationName: expected $expectedOutcome, got Failure($cause)")
+						}
+					})
+					afterSubscribe()
+				}
+				promise.future
+			}
+
+			for {
+				_ <- verifyCaptureOutcome("sourceCapture.reconcile", Success(expectedString))(sourceCapture.reconcile(transformer))
+				_ <- verifyCaptureOutcome("sourceCapture.reconcileGuarded", Success(expectedString))(sourceCapture.reconcileGuarded(transformer))
+				_ <- verifyCaptureOutcome("sourceCapture.guarded.reconcile", Success(expectedString))(sourceCapture.guarded.reconcile(transformer))
+
+				_ <- verifyCaptureOutcome("sourceCapture.reconcile(empty)", Success(Maybe.empty: Maybe[Int]))(sourceCapture.reconcile(emptyMaybeTransformer))
+				_ <- verifyCaptureOutcome("sourceCapture.reconcileGuarded(empty)", Success(Maybe.empty: Maybe[Int]))(sourceCapture.reconcileGuarded(emptyMaybeTransformer))
+				_ <- verifyCaptureOutcome("sourceCapture.guarded.reconcile(empty)", Success(Maybe.empty: Maybe[Int]))(sourceCapture.guarded.reconcile(emptyMaybeTransformer))
+
+				_ <- verifyCaptureOutcome("Keeper.reconcile", Success(transformer.mapSuccess(expectedInt))) {
+					val keeperReconciled: Keeper[String] = Keeper(expectedInt).reconcile(transformer)
+					keeperReconciled
+				}
+				_ <- verifyCaptureOutcome("Failed.reconcile", Success(transformer.mapError(nonFatalException))) {
+					val failedReconciled: Keeper[String] = Failed(nonFatalException).reconcile(transformer)
+					failedReconciled
+				}
+
+				_ <- verifyCaptureOutcome("Keeper.reconcileGuarded(throws)", Failure(nonFatalException))(Keeper(expectedInt).reconcileGuarded(throwingTransformer))
+				_ <- verifyCaptureOutcome("Keeper.guarded.reconcile(throws)", Failure(nonFatalException))(Keeper(expectedInt).guarded.reconcile(throwingTransformer))
+				_ <- verifyCaptureOutcome("Failed.reconcileGuarded(throws)", Failure(nonFatalException))(Failed(nonFatalException).reconcileGuarded(throwingTransformer))
+				_ <- verifyCaptureOutcome("Failed.guarded.reconcile(throws)", Failure(nonFatalException))(Failed(nonFatalException).guarded.reconcile(throwingTransformer))
+
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(throws, captureSync)", Failure(nonFatalException), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.reconcileGuarded(throwingTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(throws, captureSync)", Failure(nonFatalException), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.guarded.reconcile(throwingTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(throws, trapSync)", Failure(nonFatalException), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.reconcileGuarded(throwingTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(throws, trapSync)", Failure(nonFatalException), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.guarded.reconcile(throwingTransformer)
+					)
+				}
+
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcile(captureSync)", Success(transformer.mapSuccess(expectedInt)), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.reconcile(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(captureSync)", Success(transformer.mapSuccess(expectedInt)), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.reconcileGuarded(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(captureSync)", Success(transformer.mapSuccess(expectedInt)), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.guarded.reconcile(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcile(trapSync)", Success(transformer.mapError(nonFatalException)), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.reconcile(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(trapSync)", Success(transformer.mapError(nonFatalException)), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.reconcileGuarded(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(trapSync)", Success(transformer.mapError(nonFatalException)), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.guarded.reconcile(transformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcile(empty, captureSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.reconcile(emptyMaybeTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(empty, captureSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.reconcileGuarded(emptyMaybeTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(empty, captureSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.captureSync(expectedInt))(
+						pendingCaptor.guarded.reconcile(emptyMaybeTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcile(empty, trapSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.reconcile(emptyMaybeTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.reconcileGuarded(empty, trapSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.reconcileGuarded(emptyMaybeTransformer)
+					)
+				}
+				_ <- {
+					val pendingCaptor = Captor[Int]()
+					verifyCaptureOutcome("pendingCaptor.guarded.reconcile(empty, trapSync)", Success(Maybe.empty: Maybe[Int]), () => pendingCaptor.trapSync(nonFatalException))(
+						pendingCaptor.guarded.reconcile(emptyMaybeTransformer)
+					)
+				}
+			} yield ()
+		}
+	}
+
+	test("Mono: reconcileGuarded does not reroute MonoObserver.onSuccess exceptions to onError") {
+		val generators = getGenerators
+		import generators.*
+
+		val upstreamFailure = new RuntimeException("upstream failure")
+		val observerException = new RuntimeException("observer onSuccess exception")
+		val transformer = new MonoTransformer[Int, Int] {
+			override def mapSuccess(value: Int): Int = value
+
+			override def mapError(cause: Throwable): Int = -1
+		}
+
+		def checkObserverExceptionNotRerouted(operationName: String)(triggerAction: MonoObserver[Int] => Unit): Future[Unit] = {
+			val promise = Promise[Unit]()
+			given Promise[Unit] = promise
+
+			observingUnhandledExceptionsDo { () =>
+				val observer = new MonoObserver[Int] {
+					override def onSuccess(value: Int): Unit = throw observerException
+
+					override def onError(cause: Throwable): Unit = break(s"$operationName: MonoObserver.onError was invoked with $cause after onSuccess threw $observerException")
+				}
+				triggerAction(observer)
+				breakAfterWaiting(999, s"$operationName: observer exception was not reported to onUnhandledException within 999 milliseconds")
+			} { (reportingDoer, uncaught) =>
+				if (reportingDoer eq doer) && (uncaught eq observerException) then promise.trySuccess(())
+				else break(s"$operationName: unexpected unhandled exception $uncaught on $reportingDoer")
+			}
+		}
+
+		for {
+			_ <- checkObserverExceptionNotRerouted("Task_ready.reconcileGuarded") { observer =>
+				Task_ready(1).reconcileGuarded(transformer).trigger(false)(observer)
+			}
+			_ <- checkObserverExceptionNotRerouted("Task_fail.reconcileGuarded") { observer =>
+				Task_fail(upstreamFailure).reconcileGuarded(transformer).trigger(false)(observer)
+			}
+			_ <- checkObserverExceptionNotRerouted("pendingCaptor.reconcileGuarded(captureSync)") { observer =>
+				doer.run {
+					val pendingCaptor = Captor[Int]()
+					pendingCaptor.reconcileGuarded(transformer).subscribeSync(observer)
+					pendingCaptor.captureSync(1)
+				}
+			}
+			_ <- checkObserverExceptionNotRerouted("pendingCaptor.reconcileGuarded(trapSync)") { observer =>
+				doer.run {
+					val pendingCaptor = Captor[Int]()
+					pendingCaptor.reconcileGuarded(transformer).subscribeSync(observer)
+					pendingCaptor.trapSync(upstreamFailure)
+				}
+			}
+		} yield ()
 	}
 
 	test("Captor: `Captor.seize(v)` should trigger a single execution, passing `v`, of each subscribed consumers it has wired.") {

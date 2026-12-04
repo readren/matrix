@@ -35,6 +35,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 		override type ParticipantId = String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 	}
 
@@ -189,9 +190,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 					)
 
 					val recvPromise = Promise[ClusterWireMessage]()
-					receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-						case m: ClusterWireMessage => recvPromise.success(m)
-						case f: Receiver.Fault => recvPromise.failure(new RuntimeException(s"Receiver fault: $f"))
+					receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+						outcome match {
+							case m: ClusterWireMessage => recvPromise.success(m)
+							case f: Receiver.Fault => recvPromise.failure(new RuntimeException(s"Receiver fault: $f"))
+						}
 					}
 					transmitter.transmit(snapMsg, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(_ => ())
 
@@ -265,9 +268,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			while combined.hasRemaining do clientChannel.write(combined).get(5, TimeUnit.SECONDS)
 
 			val p1 = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => p1.success(m)
-				case f: Receiver.Fault => p1.failure(new RuntimeException(s"Fault on msg 1: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => p1.success(m)
+					case f: Receiver.Fault => p1.failure(new RuntimeException(s"Fault on msg 1: $f"))
+				}
 			}
 			val msg1 = Await.result(p1.future, 5.seconds)
 			assert(msg1.isInstanceOf[InstallSnapshot])
@@ -313,18 +318,22 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 				val p1 = Promise[ClusterWireMessage]()
 				val p2 = Promise[ClusterWireMessage]()
 
-				receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-					case m: ClusterWireMessage => p1.success(m)
-					case f: Receiver.Fault => p1.failure(new RuntimeException(s"Fault 1: $f"))
+				receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+					outcome match {
+						case m: ClusterWireMessage => p1.success(m)
+						case f: Receiver.Fault => p1.failure(new RuntimeException(s"Fault 1: $f"))
+					}
 				}
 				transmitter.transmit(snap1, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS) { _ =>
 					transmitter.transmit(snap2, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(_ => ())
 				}
 
 				val r1 = Await.result(p1.future, 5.seconds).asInstanceOf[InstallSnapshot]
-				receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-					case m: ClusterWireMessage => p2.success(m)
-					case f: Receiver.Fault => p2.failure(new RuntimeException(s"Fault 2: $f"))
+				receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+					outcome match {
+						case m: ClusterWireMessage => p2.success(m)
+						case f: Receiver.Fault => p2.failure(new RuntimeException(s"Fault 2: $f"))
+					}
 				}
 				val r2 = Await.result(p2.future, 5.seconds).asInstanceOf[InstallSnapshot]
 
@@ -455,9 +464,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			while combined.hasRemaining do clientChannel.write(combined).get(5, TimeUnit.SECONDS)
 
 			val p = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => p.success(m)
-				case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => p.success(m)
+					case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+				}
 			}
 
 			val result = intercept[RuntimeException] {
@@ -499,9 +510,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			while combined.hasRemaining do clientChannel.write(combined).get(5, TimeUnit.SECONDS)
 
 			val p = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => p.success(m)
-				case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => p.success(m)
+					case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+				}
 			}
 
 			val result = intercept[RuntimeException] {
@@ -528,9 +541,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			)
 
 			val p = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => p.success(m)
-				case f: Receiver.Fault => p.failure(new RuntimeException(s"Receiver fault: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => p.success(m)
+					case f: Receiver.Fault => p.failure(new RuntimeException(s"Receiver fault: $f"))
+				}
 			}
 			transmitter.transmit(snapMsg, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(_ => ())
 
@@ -577,9 +592,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			val followUpMsg: ClusterWireMessage = PermitQuiescence(CorrelationId(2.toShort), 77L)
 
 			val recvPromise = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => recvPromise.success(m)
-				case f: Receiver.Fault => recvPromise.failure(new RuntimeException(s"Fault: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => recvPromise.success(m)
+					case f: Receiver.Fault => recvPromise.failure(new RuntimeException(s"Fault: $f"))
+				}
 			}
 
 			val transmitPromise1 = Promise[PipelinedTransmitter.Report]()
@@ -649,9 +666,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			while combined.hasRemaining do clientChannel.write(combined).get(5, TimeUnit.SECONDS)
 
 			val p = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage => p.success(m)
-				case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage => p.success(m)
+					case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+				}
 			}
 
 			val received = Await.result(p.future, 3.seconds)
@@ -699,14 +718,16 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			val recv1 = Promise[ClusterWireMessage]()
 			val recv2 = Promise[ClusterWireMessage]()
 
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: ClusterWireMessage =>
-					recv1.success(m)
-					receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-						case m2: ClusterWireMessage => recv2.success(m2)
-						case f2: Receiver.Fault => recv2.failure(new RuntimeException(s"Fault2: $f2"))
-					}
-				case f: Receiver.Fault => recv1.failure(new RuntimeException(s"Fault1: $f"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: ClusterWireMessage =>
+						recv1.success(m)
+						receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
+							case m2: ClusterWireMessage => recv2.success(m2)
+							case f2: Receiver.Fault => recv2.failure(new RuntimeException(s"Fault2: $f2"))
+						}
+					case f: Receiver.Fault => recv1.failure(new RuntimeException(s"Fault1: $f"))
+				}
 			}
 
 			transmitter.transmit(streamingMsg, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(r => report1.success(r))
@@ -795,9 +816,11 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 			)
 
 			val p = Promise[CompositeStreamMessage]()
-			receiver.receive[CompositeStreamMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) {
-				case m: CompositeStreamMessage => p.success(m)
-				case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+			receiver.receiveWithResources[CompositeStreamMessage](ProtocolVersion(1), 5L, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case m: CompositeStreamMessage => p.success(m)
+					case f: Receiver.Fault => p.failure(new RuntimeException(s"Fault: $f"))
+				}
 			}(using deser)
 
 			transmitter.transmit(msg, ProtocolVersion(1), timeout = 5L, timeUnit = TimeUnit.SECONDS)(_ => ())(using ser)

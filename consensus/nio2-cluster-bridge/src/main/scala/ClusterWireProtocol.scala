@@ -118,20 +118,27 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val cwt: S)(using
 	sealed trait ClusterWireMessage
 
 	sealed trait HandshakeMessage extends ClusterWireMessage
+	/** Inbound handshake request frames accepted during initial connection establishment ([[PeerHandshake]] and [[ClientHandshake]]). */
+	sealed trait HandshakeRequest extends HandshakeMessage
+	/** Handshake response frames returned by the accepting participant ([[HandshakeAck]] and [[HandshakeReject]]). */
+	sealed trait HandshakeResponse extends HandshakeMessage
 	final case class PeerHandshake(
 		senderId: P,
 		supportedVersions: Set[ProtocolVersion],
 		maxInboundControlPackageBytes: Int
-	) extends HandshakeMessage
-	final case class ClientHandshake(supportedVersions: Set[ProtocolVersion]) extends HandshakeMessage
+	) extends HandshakeRequest
+	final case class ClientHandshake(supportedVersions: Set[ProtocolVersion]) extends HandshakeRequest
 	final case class HandshakeAck(
 		responderId: P,
 		agreedVersion: ProtocolVersion,
 		maxInboundControlPackageBytes: Int
-	) extends HandshakeMessage
-	final case class HandshakeReject(reason: String) extends HandshakeMessage
+	) extends HandshakeResponse
+	final case class HandshakeReject(reason: String) extends HandshakeResponse
 
-	sealed trait ConsensusRpcRequest extends ClusterWireMessage {
+	/** Steady-state frames exchanged over an established peer session ([[ConsensusRpcRequest]] and [[ConsensusRpcResponse]]). */
+	sealed trait PeerSessionMessage extends ClusterWireMessage
+
+	sealed trait ConsensusRpcRequest extends PeerSessionMessage {
 		val correlationId: CorrelationId
 	}
 	final case class HowAreYou(correlationId: CorrelationId, inquirerInfo: StateInfo) extends ConsensusRpcRequest
@@ -186,7 +193,7 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val cwt: S)(using
 
 	final case class PermitQuiescence(correlationId: CorrelationId, indexOfGrantedSec: RecordIndex) extends ConsensusRpcRequest
 
-	sealed trait ConsensusRpcResponse extends ClusterWireMessage {
+	sealed trait ConsensusRpcResponse extends PeerSessionMessage {
 		val correlationId: CorrelationId
 	}
 	final case class HowAreYouReply(correlationId: CorrelationId, stateInfo: StateInfo) extends ConsensusRpcResponse
@@ -237,4 +244,20 @@ class ClusterWireProtocol[S <: ConsensusWireTypesCdm](val cwt: S)(using
 	given clusterWireMessageSerializer: Serializer[ClusterWireMessage] = Serializer.derive[ClusterWireMessage](FLAT)
 
 	given clusterWireMessageDeserializer: Deserializer[ClusterWireMessage] = Deserializer.derive[ClusterWireMessage](FLAT)
+
+	// Declared as plain `val`s (not `given`s) so `Deserializer.derive[ClusterWireMessage]` flattens their variants instead of treating sub-traits as leaf codecs.
+	/** Phase-specific deserializer accepting only inbound handshake request frames ([[PeerHandshake]] and [[ClientHandshake]]). */
+	val handshakeRequestDeserializer: Deserializer[HandshakeRequest] = Deserializer.derive[HandshakeRequest](FLAT)
+
+	/** Phase-specific deserializer accepting only handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
+	val handshakeResponseDeserializer: Deserializer[HandshakeResponse] = Deserializer.derive[HandshakeResponse](FLAT)
+
+	/** Phase-specific deserializer accepting only established peer-session frames ([[ConsensusRpcRequest]] and [[ConsensusRpcResponse]]). */
+	val peerSessionMessageDeserializer: Deserializer[PeerSessionMessage] = Deserializer.derive[PeerSessionMessage](FLAT)
+
+	/** Phase-specific deserializer accepting only inbound client RPC request frames ([[SubmitClientCommand]] and [[SubmitElectorateChange]]). */
+	val clientRpcRequestDeserializer: Deserializer[ClientRpcRequest] = Deserializer.derive[ClientRpcRequest](FLAT)
+
+	/** Phase-specific deserializer accepting only client RPC response frames ([[SubmitClientCommandReply]] and [[SubmitElectorateChangeReply]]). */
+	val clientRpcResponseDeserializer: Deserializer[ClientRpcResponse] = Deserializer.derive[ClientRpcResponse](FLAT)
 }

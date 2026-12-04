@@ -111,6 +111,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 		override type ClientId = String
 		override type ClientCommand = BinaryPayloadCommand
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 
 		override val sequencer: SchedulingDoer = customSequencer.getOrElse(schedulerDp.provide(s"iso-seq-$nodeId"))
@@ -1131,6 +1132,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("watchdog-read-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1246,6 +1248,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("write-stall-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1578,6 +1581,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("coarse-fast-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1666,6 +1670,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("coarse-dual-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1764,6 +1769,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = provider.provide("survival-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1848,6 +1854,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("reentrant-fault-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer
@@ -1942,6 +1949,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override val participantIdComparator: Comparator[String] = Ordering.String
 			override type ClientId = String
 			override type ClientCommand = BinaryPayloadCommand
+			override def discardClientCommand(command: ClientCommand): Unit = ()
 			override type StateMachineResponse = String
 			override val sequencer: SchedulingDoer = schedulerDp.provide("reentrant-connect-codec")
 			override given participantIdSerializer: Serializer[String] = strSerializer

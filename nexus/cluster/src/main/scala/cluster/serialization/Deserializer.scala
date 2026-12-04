@@ -10,7 +10,7 @@ object Deserializer {
 
 
 
-	class DeserializationException(val position: Int, explanation: String = null, cause: Throwable = null) extends RuntimeException(explanation, cause) {
+	open class DeserializationException(val position: Int, explanation: String = null, cause: Throwable = null) extends RuntimeException(explanation, cause) {
 		def this(position: Int, cause: Throwable) = this(position, null, cause)
 	}
 

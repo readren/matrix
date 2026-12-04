@@ -43,7 +43,8 @@ trait ByteSource extends AutoCloseable {
 	def transferTo(target: WritableByteChannel): Long
 
 	/** Releases any underlying system resources associated with this byte source.\
-	 * The default implementation is a no-op; implementations managing temporary files or native allocations override this to perform non-blocking or offloaded cleanup without blocking callers such as a consensus sequencer. */
+	 * Implementations MUST be strictly idempotent (repeated invocations are safe no-ops), thread-safe (safe to invoke concurrently or from arbitrary threads), and non-blocking (offloading filesystem unlinks or blocking teardown onto an off-sequencer executor so callers such as a consensus sequencer or NIO.2 socket threads never block).\
+	 * The default implementation is a no-op; implementations managing temporary files or native allocations override this accordingly. */
 	override def close(): Unit = ()
 }
 

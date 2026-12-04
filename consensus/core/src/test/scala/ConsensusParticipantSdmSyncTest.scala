@@ -841,6 +841,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 
 			// Final invariant verification
 			env.oracle.checkLogMatching()
+			env.runAllNodesUntilIdle()
+			env.oracle.checkNoResourceLeaks()
 			scribe.trace(s"$testCompletionHeader passed successfully (noise requests: ${ElectorateNoise.noiseElectorateChangesCount})")
 			ElectorateNoise.noiseElectorateChangesCount
 		} catch {

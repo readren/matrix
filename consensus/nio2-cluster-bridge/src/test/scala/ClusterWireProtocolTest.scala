@@ -27,6 +27,7 @@ object ClusterWireProtocolTest {
 		override type ParticipantId = String
 		override type ClientId = String
 		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
 		override type StateMachineResponse = String
 	}
 
@@ -431,6 +432,69 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 		}
 	}
 
+	test("Phase-specific deserializers preserve wire format via contravariance and reject out-of-phase discriminators") {
+		def encodeWithFullSerializer(msg: ClusterWireMessage): Array[Byte] = {
+			val buffer = ByteBuffer.allocate(512)
+			val (writer, _) = createWriterAndReader(buffer)
+			wireProtocol.clusterWireMessageSerializer.serialize(msg, writer)
+			buffer.flip()
+			val bytes = new Array[Byte](buffer.remaining())
+			buffer.get(bytes)
+			bytes
+		}
+
+		def decodeWith[M](bytes: Array[Byte], deserializer: Deserializer[M]): M = {
+			val buffer = ByteBuffer.wrap(bytes)
+			val (_, reader) = createWriterAndReader(buffer)
+			deserializer.deserialize(reader)
+		}
+
+		val peerHandshake = PeerHandshake("node-1", Set(ProtocolVersion(1)), 4096)
+		val clientHandshake = ClientHandshake(Set(ProtocolVersion(1)))
+		val handshakeAck = HandshakeAck("node-2", ProtocolVersion(1), 4096)
+		val handshakeReject = HandshakeReject("unsupported")
+		val howAreYou = HowAreYou(CorrelationId(1.toShort), StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
+		val howAreYouReply = HowAreYouReply(CorrelationId(1.toShort), StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
+		val submitCommand = SubmitClientCommand(CorrelationId(2.toShort), "cmd", FIRST_ATTEMPT)
+		val submitReply = SubmitClientCommandReply(CorrelationId(2.toShort), TestSdm.Processed(1L, "ok"))
+
+		assertEquals(decodeWith(encodeWithFullSerializer(peerHandshake), wireProtocol.handshakeRequestDeserializer), peerHandshake)
+		assertEquals(decodeWith(encodeWithFullSerializer(clientHandshake), wireProtocol.handshakeRequestDeserializer), clientHandshake)
+		assertEquals(decodeWith(encodeWithFullSerializer(handshakeAck), wireProtocol.handshakeResponseDeserializer), handshakeAck)
+		assertEquals(decodeWith(encodeWithFullSerializer(handshakeReject), wireProtocol.handshakeResponseDeserializer), handshakeReject)
+		assertEquals(decodeWith(encodeWithFullSerializer(howAreYou), wireProtocol.peerSessionMessageDeserializer), howAreYou)
+		assertEquals(decodeWith(encodeWithFullSerializer(howAreYouReply), wireProtocol.peerSessionMessageDeserializer), howAreYouReply)
+		assertEquals(decodeWith(encodeWithFullSerializer(submitCommand), wireProtocol.clientRpcRequestDeserializer), submitCommand)
+		assertEquals(decodeWith(encodeWithFullSerializer(submitReply), wireProtocol.clientRpcResponseDeserializer), submitReply)
+
+		val peerHandshakeBytes = encodeWithFullSerializer(peerHandshake)
+		val howAreYouBytes = encodeWithFullSerializer(howAreYou)
+		val submitCommandBytes = encodeWithFullSerializer(submitCommand)
+		val submitReplyBytes = encodeWithFullSerializer(submitReply)
+
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(howAreYouBytes, wireProtocol.handshakeRequestDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(submitCommandBytes, wireProtocol.handshakeResponseDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(peerHandshakeBytes, wireProtocol.peerSessionMessageDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(submitCommandBytes, wireProtocol.peerSessionMessageDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(howAreYouBytes, wireProtocol.clientRpcRequestDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(submitReplyBytes, wireProtocol.clientRpcRequestDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(howAreYouBytes, wireProtocol.clientRpcResponseDeserializer)
+		}
+	}
+
 	//// 7. Physical Network Pipeline Tests via PipelinedTransmitter & Receiver ////
 
 	test("Round-trip framing through PipelinedTransmitter and Receiver over NIO2 TCP socket loopback") {
@@ -460,9 +524,11 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 		def transmitAndReceive(frame: ClusterWireMessage): ClusterWireMessage = {
 			val promise = Promise[ClusterWireMessage]()
-			receiver.receive[ClusterWireMessage](ProtocolVersion(1), 5, TimeUnit.SECONDS) {
-				case received: ClusterWireMessage => promise.success(received)
-				case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Receiver fault: $fault"))
+			receiver.receiveWithResources[ClusterWireMessage](ProtocolVersion(1), 5, TimeUnit.SECONDS) { (outcome, _) =>
+				outcome match {
+					case received: ClusterWireMessage => promise.success(received)
+					case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Receiver fault: $fault"))
+				}
 			}
 			transmitter.transmit(frame, ProtocolVersion(1), timeout = 5, timeUnit = TimeUnit.SECONDS) {
 				case PipelinedTransmitter.Delivered => ()

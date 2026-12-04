@@ -49,6 +49,43 @@ trait DoerTaskOpsPart { thisDoer: Doer & DoerCorePart =>
 	}
 
 	/** $suppressSyntheticCompanionObject */
+	private inline def Task_ReconcileTransform(trap: Nothing): Any = trap
+
+	final class Task_ReconcileTransform[+A, +B](upChainMono: Mono[A], transformer: MonoTransformer[A, B], isGuarded: Boolean) extends AbstractTask[B] {
+		override def subscribeSync(downChainObserver: MonoObserver[B]): Subscription = {
+			upChainMono.subscribeSync(new MonoObserver[A] {
+				override def onSuccess(a: A): Unit = {
+					if isGuarded then {
+						var succeeded = true
+						val b = try transformer.mapSuccess(a) catch {
+							case NonFatal(e) =>
+								succeeded = false
+								downChainObserver.onError(e)
+								null.asInstanceOf[B]
+						}
+						if succeeded then downChainObserver.onSuccess(b)
+					} else downChainObserver.onSuccess(transformer.mapSuccess(a))
+				}
+
+				override def onError(e: Throwable): Unit = {
+					if isGuarded then {
+						var succeeded = true
+						val b = try transformer.mapError(e) catch {
+							case NonFatal(ex) =>
+								succeeded = false
+								downChainObserver.onError(ex)
+								null.asInstanceOf[B]
+						}
+						if succeeded then downChainObserver.onSuccess(b)
+					} else downChainObserver.onSuccess(transformer.mapError(e))
+				}
+			})
+		}
+
+		override def toString: String = deriveToString[Task_ReconcileTransform[A, B]](this)
+	}
+
+	/** $suppressSyntheticCompanionObject */
 	private inline def Task_WithFilter(trap: Nothing): Any = trap
 
 	final class Task_WithFilter[+A](upChainMono: Mono[A], p: A => Boolean, isGuarded: Boolean) extends AbstractTask[A] {

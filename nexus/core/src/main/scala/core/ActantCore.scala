@@ -329,7 +329,10 @@ abstract class ActantCore[U, D <: Doer](
 
 				override def onSuccess(a: Array[Unit]): Unit = stopMe()
 
-				override def onError(e: Throwable): Unit = stopMe()
+				override def onError(e: Throwable): Unit = {
+					scribe.warn(s"Actant $serial encountered an error while stopping children before self-stop.", e)
+					stopMe()
+				}
 			}
 			activeWatchSubscriptions.forEach(undoWatchSubscriptionsAndStopMe)
 			maybeSpawner.fold(stopMe()) { spawner =>

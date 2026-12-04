@@ -3,7 +3,7 @@ type: "Decision"
 title: "Generic Out-of-Line ByteSource Serialization and Constant-Memory Trailing Streams"
 description: "Decision to represent arbitrarily large binary streams via a foundational ByteSource trait in common and stream them out-of-line after the control package in Transmitter and Receiver without changing synchronous Serializer or Deserializer signatures."
 tags: ["design-history", "common", "nexus", "consensus", "transport", "serialization", "snapshot"]
-timestamp: "2026-11-24T01:45:00Z"
+timestamp: "2026-12-02T17:00:00Z"
 ---
 
 # Architectural Decision Record: Generic Out-of-Line ByteSource Serialization
@@ -102,6 +102,7 @@ To seamlessly transition between constant-memory stream mode and framed message 
 - **Split Frame Header Limit Invariant:** When an incoming frame header spans across buffer boundaries (`SPLIT`), the buffer limit must be extended to `nextFrameHeaderPos + FRAME_HEADER_MAX_SIZE` (using the reserved capacity), guaranteeing that the full maximum header width can be accommodated without clamping or truncating previously received bytes.
 - **Trailing Stream Leftover Staging and Channel Virtualization Invariant:** Unconsumed pipelined bytes following a trailing stream must be staged in chronological order into an isolated leftover buffer and fed through `Receiver`'s virtualized channel read interceptor for both subsequent circular storage framing reads and subsequent trailing stream chunk reads, preventing cross-stream memory clobbering, bypassed leftover bytes, and socket read hangs on pipelined bursts.
 - **Unsigned Wire Sentinel Decoding Invariant:** Transport control sentinels (`CORRUPTED_PACKAGE_SENTINEL = 0xffff_fffeL`, `STREAM_FOLLOWS_SENTINEL = 0xffff_fffdL`) are defined as unsigned 32-bit values represented as positive 64-bit `Long` constants ($2^{32}-2$, $2^{32}-3$). `Receiver` decodes frame lengths via `VLQ.tryToDecodeUnsignedInt` as non-negative 64-bit unsigned `Long` values, cleanly distinguishing valid frames and in-band stream sentinels from buffer exhaustion (`-1L`) and package terminations (`0L`) without signed integer promotion discrepancies.
+- **Post-Delivery Staged Resource Ownership and Fail-Fast Non-Streaming Guard Invariant:** `Receiver.receiveWithResources` and `Receiver.receiveWithAttachmentAndResources` transfer ownership of all staged non-empty `ByteSource` handles to the caller via `Receiver.StagedResources` (an immutable zero-overhead opaque array handle backed by `StagedResources.Empty` with zero allocation on non-streaming messages and fault outcomes), allowing callers to release all staged resources uniformly on post-delivery discard (including resources nested inside opaque application payloads) by relying on the idempotent, thread-safe, non-blocking `ByteSource.close()` contract. Plain `Receiver.receive` and `Receiver.receiveWithAttachment` reject messages requiring non-empty out-of-line `ByteSource` staging during control-package deserialization with `UnexpectedStagedResourceException` before allocating any `ByteSink` or ingesting trailing stream bytes.
 
 ## Consequences
 

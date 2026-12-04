@@ -86,6 +86,55 @@ object Receiver {
 	/** The received bytes are less than the package size. A package is a sequence of frames finalized with an empty one. */
 	class UnexpectedBufferEnd extends RuntimeException("The buffer was consumed before the package end.")
 
+	/** Exception thrown when a message requiring out-of-line [[readren.common.ByteSource]] staging is received by a [[Receiver.receive]] or [[Receiver.receiveWithAttachment]] callback that does not accept [[StagedResources]]. */
+	final class UnexpectedStagedResourceException(position: Int)
+		extends Deserializer.DeserializationException(
+			position,
+			"Received a message requiring out-of-line ByteSource staging on a Receiver.receive call that does not accept StagedResources; use receiveWithResources or receiveWithAttachmentAndResources."
+		)
+
+	/** Immutable, zero-overhead handle owning all [[readren.common.ByteSource]] instances staged by [[Receiver]] for a single delivered message. */
+	opaque type StagedResources = IArray[ByteSource]
+
+	/** Companion object providing [[StagedResources.Empty]], internal sink-draining construction, and disposal extensions for [[StagedResources]]. */
+	object StagedResources {
+		/** Zero-allocation empty instance used for non-streaming messages and [[Receiver.Fault]] outcomes. */
+		val Empty: StagedResources = IArray.empty[ByteSource]
+
+		/** Drains `completedByteSinks` into an immutable [[StagedResources]] snapshot, returning [[Empty]] without allocation when no sinks were staged. */
+		private[channel] def fromCompletedSinks(completedByteSinks: util.ArrayDeque[ByteSink]): StagedResources = {
+			val count = completedByteSinks.size()
+			if count == 0 then Empty
+			else {
+				val sources = new Array[ByteSource](count)
+				var index = 0
+				while !completedByteSinks.isEmpty do {
+					sources(index) = completedByteSinks.poll().byteSource
+					index += 1
+				}
+				IArray.unsafeFromArray(sources)
+			}
+		}
+
+		extension (self: StagedResources) {
+			/** Returns `true` when no out-of-line [[readren.common.ByteSource]] resources were staged for this message. */
+			inline def isEmpty: Boolean = self.length == 0
+
+			/** Returns `true` when at least one out-of-line [[readren.common.ByteSource]] resource was staged for this message. */
+			inline def nonEmpty: Boolean = self.length > 0
+
+			/** Quietly closes every staged [[readren.common.ByteSource]] without blocking or propagating non-fatal exceptions.\
+			 * Safe to invoke from any thread and safe to invoke repeatedly because [[readren.common.ByteSource.close]] is idempotent and thread-safe. */
+			def closeQuietly(): Unit = {
+				var index = 0
+				while index < self.length do {
+					try self(index).close() catch { case NonFatal(_) => () }
+					index += 1
+				}
+			}
+		}
+	}
+
 	/** Exception thrown when an incoming control package exceeds the receiver's configured circular storage capacity. */
 	class RingLengthExceededException(message: String) extends Exception(message)
 
@@ -230,6 +279,12 @@ class Receiver(
 	/** Single-flight completion callback for the active [[receiveWithAttachment]] invocation. */
 	private var activeOnComplete: (Any, Any) => Unit = null
 
+	/** Single-flight resource-aware completion callback for the active [[receiveWithAttachmentAndResources]] invocation. */
+	private var activeOnCompleteWithResources: (Any, Any, StagedResources) => Unit = null
+
+	/** Whether the active reception accepts out-of-line staged [[readren.common.ByteSource]] resources via [[StagedResources]]. */
+	private var activeCallbackAcceptsResources: Boolean = false
+
 	/** Type-erased deserializer bound to the active [[receiveWithAttachment]] invocation. */
 	private var activeDeserializer: Deserializer[Any] = null
 
@@ -242,37 +297,48 @@ class Receiver(
 	private var reentrantReceiveQueued: Boolean = false
 	private var syncDeliveryCompleted: Boolean = false
 	private var syncDeliveryResult: Any = null
+	/** [[StagedResources]] paired with [[syncDeliveryResult]] when a synchronous re-entrant reception completes inside [[deliverCapturedCompletion]]. */
+	private var syncDeliveryStagedResources: StagedResources = StagedResources.Empty
 
 	/** Clears per-invocation reception callback and deserializer references strictly before invoking the completion callback. */
 	private def clearActiveReceptionState(): Unit = {
 		activeMsgVersion = ProtocolVersion.NOT_SPECIFIED
 		activeAttachment = null
 		activeOnComplete = null
+		activeOnCompleteWithResources = null
+		activeCallbackAcceptsResources = false
 		activeDeserializer = null
 		activeStreamOutcome = null
 	}
 
-	/** Captures the active callback and attachment, clears single-flight reception state cleanly, and delivers `result`.\
-	 * Uses a zero-allocation per-instance trampoline keyed by [[deliveryLoopThread]] so thousands of re-entrant [[receive]] calls invoked synchronously inside `onComplete` execute iteratively in $O(1)$ stack space. */
-	private def deliverCapturedCompletion(result: Any): Unit = {
+	/** Captures the active callback and attachment, clears single-flight reception state cleanly, and delivers `result` and `stagedResources`.\
+	 * Uses a zero-allocation per-instance trampoline keyed by [[deliveryLoopThread]] so thousands of re-entrant [[receive]] calls invoked synchronously inside `onComplete` execute iteratively in $O(1)$ stack space.
+	 * @param result the deserialized message or [[Receiver.Fault]] to deliver.
+	 * @param stagedResources the [[StagedResources]] staged for `result`, or [[StagedResources.Empty]] when no trailing streams were staged. */
+	private def deliverCapturedCompletion(result: Any, stagedResources: StagedResources = StagedResources.Empty): Unit = {
 		val currentThread = Thread.currentThread()
 		if deliveryLoopThread.get() eq currentThread then {
 			syncDeliveryResult = result
+			syncDeliveryStagedResources = stagedResources
 			syncDeliveryCompleted = true
 		} else if deliveryLoopThread.compareAndSet(null, currentThread) then {
 			try {
 				var nextResult: Any = result
+				var nextResources: StagedResources = stagedResources
 				var continueLoop = true
 				while continueLoop do {
 					val callback = activeOnComplete
+					val callbackWithResources = activeOnCompleteWithResources
 					val att = activeAttachment
 					clearActiveReceptionState()
 					reentrantReceiveQueued = false
 					syncDeliveryCompleted = false
 					syncDeliveryResult = null
+					syncDeliveryStagedResources = StagedResources.Empty
 					inDeliveryCallback = true
 					try {
-						if callback ne null then callback(nextResult, att)
+						if callbackWithResources ne null then callbackWithResources(nextResult, att, nextResources)
+						else if callback ne null then callback(nextResult, att)
 					} finally {
 						inDeliveryCallback = false
 					}
@@ -282,7 +348,9 @@ class Receiver(
 						if syncDeliveryCompleted then {
 							syncDeliveryCompleted = false
 							nextResult = syncDeliveryResult
+							nextResources = syncDeliveryStagedResources
 							syncDeliveryResult = null
+							syncDeliveryStagedResources = StagedResources.Empty
 						} else {
 							continueLoop = false
 						}
@@ -295,13 +363,16 @@ class Receiver(
 				reentrantReceiveQueued = false
 				syncDeliveryCompleted = false
 				syncDeliveryResult = null
+				syncDeliveryStagedResources = StagedResources.Empty
 				deliveryLoopThread.compareAndSet(currentThread, null)
 			}
 		} else {
 			val callback = activeOnComplete
+			val callbackWithResources = activeOnCompleteWithResources
 			val att = activeAttachment
 			clearActiveReceptionState()
-			if callback ne null then callback(result, att)
+			if callbackWithResources ne null then callbackWithResources(result, att, stagedResources)
+			else if callback ne null then callback(result, att)
 		}
 	}
 
@@ -487,7 +558,16 @@ class Receiver(
 							parseState = SUBSTREAM_PARSE_CHUNK_HEADER
 						}
 					case bundle: DynamicBundle =>
-						if wireSubstreamSize > allocationLimits.maxByteSourceBytes then {
+						if wireSubstreamSize == 0L then {
+							bundle.target(bundle.nextIndex) = readren.common.BufferByteSource(Array.emptyByteArray)
+							bundle.nextIndex += 1
+							if bundle.nextIndex == bundle.target.length then pendingSubstreams.poll()
+							currentSink = null
+							currentSinkBytesRemaining = 0L
+							chunkHeaderValue = 0
+							chunkHeaderShift = 0
+							parseState = SUBSTREAM_PARSE_CHUNK_HEADER
+						} else if wireSubstreamSize > allocationLimits.maxByteSourceBytes then {
 							streamProtocolFault = DeserializationProblem(new Deserializer.AllocationThresholdExceededException(0, wireSubstreamSize, allocationLimits.maxByteSourceBytes, "DeferredByteSources"))
 						} else {
 							val allocatedSink = try {
@@ -587,9 +667,9 @@ class Receiver(
 				deliverCapturedCompletion(DeserializerAndFrameMismatch(new LengthMismatchException()))
 			} else {
 				pendingSubstreams.clear()
-				completedByteSinks.clear()
+				val stagedResources = StagedResources.fromCompletedSinks(completedByteSinks)
 				val outcome = activeStreamOutcome
-				deliverCapturedCompletion(outcome)
+				deliverCapturedCompletion(outcome, stagedResources)
 			}
 		}
 
@@ -916,6 +996,7 @@ class Receiver(
 			if declaredSize < 0L then throw new Deserializer.NegativeLengthException(position, declaredSize, "ByteSource")
 			if declaredSize == 0L then readren.common.BufferByteSource(Array.emptyByteArray)
 			else {
+				if !activeCallbackAcceptsResources then throw new UnexpectedStagedResourceException(position)
 				if declaredSize > thisHandler.allocationLimits.maxByteSourceBytes then {
 					throw new Deserializer.AllocationThresholdExceededException(position, declaredSize, thisHandler.allocationLimits.maxByteSourceBytes, "ByteSource")
 				}
@@ -932,6 +1013,7 @@ class Receiver(
 			}
 			if count == 0 then IArray.empty[ByteSource]
 			else {
+				if !activeCallbackAcceptsResources then throw new UnexpectedStagedResourceException(position)
 				val target = new Array[ByteSource](count)
 				pendingSubstreams.add(new DynamicBundle(target))
 				IArray.unsafeFromArray(target)
@@ -1368,7 +1450,7 @@ class Receiver(
 	}
 
 	/** Starts consuming bytes received or being received through the [[channel]] and uses them as the source for the provided [[cluster.serialization.Deserializer]].\
-	 * The `onComplete` callback is invoked when the `deserializer` completes its operation.\
+	 * Rejects messages requiring non-empty out-of-line [[readren.common.ByteSource]] staging via [[Receiver.DeserializationProblem]]([[Receiver.UnexpectedStagedResourceException]]) before allocating staging sinks; callers expecting out-of-line streams must use [[receiveWithAttachmentAndResources]] or [[receiveWithResources]].\
 	 * When buffered pipelined bytes already reside in circular storage or [[streamTransferLeftover]] and [[pipelinedContinuationExecutor]] is defined, processing is dispatched off the calling thread onto [[pipelinedContinuationExecutor]]; when idle, [[java.nio.channels.AsynchronousSocketChannel.read]] is invoked directly with zero extra thread hops.\
 	 * Consecutive `TAINTED` and peer-aborted trailing-stream packages are skipped iteratively in $O(1)$ stack space.
 	 *
@@ -1393,6 +1475,45 @@ class Receiver(
 		activeTimeUnit = timeUnit
 		activeAttachment = attachment
 		activeOnComplete = onComplete.asInstanceOf[(Any, Any) => Unit]
+		activeOnCompleteWithResources = null
+		activeCallbackAcceptsResources = false
+		activeDeserializer = deserializer.asInstanceOf[Deserializer[Any]]
+
+		if inDeliveryCallback && (deliveryLoopThread.get() eq Thread.currentThread()) then {
+			reentrantReceiveQueued = true
+		} else {
+			initiateQueuedReceive()
+		}
+	}
+
+	/** Starts consuming bytes received or being received through the [[channel]] and uses them as the source for the provided [[cluster.serialization.Deserializer]], passing a [[Receiver.StagedResources]] handle owning all out-of-line staged [[readren.common.ByteSource]] instances.\
+	 * Non-streaming messages and [[Receiver.Fault]] outcomes deliver [[Receiver.StagedResources.Empty]] with zero heap allocation.\
+	 * When buffered pipelined bytes already reside in circular storage or [[streamTransferLeftover]] and [[pipelinedContinuationExecutor]] is defined, processing is dispatched off the calling thread onto [[pipelinedContinuationExecutor]]; when idle, [[java.nio.channels.AsynchronousSocketChannel.read]] is invoked directly with zero extra thread hops.\
+	 * Consecutive `TAINTED` and peer-aborted trailing-stream packages are skipped iteratively in $O(1)$ stack space.
+	 *
+	 * @param msgVersion The version of the received message. This value depends on the project version of the peer.
+	 * @param attachment An attachment of type `A` that is passed through to the `onComplete` callback.
+	 * @param timeout The maximum time to wait for the first chunk of bytes and between chunks of bytes (defaults to `0L` for coarse-watchdog operation without per-op kernel timers).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
+	 * @param onComplete A callback invoked with the deserialized message of type `M` or a [[Receiver.Fault]], the provided `attachment`, and the [[Receiver.StagedResources]] staged for the message.
+	 * @param deserializer An implicit [[cluster.serialization.Deserializer]] used to deserialize the incoming bytes into a message of type `M`.
+	 * @tparam M The type of the message to deserialize.
+	 * @tparam A The type of the attachment passed through to the completion callback.
+	 * @throws java.nio.channels.ReadPendingException if a read operation is already in flight on this channel.
+	 * @throws java.nio.channels.ShutdownChannelGroupException if the underlying channel group has shut down. */
+	def receiveWithAttachmentAndResources[M, A](
+		msgVersion: ProtocolVersion,
+		attachment: A,
+		timeout: Long = 0L,
+		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
+	)(onComplete: (M | Fault, A, StagedResources) => Unit)(using deserializer: Deserializer[M]): Unit = {
+		activeMsgVersion = msgVersion
+		activeTimeout = timeout
+		activeTimeUnit = timeUnit
+		activeAttachment = attachment
+		activeOnComplete = null
+		activeOnCompleteWithResources = onComplete.asInstanceOf[(Any, Any, StagedResources) => Unit]
+		activeCallbackAcceptsResources = true
 		activeDeserializer = deserializer.asInstanceOf[Deserializer[Any]]
 
 		if inDeliveryCallback && (deliveryLoopThread.get() eq Thread.currentThread()) then {
@@ -1432,7 +1553,8 @@ class Receiver(
 		}
 	}
 
-	/** Receives a message of type `M` from the channel without an attachment, invoking the completion callback upon completion.
+	/** Receives a message of type `M` from the channel without an attachment, invoking the completion callback upon completion.\
+	 * Rejects messages requiring non-empty out-of-line [[readren.common.ByteSource]] staging via [[Receiver.DeserializationProblem]]([[Receiver.UnexpectedStagedResourceException]]); callers expecting out-of-line streams must use [[receiveWithResources]].
 	 * @param msgVersion The protocol version expected for the received message.
 	 * @param timeout The maximum time to wait for the first chunk of bytes and between chunks of bytes (defaults to `0L` for coarse-watchdog operation).
 	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
@@ -1447,6 +1569,24 @@ class Receiver(
 		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
 	)(inline onComplete: M | Fault => Unit)(using deserializer: Deserializer[M]): Unit = {
 		receiveWithAttachment[M, Null](msgVersion, null, timeout, timeUnit) { (outcome, dummy) => onComplete(outcome) }
+	}
+
+	/** Receives a message of type `M` from the channel without an attachment, invoking the completion callback with the message (or [[Receiver.Fault]]) and the [[Receiver.StagedResources]] handle owning all out-of-line staged [[readren.common.ByteSource]] instances.\
+	 * Non-streaming messages and [[Receiver.Fault]] outcomes deliver [[Receiver.StagedResources.Empty]] with zero heap allocation.
+	 * @param msgVersion The protocol version expected for the received message.
+	 * @param timeout The maximum time to wait for the first chunk of bytes and between chunks of bytes (defaults to `0L` for coarse-watchdog operation).
+	 * @param timeUnit The unit of time for the `timeout` parameter (defaults to [[TimeUnit.MILLISECONDS]]).
+	 * @param onComplete A callback invoked with either the deserialized message of type `M` or a [[Receiver.Fault]], alongside the [[Receiver.StagedResources]] staged for the message.
+	 * @param deserializer An implicit [[cluster.serialization.Deserializer]] used to deserialize incoming bytes into `M`.
+	 * @tparam M The expected message type.
+	 * @throws java.nio.channels.ReadPendingException if a read operation is already in flight on this channel.
+	 * @throws java.nio.channels.ShutdownChannelGroupException if the underlying channel group has shut down. */
+	inline def receiveWithResources[M](
+		msgVersion: ProtocolVersion,
+		timeout: Long = 0L,
+		timeUnit: TimeUnit = TimeUnit.MILLISECONDS
+	)(inline onComplete: (M | Fault, StagedResources) => Unit)(using deserializer: Deserializer[M]): Unit = {
+		receiveWithAttachmentAndResources[M, Null](msgVersion, null, timeout, timeUnit) { (outcome, dummy, stagedResources) => onComplete(outcome, stagedResources) }
 	}
 
 	/** Receives a message of type `M` lazily, deferring socket read initiation until explicitly triggered.

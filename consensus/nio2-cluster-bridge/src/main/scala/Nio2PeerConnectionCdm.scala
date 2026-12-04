@@ -18,7 +18,7 @@ import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 /** Mixin component definition module providing per-peer connection state, pipelined RPC tracking, outbound batch preparation, and canonical peer membership for [[Nio2ClusterBridgeCdm]]. */
-private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
+private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBridgeCdm =>
 
 	import wireProtocol.{*, given}
 	import Nio2ClusterBridgeCdm.*
@@ -71,7 +71,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 	 * @param agreedVersion the highest mutually supported [[ProtocolVersion]] negotiated during handshake.
 	 * @param remoteMaxInboundControlPackageBytes the remote peer's advertised control-package capacity in bytes.
 	 * @param origin whether this socket was accepted inbound or initiated outbound. */
-	private[nio2] final class AttachedTransport(
+	private[nio2] final class PeerTransport(
 		val generation: Int,
 		override val channel: AsynchronousSocketChannel,
 		val receiver: Receiver,
@@ -238,7 +238,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		var origin: ChannelOrigin,
 		transportRuntime: TransportRuntime[ClusterWireMessage],
 		watchdog: ConnectionWatchdog,
-		envelopeMeasurer: EnvelopeMeasurer[thisCdm.type],
+		envelopeMeasurer: EnvelopeMeasurer[thisPeerConnectionCdm.type],
 		encodedRecordCache: EncodedRecordCache,
 		isBridgeClosed: () => Boolean,
 		currentParticipantInboundPort: () => ParticipantInboundPort | Null,
@@ -246,7 +246,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		startOutboundConnect: (ParticipantId, PeerConnection, Int) => Unit
 	) {
 		/** Currently attached transport generation, or `null` when disconnected or awaiting connection completion. */
-		private var activeTransport: AttachedTransport | Null = null
+		private var activeTransport: PeerTransport | Null = null
 		/** `true` while an outbound connection attempt is in progress for this peer. */
 		var isConnecting: Boolean = false
 		/** Monotonic identifier distinguishing outbound connect attempts so stale async connect completions/failures are ignored. */
@@ -254,7 +254,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		/** Incremented on every [[attach]] or [[closeSilently]] so delayed async callbacks from superseded sockets are ignored. */
 		var connectionGeneration: Int = 0
 
-		/** Returns `true` when an [[AttachedTransport]] is currently bound to this peer connection. */
+		/** Returns `true` when an [[PeerTransport]] is currently bound to this peer connection. */
 		inline def isConnected: Boolean = activeTransport != null
 
 		/** In-flight outbound [[PendingRpc]] promises awaiting wire replies or coarse watchdog expiration, keyed by their circular 16-bit [[CorrelationId]]. */
@@ -284,7 +284,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 
 		/** Normalizes the configured [[ClusterBridgeConfig.recordBatchEncodingSelector]] strategy for `batch`, forcing empty batches to [[RecordBatchEncodingStrategy.Unstaged]]. */
-		private def effectiveStrategyFor(batch: IArray[Record]): RecordBatchEncodingStrategy = {
+		private inline def effectiveStrategyFor(batch: IArray[Record]): RecordBatchEncodingStrategy = {
 			// Normalize empty batches (e.g., commit-index updates) unconditionally to avoid staging allocations or worker thread hops.
 			if batch.isEmpty then RecordBatchEncodingStrategy.Unstaged
 			else bridgeConfig.recordBatchEncodingSelector(batch)
@@ -307,7 +307,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			newAgreedVersion: ProtocolVersion,
 			newRemoteMaxInboundControlBytes: Int,
 			newOrigin: ChannelOrigin
-		): AttachedTransport = {
+		): PeerTransport = {
 			val oldTransport = activeTransport
 			if oldTransport != null then {
 				watchdog.untrackPeerTransport(oldTransport)
@@ -336,7 +336,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			}
 			origin = newOrigin
 			connectionGeneration += 1
-			val transport = new AttachedTransport(
+			val transport = new PeerTransport(
 				generation = connectionGeneration,
 				channel = newChannel,
 				receiver = newReceiver,
@@ -674,7 +674,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		 *  - Prunes slots abandoned by [[failAllPending]] or already removed from [[pendingRequests]] (e.g., expired by [[PeerRegistry.expireTimedOutRpcs]]) before any wire write occurs.\
 		 *  - Delivers deferred encoding failures via [[failPendingRequest]] in FIFO order.\
 		 *  - Transmits pre-built control messages (non-batch or [[RecordBatchEncodingStrategy.Unstaged]] batches queued behind earlier slots).\
-		 *  - Re-encodes pre-staged batches whose [[EncodedRecordBatch.governingVersion]] no longer matches a newer transport's [[AttachedTransport.agreedVersion]], or places and transmits matching batches.\
+		 *  - Re-encodes pre-staged batches whose [[EncodedRecordBatch.governingVersion]] no longer matches a newer transport's [[PeerTransport.agreedVersion]], or places and transmits matching batches.\
 		 *  - Synchronously encodes [[RecordBatchEncodingStrategy.StagedOnSequencer]] slots once connected, or initiates [[startAsyncEncoding]] and pauses draining at the first head slot still awaiting asynchronous encoding so later fast RPCs cannot overtake it. */
 		def drainOutboundBacklog(): Unit = {
 			var waitingForAsyncHead = false
@@ -700,7 +700,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 						outboundBacklog.removeHead()
 						placeAndTransmitEncoded(head.correlationId, encoded, head.snapshotOrNull, head.buildMessage, transport)
 					} else {
-						// `head` may have finished `startAsyncEncoding` under a previous `AttachedTransport`'s `agreedVersion` while waiting behind earlier backlog entries, after which a subsequent `attach` (e.g., simultaneous-connect tie-breaking where unsent backlog slots carry over) negotiated a different `agreedVersion`. Because `EncodedRecordBatch` stores wire bytes encoded specifically for `encoded.governingVersion`, transmitting them over a transport with a different `agreedVersion` would corrupt framing or deserialization; discard the stale batch and re-resolve under `transport.agreedVersion`.
+						// `head` may have finished `startAsyncEncoding` under a previous `PeerTransport`'s `agreedVersion` while waiting behind earlier backlog entries, after which a subsequent `attach` (e.g., simultaneous-connect tie-breaking where unsent backlog slots carry over) negotiated a different `agreedVersion`. Because `EncodedRecordBatch` stores wire bytes encoded specifically for `encoded.governingVersion`, transmitting them over a transport with a different `agreedVersion` would corrupt framing or deserialization; discard the stale batch and re-resolve under `transport.agreedVersion`.
 						head.encodedBatch = null
 						head.encodingStarted = false
 						startAsyncEncoding(head)
@@ -745,7 +745,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			encoded: EncodedRecordBatch,
 			snapshotOrNull: SnapshotData[ParticipantId] | Null,
 			buildMessage: (CorrelationId, RecordBatch) => ConsensusRpcRequest,
-			transport: AttachedTransport
+			transport: PeerTransport
 		): Unit = {
 			try {
 				val envelopeBytes = envelopeMeasurer.measureEnvelopeBytes(snapshotOrNull, transport.agreedVersion)
@@ -758,7 +758,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			}
 		}
 
-		/** Records the active [[AttachedTransport.generation]] on the [[PendingRpc]] and submits `msg` to [[PipelinedTransmitter.transmit]], failing the RPC fast on [[sequencer]] if delivery fails. */
+		/** Records the active [[PeerTransport.generation]] on the [[PendingRpc]] and submits `msg` to [[PipelinedTransmitter.transmit]], failing the RPC fast on [[sequencer]] if delivery fails. */
 		private def transmitRequestNow(corrId: CorrelationId, msg: ConsensusRpcRequest): Unit = {
 			val transport = activeTransport
 			if transport != null then {
@@ -785,142 +785,129 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 
 		/** Arms single-flight reception on `transport` (`Receiver`) with `timeout = 0` under the coarse watchdog, dispatching replies and inline requests directly on [[sequencer]] while offloading [[RecordBatch.EncodedOutOfLine]] decoding to [[TransportRuntime.batchCodecExecutor]] before resuming reception. */
-		def startReceiving(transport: AttachedTransport): Unit = {
+		def startReceiving(transport: PeerTransport): Unit = {
 			if !isBridgeClosed() && (activeTransport eq transport) then {
-				transport.receiver.receive[ClusterWireMessage](
+				transport.receiver.receiveWithResources[PeerSessionMessage](
 					transport.agreedVersion,
 					0L,
 					TimeUnit.MILLISECONDS
-				) {
-					case response: ConsensusRpcResponse =>
-						sequencer.run {
-							if !isBridgeClosed() && (activeTransport eq transport) then {
-								pendingRequests.remove(response.correlationId.toShort).foreach { pending =>
-									// Removing from pendingRequests cancels the coarse RPC timeout inspected by expireTimedOutRpcs.
-									response match {
-										case HowAreYouReply(_, stateInfo) =>
-											pending.asInstanceOf[sequencer.Captor[StateInfo]].captureSync(stateInfo)
-										case RequestBallotReply(_, ballot) =>
-											pending.asInstanceOf[sequencer.Captor[Ballot]].captureSync(ballot)
-										case AppendRecordsReply(_, result) =>
-											pending.asInstanceOf[sequencer.Captor[AppendResult]].captureSync(result)
-										case InstallSnapshotReply(_, result) =>
-											pending.asInstanceOf[sequencer.Captor[AppendResult]].captureSync(result)
-										case PermitQuiescenceReply(_) =>
-											pending.asInstanceOf[sequencer.Captor[Unit]].captureSync(())
+				) { (outcome, stagedResources) =>
+					outcome match {
+						case response: ConsensusRpcResponse =>
+							sequencer.run {
+								if isBridgeClosed() || (activeTransport ne transport) then stagedResources.closeQuietly()
+								else {
+									pendingRequests.remove(response.correlationId.toShort).fold {
+										stagedResources.closeQuietly()
+									} { pending =>
+										// Removing from pendingRequests cancels the coarse RPC timeout inspected by expireTimedOutRpcs.
+										response match {
+											case HowAreYouReply(_, stateInfo) =>
+												pending.asInstanceOf[sequencer.Captor[StateInfo]].captureSync(stateInfo)
+											case RequestBallotReply(_, ballot) =>
+												pending.asInstanceOf[sequencer.Captor[Ballot]].captureSync(ballot)
+											case AppendRecordsReply(_, result) =>
+												pending.asInstanceOf[sequencer.Captor[AppendResult]].captureSync(result)
+											case InstallSnapshotReply(_, result) =>
+												pending.asInstanceOf[sequencer.Captor[AppendResult]].captureSync(result)
+											case PermitQuiescenceReply(_) =>
+												pending.asInstanceOf[sequencer.Captor[Unit]].captureSync(())
+										}
 									}
+									startReceiving(transport)
 								}
-								startReceiving(transport)
 							}
-						}
 
-					case request: ConsensusRpcRequest =>
-						val outOfLineOpt = extractOutOfLineBatch(request)
-						if outOfLineOpt.isDefined then {
-							val outOfLineBatch = outOfLineOpt.get
-							val batchSource = outOfLineBatch.source
-							val nestedSources = outOfLineBatch.nestedByteSources
-							// Hold startReceiving(transport) until off-sequencer decoding and dispatch complete to preserve per-peer FIFO ordering, bound staged memory, and apply TCP backpressure.
-							if isBridgeClosed() then {
-								try batchSource.close() catch { case NonFatal(_) => () }
-								closeInboundNestedSourcesQuietly(nestedSources)
-								closeInboundSnapshotIfPresent(request)
-							} else {
-								val decodeVersion = transport.agreedVersion
-								val limits = bridgeConfig.allocationLimits
-								try {
-									transportRuntime.batchCodecExecutor.execute(() => {
-										if isBridgeClosed() then {
-											try batchSource.close() catch { case NonFatal(_) => () }
-											closeInboundNestedSourcesQuietly(nestedSources)
-											closeInboundSnapshotIfPresent(request)
-										} else {
-											var decodedRecords: IArray[Record] | Null = null
-											var decodeFailure: Throwable | Null = null
-											try {
-												decodedRecords = RecordBatchCodec.decodeOutOfLine(batchSource, nestedSources, decodeVersion, limits)(using wireRecordDeserializer)
-											} catch {
-												case NonFatal(e) =>
-													decodeFailure = e
-											} finally {
-												// Dispose the temporary batch skeleton stream immediately before handing records to the participant inbound port.
-												try batchSource.close() catch { case NonFatal(_) => () }
-											}
-											if decodeFailure != null then {
-												closeInboundNestedSourcesQuietly(nestedSources)
-												closeInboundSnapshotIfPresent(request)
-												val err = decodeFailure.nn
-												sequencer.run {
-													// Treat out-of-line decode/limit failures identically to transport channel faults to avoid leaving the stream desynchronized.
-													handleInboundChannelFault(
-														transport,
-														new IOException(s"Peer $peerId streamed record batch decode failed: ${err.getMessage}", err)
-													)
+						case request: ConsensusRpcRequest =>
+							val outOfLineOpt = extractOutOfLineBatch(request)
+							if outOfLineOpt.isDefined then {
+								val outOfLineBatch = outOfLineOpt.get
+								val batchSource = outOfLineBatch.source
+								val nestedSources = outOfLineBatch.nestedByteSources
+								// Hold startReceiving(transport) until off-sequencer decoding and dispatch complete to preserve per-peer FIFO ordering, bound staged memory, and apply TCP backpressure.
+								if isBridgeClosed() then stagedResources.closeQuietly()
+								else {
+									val decodeVersion = transport.agreedVersion
+									val limits = bridgeConfig.allocationLimits
+									try {
+										transportRuntime.batchCodecExecutor.execute(() => {
+											if isBridgeClosed() then stagedResources.closeQuietly()
+											else {
+												var decodedRecords: IArray[Record] | Null = null
+												var decodeFailure: Throwable | Null = null
+												try {
+													decodedRecords = RecordBatchCodec.decodeOutOfLine(batchSource, nestedSources, decodeVersion, limits)(using wireRecordDeserializer)
+												} catch {
+													case NonFatal(e) =>
+														decodeFailure = e
+												} finally {
+													// Dispose the temporary batch skeleton stream immediately before handing records to the participant inbound port.
+													try batchSource.close() catch { case NonFatal(_) => () }
 												}
-											} else {
-												val records = decodedRecords.nn
-												sequencer.run {
-													if isBridgeClosed() || (activeTransport ne transport) then {
-														closeInboundNestedSourcesQuietly(nestedSources)
-														closeInboundSnapshotIfPresent(request)
-													} else {
-														try {
-															dispatchDecodedInboundRequest(request, records)
-														} finally {
-															startReceiving(transport)
+												if decodeFailure != null then {
+													stagedResources.closeQuietly()
+													val err = decodeFailure.nn
+													sequencer.run {
+														// Treat out-of-line decode/limit failures identically to transport channel faults to avoid leaving the stream desynchronized.
+														handleInboundChannelFault(
+															transport,
+															new IOException(s"Peer $peerId streamed record batch decode failed: ${err.getMessage}", err)
+														)
+													}
+												} else {
+													val records = decodedRecords.nn
+													sequencer.run {
+														if isBridgeClosed() || (activeTransport ne transport) then {
+															stagedResources.closeQuietly()
+														} else {
+															try {
+																dispatchDecodedInboundRequest(request, records, stagedResources)
+															} finally {
+																startReceiving(transport)
+															}
 														}
 													}
 												}
 											}
-										}
-									})
-								} catch {
-									case NonFatal(e) =>
-										try batchSource.close() catch { case NonFatal(_) => () }
-										closeInboundNestedSourcesQuietly(nestedSources)
-										closeInboundSnapshotIfPresent(request)
-										if !isBridgeClosed() then {
-											sequencer.run {
-												handleInboundChannelFault(
-													transport,
-													new IOException(s"Peer $peerId codec executor rejected decode task: ${e.getMessage}", e)
-												)
+										})
+									} catch {
+										case NonFatal(e) =>
+											stagedResources.closeQuietly()
+											if !isBridgeClosed() then {
+												sequencer.run {
+													handleInboundChannelFault(
+														transport,
+														new IOException(s"Peer $peerId codec executor rejected decode task: ${e.getMessage}", e)
+													)
+												}
 											}
-										}
+									}
 								}
-							}
-						} else {
-							sequencer.run {
-								if isBridgeClosed() || (activeTransport ne transport) then {
-									closeInboundSnapshotIfPresent(request)
-								} else {
-									val inlineRecords = extractInlineRecords(request)
-									try {
-										dispatchDecodedInboundRequest(request, inlineRecords)
-									} finally {
-										startReceiving(transport)
+							} else {
+								sequencer.run {
+									if isBridgeClosed() || (activeTransport ne transport) then {
+										stagedResources.closeQuietly()
+									} else {
+										val inlineRecords = extractInlineRecords(request)
+										try {
+											dispatchDecodedInboundRequest(request, inlineRecords, stagedResources)
+										} finally {
+											startReceiving(transport)
+										}
 									}
 								}
 							}
-						}
 
-					case fault: Receiver.Fault =>
-						val faultCause: Throwable = fault match {
-							case Receiver.ReceptionFailure(_, _, _, te: TimeoutException) => te
-							case other => new IOException(s"Peer $peerId channel fault: $other")
-						}
-						sequencer.run {
-							handleInboundChannelFault(transport, faultCause)
-						}
-
-					case other: ClusterWireMessage =>
-						closeInboundRequestResourcesQuietly(other)
-						sequencer.run {
-							if !isBridgeClosed() && (activeTransport eq transport) then {
-								startReceiving(transport)
+						case fault: Receiver.Fault =>
+							val faultCause: Throwable = fault match {
+								case Receiver.ReceptionFailure(_, _, _, te: TimeoutException) => te
+								case other => new IOException(s"Peer $peerId channel fault: $other")
 							}
-						}
-				}(using clusterWireMessageDeserializer)
+							sequencer.run {
+								handleInboundChannelFault(transport, faultCause)
+							}
+					}
+				}(using peerSessionMessageDeserializer)
 			}
 		}
 
@@ -942,83 +929,62 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			}
 		}
 
-		/** Quietly closes [[SnapshotData.stateMachineSnapshot]] when an inbound [[ClusterWireProtocol.InstallSnapshot]] request is aborted or rejected before participant inbound port adoption. */
-		private def closeInboundSnapshotIfPresent(request: ConsensusRpcRequest): Unit = {
-			request match {
-				case InstallSnapshot(_, _, snapshot, _, _, _) =>
-					try snapshot.stateMachineSnapshot.close() catch { case NonFatal(_) => () }
-				case _ => ()
+		/** Closes unconsumed `stagedResources` and logs inbound RPC dispatch failures at `debug` for expected shutdown/disconnection or `warn` for unexpected failures. */
+		private def handleInboundRequestFailure(requestName: String, corrId: CorrelationId, stagedResources: Receiver.StagedResources, cause: Throwable): Unit = {
+			stagedResources.closeQuietly()
+			cause match {
+				case _: GracefullyReleased | _: ClosedChannelException =>
+					scribe.debug(s"Peer $peerId inbound $requestName (corrId=$corrId) aborted: ${cause.getMessage}", cause)
+				case other =>
+					scribe.warn(s"Peer $peerId inbound $requestName (corrId=$corrId) failed without reply.", other)
 			}
 		}
 
-		/** Delivers a decoded inbound consensus request to the currently bound [[ParticipantInboundPort]], transmitting the eventual reply and closing rejected snapshot streams on failure. */
-		private def dispatchDecodedInboundRequest(request: ConsensusRpcRequest, decodedBatch: IArray[Record]): Unit = {
+		/** Delivers a decoded inbound consensus request to the currently bound [[ParticipantInboundPort]], transmitting the eventual reply and closing staged resources if rejected or failed prior to adoption. */
+		private def dispatchDecodedInboundRequest(request: ConsensusRpcRequest, decodedBatch: IArray[Record], stagedResources: Receiver.StagedResources): Unit = {
 			val participantInboundPort = currentParticipantInboundPort()
 			if participantInboundPort == null then {
-				closeInboundSnapshotIfPresent(request)
-				request match {
-					case AppendRecords(_, _, _, _, RecordBatch.EncodedOutOfLine(_, nestedSources), _, _) =>
-						closeInboundNestedSourcesQuietly(nestedSources)
-					case InstallSnapshot(_, _, _, RecordBatch.EncodedOutOfLine(_, nestedSources), _, _) =>
-						closeInboundNestedSourcesQuietly(nestedSources)
-					case _ => ()
-				}
+				stagedResources.closeQuietly()
 			} else {
 				request match {
 					case HowAreYou(corrId, info) =>
 						val cap = participantInboundPort.onHowAreYou(peerId, info)
-						cap.andThen(
+						cap.triggerSyncCallbacks(
 							stateInfo => transmitResponse(HowAreYouReply(corrId, stateInfo)),
-							_ => ()
+							cause => handleInboundRequestFailure("HowAreYou", corrId, stagedResources, cause)
 						)
 
 					case RequestBallot(corrId, info) =>
 						val cap = participantInboundPort.onRequestBallot(peerId, info)
-						cap.andThen(
+						cap.triggerSyncCallbacks(
 							ballot => transmitResponse(RequestBallotReply(corrId, ballot)),
-							_ => ()
+							cause => handleInboundRequestFailure("RequestBallot", corrId, stagedResources, cause)
 						)
 
-					case AppendRecords(corrId, inqTerm, prevIdx, prevTerm, batch, lCommit, termAtCommit) =>
+					case AppendRecords(corrId, inqTerm, prevIdx, prevTerm, _, lCommit, termAtCommit) =>
 						try {
 							val cap = participantInboundPort.onAppendRecords(peerId, inqTerm, prevIdx, prevTerm, decodedBatch, lCommit, termAtCommit)
-							cap.andThen(
+							cap.triggerSyncCallbacks(
 								res => transmitResponse(AppendRecordsReply(corrId, res)),
-								_ => batch match {
-									case RecordBatch.EncodedOutOfLine(_, nestedSources) =>
-										closeInboundNestedSourcesQuietly(nestedSources)
-									case _ => ()
-								}
+								cause => handleInboundRequestFailure("AppendRecords", corrId, stagedResources, cause)
 							)
 						} catch {
 							case NonFatal(e) =>
-								batch match {
-									case RecordBatch.EncodedOutOfLine(_, nestedSources) =>
-										closeInboundNestedSourcesQuietly(nestedSources)
-									case _ => ()
-								}
+								stagedResources.closeQuietly()
 								throw e
 						}
 
-					case InstallSnapshot(corrId, inqTerm, snapshot, batch, lCommit, termAtCommit) =>
-						// The participant inbound port adopts snapshot and tail-batch ownership only on successful async completion; close them on synchronous throw or Capture failure.
-						inline def closeUnadoptedResources(): Unit = {
-							try snapshot.stateMachineSnapshot.close() catch { case NonFatal(_) => () }
-							batch match {
-								case RecordBatch.EncodedOutOfLine(_, nestedSources) =>
-									closeInboundNestedSourcesQuietly(nestedSources)
-								case _ => ()
-							}
-						}
+					case InstallSnapshot(corrId, inqTerm, snapshot, _, lCommit, termAtCommit) =>
+						// The participant inbound port adopts snapshot and tail-batch ownership only on successful async completion; close staged resources on synchronous throw or Capture failure.
 						try {
 							val cap = participantInboundPort.onInstallSnapshot(peerId, inqTerm, snapshot, decodedBatch, lCommit, termAtCommit)
-							cap.andThen(
+							cap.triggerSyncCallbacks(
 								res => transmitResponse(InstallSnapshotReply(corrId, res)),
-								_ => closeUnadoptedResources()
+								cause => handleInboundRequestFailure("InstallSnapshot", corrId, stagedResources, cause)
 							)
 						} catch {
 							case NonFatal(e) =>
-								closeUnadoptedResources()
+								stagedResources.closeQuietly()
 								throw e
 						}
 
@@ -1030,7 +996,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 
 		/** Tears down this [[PeerConnection]] when a reception or decode fault matches `transport`, detaching the socket and invoking [[onChannelFault]] before failing pending requests. */
-		private def handleInboundChannelFault(transport: AttachedTransport, cause: Throwable): Unit = {
+		private def handleInboundChannelFault(transport: PeerTransport, cause: Throwable): Unit = {
 			if activeTransport eq transport then {
 				// Detach and remove before failing pending promises so synchronous Captor.trapSync retries never transmit onto the dead transport or get orphaned outside peerConnections.
 				closeSilently()
@@ -1039,11 +1005,15 @@ private[nio2] trait Nio2PeerConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			}
 		}
 
-		/** Sends a consensus RPC reply over the currently attached [[AttachedTransport.transmitter]] when connected. */
+		/** Sends a consensus RPC reply over the currently attached [[PeerTransport.transmitter]] when connected. */
 		private def transmitResponse(msg: ClusterWireMessage): Unit = {
 			val transport = activeTransport
 			if transport != null then {
-				transport.transmitter.transmit(msg, transport.agreedVersion) { _ => () }(using clusterWireMessageSerializer)
+				transport.transmitter.transmit(msg, transport.agreedVersion) {
+					case PipelinedTransmitter.Delivered => ()
+					case notDelivered: PipelinedTransmitter.NotDelivered =>
+						scribe.debug(s"Peer $peerId failed to deliver reply ${msg.getClass.getSimpleName}: $notDelivered")
+				}(using clusterWireMessageSerializer)
 			}
 		}
 

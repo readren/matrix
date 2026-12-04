@@ -105,7 +105,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			} else {
 				// Reuse the handshake Receiver and PipelinedTransmitter directly with timeout = 0 under the coarse watchdog so bytes already buffered after handshake are preserved.
 				try {
-					endpoints.receiver.receive[ClusterWireMessage](
+					endpoints.receiver.receive[HandshakeRequest](
 						ProtocolVersion.OF_THIS_PROJECT,
 						0L,
 						TimeUnit.MILLISECONDS
@@ -157,12 +157,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 						case fault: Receiver.Fault =>
 							handshake.tryComplete()
 							transportRuntime.closeChannelAsync(socketChannel)
-
-						case other: ClusterWireMessage =>
-							handshake.tryComplete()
-							closeInboundRequestResourcesQuietly(other)
-							transportRuntime.closeChannelAsync(socketChannel)
-					}(using clusterWireMessageDeserializer)
+					}(using handshakeRequestDeserializer)
 				} catch {
 					case NonFatal(_) =>
 						if handshake.tryComplete() then transportRuntime.closeChannelAsync(socketChannel)
@@ -320,7 +315,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 												}(using clusterWireMessageSerializer)
 
 												// Reuse the handshake Receiver and PipelinedTransmitter directly with timeout = 0 under the coarse watchdog.
-												endpoints.receiver.receive[ClusterWireMessage](
+												endpoints.receiver.receive[HandshakeResponse](
 													ProtocolVersion.OF_THIS_PROJECT,
 													0L,
 													TimeUnit.MILLISECONDS
@@ -367,17 +362,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, faultExc)
 															}
 														}
-
-													case other: ClusterWireMessage =>
-														val wonCompletion = handshake.tryComplete()
-														closeInboundRequestResourcesQuietly(other)
-														transportRuntime.closeChannelAsync(clientChannel)
-														if wonCompletion then {
-															sequencer.run {
-																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new IOException(s"Peer $peerId sent unexpected initial message: $other"))
-															}
-														}
-												}(using clusterWireMessageDeserializer)
+												}(using handshakeResponseDeserializer)
 											} catch {
 												case NonFatal(exc) =>
 													val wonCompletion = handshake.tryComplete()

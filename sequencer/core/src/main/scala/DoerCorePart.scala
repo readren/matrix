@@ -248,6 +248,10 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 
 		def flatMapGuarded[B](f: A => Mono[B]): Mono[B]
 
+		def reconcile[B](transformer: MonoTransformer[A, B]): Mono[B]
+
+		def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Mono[B]
+
 		def transform[B](transformer: MonoTransformer[A, Try[B]]): Mono[B]
 
 		def transformWith[B](transformer: MonoTransformer[A, Mono[B]]): Mono[B]
@@ -299,6 +303,8 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		def recover[B >: A](pf: Throwable => Maybe[B]): Mono[B]
 
 		def recoverWith[B >: A](pf: Throwable => Maybe[Mono[B]]): Mono[B]
+
+		def reconcile[B](transformer: MonoTransformer[A, B]): Mono[B]
 
 		def transform[B](transformer: MonoTransformer[A, Try[B]]): Mono[B]
 
@@ -362,6 +368,10 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		override def recover[B >: A](pf: Throwable => Maybe[B]): Task[B] = new Task_Recover(thisTask, pf, false)
 
 		override def transform[B](transformer: MonoTransformer[A, Try[B]]): Task[B] = new Task_Transform(thisTask, transformer, false)
+
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Task[B] = new Task_ReconcileTransform(thisTask, transformer, false)
+
+		override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Task[B] = new Task_ReconcileTransform(thisTask, transformer, true)
 
 		/**
 		 * Creates a new [[Task]] that yields the result of executing an intermediate [[Mono]] produced by applying the provided function to the final of this [[Task]].
@@ -437,6 +447,8 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		def recover[B >: A](pf: Throwable => Maybe[B]): Task[B] = new Task_Recover(underlying, pf, true)
 
 		def recoverWith[B >: A](pf: Throwable => Maybe[Mono[B]]): Task[B] = new Task_RecoverWith(underlying, pf, true)
+
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Task[B] = new Task_ReconcileTransform(underlying, transformer, true)
 
 		def transform[B](transformer: MonoTransformer[A, Try[B]]): Task[B] = new Task_Transform(underlying, transformer, true)
 
@@ -695,6 +707,10 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		@targetName("flatMapGuardedCapture")
 		def flatMapGuarded[B](f: A => Capture[B]): Capture[B]
 
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Capture[B]
+
+		override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Capture[B]
+
 		override def transform[B](transformer: MonoTransformer[A, Try[B]]): Capture[B]
 
 		override def transformWith[B](transformer: MonoTransformer[A, Mono[B]]): Mono[B]
@@ -739,6 +755,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		@targetName("flatMapTask")
 		def flatMap[B](f: A => Task[B]): Task[B] = underlying.flatMapGuarded(f)
 
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Capture[B] = underlying.reconcileGuarded(transformer)
 
 		override def transform[B](transformer: MonoTransformer[A, Try[B]]): Capture[B] = ???
 
@@ -987,6 +1004,58 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 					f(a)
 				} catch {
 					case NonFatal(e) => Task_fail(e)
+				}
+			}
+		}
+
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Capture[B] = {
+			checkWithin()
+			state.fold[Capture[B]] {
+				new Captor[B] with MonoObserver[A] {
+					thisCaptor.triggerSync(this)
+
+					override def onSuccess(a: A): Unit = captureSync(transformer.mapSuccess(a))
+
+					override def onError(ex: Throwable): Unit = captureSync(transformer.mapError(ex))
+				}
+			} { ex => Keeper(transformer.mapError(ex)) } { a => Keeper(transformer.mapSuccess(a)) }
+		}
+
+		override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Capture[B] = {
+			checkWithin()
+			state.fold[Capture[B]] {
+				new Captor[B] with MonoObserver[A] {
+					thisCaptor.triggerSync(this)
+
+					override def onSuccess(a: A): Unit = {
+						var succeeded = true
+						val b = try transformer.mapSuccess(a) catch {
+							case NonFatal(e) =>
+								succeeded = false
+								trapSync(e)
+								null.asInstanceOf[B]
+						}
+						if succeeded then captureSync(b)
+					}
+
+					override def onError(ex: Throwable): Unit = {
+						var succeeded = true
+						val b = try transformer.mapError(ex) catch {
+							case NonFatal(e) =>
+								succeeded = false
+								trapSync(e)
+								null.asInstanceOf[B]
+						}
+						if succeeded then captureSync(b)
+					}
+				}
+			} { ex =>
+				try Keeper(transformer.mapError(ex)) catch {
+					case NonFatal(e) => Failed(e)
+				}
+			} { a =>
+				try Keeper(transformer.mapSuccess(a)) catch {
+					case NonFatal(e) => Failed(e)
 				}
 			}
 		}
@@ -1437,6 +1506,18 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
+		override def reconcile[B](transformer: MonoTransformer[A, B]): Keeper[B] = {
+			checkWithin()
+			Keeper(transformer.mapSuccess(value))
+		}
+
+		override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Capture[B] = {
+			checkWithin()
+			try Keeper(transformer.mapSuccess(value)) catch {
+				case NonFatal(e) => Failed(e)
+			}
+		}
+
 		override def transform[B](f: MonoTransformer[A, Try[B]]): Capture[B] = {
 			checkWithin()
 			f.mapSuccess(value) match {
@@ -1524,6 +1605,18 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		override def flatMapGuarded[B](f: Nothing => Task[B]): Task[B] = Task_fail(exception)
 
 		// override def reconcile: Capture[Try[Nothing]] = Keeper(Failure(exception))
+
+		override def reconcile[B](transformer: MonoTransformer[Nothing, B]): Keeper[B] = {
+			checkWithin()
+			Keeper(transformer.mapError(exception))
+		}
+
+		override def reconcileGuarded[B](transformer: MonoTransformer[Nothing, B]): Capture[B] = {
+			checkWithin()
+			try Keeper(transformer.mapError(exception)) catch {
+				case NonFatal(e) => Failed(e)
+			}
+		}
 
 		override def transform[B](f: MonoTransformer[Nothing, Try[B]]): Capture[B] = {
 			checkWithin()

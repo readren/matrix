@@ -1,11 +1,12 @@
 package readren.consensus
 package nio2
 
+import readren.consensus.protocol.GracefullyReleased
 import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
 import readren.nexus.cluster.serialization.*
 
 import java.io.Closeable
-import java.nio.channels.AsynchronousSocketChannel
+import java.nio.channels.{AsynchronousSocketChannel, ClosedChannelException}
 import java.util.concurrent.TimeUnit
 import scala.collection.mutable
 import scala.util.{Success, Try}
@@ -123,17 +124,22 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 			}
 		}
 
-		/** Dispatches one client RPC to the currently bound [[ParticipantInboundPort]] under [[inFlightRequestCount]] accounting, transmits the reply on success, and enforces [[ClusterBridgeConfig.maxInFlightClientRequestsPerConnection]] backpressure. */
+		/** Dispatches one client RPC to the currently bound [[ParticipantInboundPort]] under [[inFlightRequestCount]] accounting, transmits the reply on success, enforces [[ClusterBridgeConfig.maxInFlightClientRequestsPerConnection]] backpressure, and closes `stagedResources` when the request is rejected or abandoned prior to adoption. */
 		private inline def dispatchClientRpc[R](
+			requestName: String,
+			corrId: CorrelationId,
+			stagedResources: Receiver.StagedResources,
 			inline invokeParticipantInboundPort: ParticipantInboundPort => sequencer.Capture[R],
 			inline buildReply: R => ClusterWireMessage
 		): Unit = {
-			if isConnected && !isBridgeClosed() then {
+			if !isConnected || isBridgeClosed() then stagedResources.closeQuietly()
+			else {
 				var handedToParticipantInboundPort = false
 				var accountedCompleted = false
 				try {
 					val participantInboundPort = currentParticipantInboundPort()
-					if participantInboundPort != null then {
+					if participantInboundPort == null then stagedResources.closeQuietly()
+					else {
 						inFlightRequestCount += 1
 						handedToParticipantInboundPort = true
 						val cap = invokeParticipantInboundPort(participantInboundPort)
@@ -144,19 +150,31 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 									onRequestCompleted()
 								}
 								if isConnected && !isBridgeClosed() then {
-									transmitter.transmit(buildReply(res), agreedVersion) { _ => () }(using clusterWireMessageSerializer)
+									transmitter.transmit(buildReply(res), agreedVersion) {
+										case PipelinedTransmitter.Delivered => ()
+										case notDelivered: PipelinedTransmitter.NotDelivered =>
+											scribe.debug(s"Client connection failed to deliver $requestName reply (corrId=$corrId): $notDelivered")
+									}(using clusterWireMessageSerializer)
 								}
 							},
-							_ => {
+							cause => {
+								stagedResources.closeQuietly()
 								if !accountedCompleted then {
 									accountedCompleted = true
 									onRequestCompleted()
+								}
+								cause match {
+									case _: GracefullyReleased | _: ClosedChannelException =>
+										scribe.debug(s"Inbound client $requestName (corrId=$corrId) aborted: ${cause.getMessage}", cause)
+									case other =>
+										scribe.warn(s"Inbound client $requestName (corrId=$corrId) failed without reply.", other)
 								}
 							}
 						)
 					}
 				} catch {
 					case NonFatal(e) =>
+						stagedResources.closeQuietly()
 						if handedToParticipantInboundPort && !accountedCompleted then {
 							accountedCompleted = true
 							if inFlightRequestCount > 0 then inFlightRequestCount -= 1
@@ -171,38 +189,40 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		/** Arms single-flight reception on [[receiver]] with `timeout = 0` under the coarse watchdog for client RPC requests and tears down the connection on [[Receiver.Fault]]. */
 		def startReceiving(): Unit = {
 			if isConnected && !isBridgeClosed() then {
-				receiver.receive[ClusterWireMessage](
+				receiver.receiveWithResources[ClientRpcRequest](
 					agreedVersion,
 					0L,
 					TimeUnit.MILLISECONDS
-				) {
-					case SubmitClientCommand(corrId, command, attemptFlag) =>
-						sequencer.run {
-							dispatchClientRpc(
-								_.onCommandFromClient(command, attemptFlag),
-								res => SubmitClientCommandReply(corrId, res)
-							)
-						}
+				) { (outcome, stagedResources) =>
+					outcome match {
+						case SubmitClientCommand(corrId, command, attemptFlag) =>
+							sequencer.run {
+								dispatchClientRpc(
+									"SubmitClientCommand",
+									corrId,
+									stagedResources,
+									_.onCommandFromClient(command, attemptFlag),
+									res => SubmitClientCommandReply(corrId, res)
+								)
+							}
 
-					case SubmitElectorateChange(corrId, reqId, desiredSet) =>
-						sequencer.run {
-							dispatchClientRpc(
-								_.requestElectorateChange(reqId, desiredSet),
-								res => SubmitElectorateChangeReply(corrId, res)
-							)
-						}
+						case SubmitElectorateChange(corrId, reqId, desiredSet) =>
+							sequencer.run {
+								dispatchClientRpc(
+									"SubmitElectorateChange",
+									corrId,
+									stagedResources,
+									_.requestElectorateChange(reqId, desiredSet),
+									res => SubmitElectorateChangeReply(corrId, res)
+								)
+							}
 
-					case fault: Receiver.Fault =>
-						sequencer.run {
-							close()
-						}
-
-					case other: ClusterWireMessage =>
-						closeInboundRequestResourcesQuietly(other)
-						sequencer.run {
-							startReceiving()
-						}
-				}(using clusterWireMessageDeserializer)
+						case fault: Receiver.Fault =>
+							sequencer.run {
+								close()
+							}
+					}
+				}(using clientRpcRequestDeserializer)
 			}
 		}
 

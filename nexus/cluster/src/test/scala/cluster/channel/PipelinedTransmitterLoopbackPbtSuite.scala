@@ -538,7 +538,9 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 					val ver = curVersionFn()
 					val callback = curOnOutcome
 					try {
-						rx.receive[WireEnvelope](ver, curTimeout, curTimeUnit)(callback)
+						rx.receiveWithResources[WireEnvelope](ver, curTimeout, curTimeUnit) { (outcome, _) =>
+							callback(outcome)
+						}
 					} catch {
 						case NonFatal(e) =>
 							lock.synchronized {
@@ -2143,7 +2145,7 @@ class PipelinedTransmitterLoopbackPbtSuite extends ScalaCheckSuite {
 					val rx = new Receiver(serverCh, rxCtx, capacityOfBufferInRing = 64, ringMaxLength = RingLength(16), byteSinkAllocator = new CommonByteSink.DefaultAllocator(inMemoryThreshold = 256))
 					val rxPromise = scala.concurrent.Promise[MixedMsg | Receiver.Fault]()
 					val txPromise = scala.concurrent.Promise[PipelinedTransmitter.Report]()
-					rx.receive[MixedMsg](ProtocolVersion.OF_THIS_PROJECT, 5L, TimeUnit.SECONDS)(r => rxPromise.success(r))
+					rx.receiveWithResources[MixedMsg](ProtocolVersion.OF_THIS_PROJECT, 5L, TimeUnit.SECONDS)((r, _) => rxPromise.success(r))
 					val msg = MixedMsg(BufferByteSource(fixedPayload), payloads.map(p => BufferByteSource(p): ByteSource))
 					tx.transmit(msg, ProtocolVersion.OF_THIS_PROJECT)(r => txPromise.success(r))
 					assertEquals(scala.concurrent.Await.result(txPromise.future, scala.concurrent.duration.Duration(10, TimeUnit.SECONDS)), PipelinedTransmitter.Delivered)
