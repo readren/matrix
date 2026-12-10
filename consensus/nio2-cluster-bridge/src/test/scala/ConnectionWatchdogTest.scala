@@ -90,7 +90,7 @@ class ConnectionWatchdogTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		val completed = timedOutLatch.await(3, TimeUnit.SECONDS)
 		if !completed then {
 			val hs = expiredHandshake.nn
-			fail(s"Expected PendingHandshake timeout callback; currentTick=${watchdog.currentTick}, expiredState=${hs.state.get()}, connectTimeoutTicks=${watchdog.connectTimeoutTicks}, deadlineTick=${hs.deadlineTick}")
+			fail(s"Expected PendingHandshake timeout callback; currentTick=${watchdog.currentTick}, expiredState=${hs.currentState}, connectTimeoutTicks=${watchdog.connectTimeoutTicks}, deadlineTick=${hs.deadlineTick}")
 		}
 		assertEquals(timeoutCount.get(), 1)
 		assert(!expiredHandshake.nn.tryComplete(), "Expired handshake must reject subsequent tryComplete")

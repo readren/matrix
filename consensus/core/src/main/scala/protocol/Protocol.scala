@@ -81,11 +81,11 @@ def ElectionRank_nameOf(rank: ElectionRank): String = {
 /** Outcome of an electorate change request.
  * Parameterless cases are compiled as static singleton values, eliminating allocation overhead across consensus transitions.
  * @param isTerminal true if the response represents a terminal outcome (completed or already matching) that satisfies the requester; false otherwise.
- * @param suggestedParticipants candidate participants to attempt contacting next upon non-terminal rejection or redirection, ordered from most to least probable next appropriate target.\
+ * @param suggestedParticipants candidate participants to attempt contacting next upon non-terminal rejection or redirection, exposed covariantly as an [[Iterable]] while backed by an insertion-ordered, deduplicated [[ListSet]] on each concrete variant ordered from most to least probable next appropriate target.\
  * This set is provided on a best-effort, advisory basis and reflects the participant's local, potentially historical consensus state.\
  * It does not guarantee that the suggested participants are currently reachable or still members of the active electorate if cluster reconfiguration occurred while the responder was partitioned or isolated.\
  * Callers should fall back to broader discovery or alternative target pools if contacting the suggested participants fails. */
-enum ElectorateChangeResponse[+P](val isTerminal: Boolean, val suggestedParticipants: ListSet[? <: P]) {
+enum ElectorateChangeResponse[+P](val isTerminal: Boolean, val suggestedParticipants: Iterable[P]) {
 	/** The requested electorate change was successfully replicated to a majority (not necessarily committed). Only participants with the [[LEADER]] role answer this. */
 	case SuccessfullyChanged extends ElectorateChangeResponse[Nothing](true, ListSet.empty)
 
@@ -140,6 +140,20 @@ extension (flag: CommandAttemptFlag) {
 	inline def |(other: CommandAttemptFlag): CommandAttemptFlag = (flag | other).toByte
 	inline def isFallback: Boolean = (flag & FALLBACK) != 0
 	inline def isLeaderVacated: Boolean = (flag & LEADERSHIP_VACATED) == LEADERSHIP_VACATED
+}
+
+/** Opaque 64-bit value memorizing the end-to-end deadline of a client request.\
+ * Erases directly to a primitive `Long` on the JVM; its encoding, units, and timer mechanism are defined solely by the transport implementation that creates and evaluates it. */
+opaque final type RequestDeadline = Long
+
+object RequestDeadline {
+	/** Encodes a transport-defined 64-bit deadline value into an opaque [[RequestDeadline]]. */
+	inline def fromRaw(rawValue: Long): RequestDeadline = rawValue
+
+	extension (deadline: RequestDeadline) {
+		/** Extracts the underlying transport-defined 64-bit representation. */
+		inline def toRaw: Long = deadline
+	}
 }
 
 final val assertionsEnabled: Boolean = classOf[StateInfo].desiredAssertionStatus()

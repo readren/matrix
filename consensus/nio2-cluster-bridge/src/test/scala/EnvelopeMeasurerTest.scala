@@ -22,7 +22,7 @@ class EnvelopeMeasurerTest extends FunSuite {
 
 	private val stringSerializer: Serializer[String] = summon
 	private val stringDeserializer: Deserializer[String] = summon
-	private val wireProtocol = new ClusterWireProtocol(WireTypesFixture)
+	private val wireProtocol = new BridgeWireProtocol(WireTypesFixture)
 	private inline def term(i: Int): Term = i.asInstanceOf[Term]
 
 	/** [[ByteSource]] stub whose payload channels fail immediately if opened during envelope sizing. */

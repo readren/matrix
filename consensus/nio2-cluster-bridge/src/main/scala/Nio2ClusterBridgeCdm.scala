@@ -6,7 +6,6 @@ import readren.consensus.ConsensusClusterBridgeCdm
 import readren.consensus.protocol.*
 import readren.nexus.cluster.channel.PipelinedTransmitter
 import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.service.ChannelOrigin
 import readren.sequencer.*
 
 import java.io.Closeable
@@ -16,31 +15,16 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{Executor, ExecutorService, Executors, ThreadFactory}
 import scala.collection.immutable.ListSet
 import scala.collection.mutable
-import scala.compiletime.deferred
 import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Component definition module implementing [[ConsensusClusterBridgeCdm]] over Java NIO.2 TCP channels.\
  * Coordinates peer and client handshakes, single-threaded [[sequencer]]-confined RPC state, adaptive record-batch encoding, and out-of-line [[ByteSource]] streaming via [[PipelinedTransmitter]] and [[Receiver]].\
  * Upholds both the "Never Block the Sequencer" and "Never Block NIO.2 Socket Threads" invariants: DNS resolution ([[contactAddressOf]]), socket and file lifecycle calls, temporary staging file cleanup, pipelined inbound framing/deserialization continuations, outbound [[PipelinedTransmitter]] serialization, and non-empty [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] batch codec work all execute off [[sequencer]] and off the shared [[AsynchronousChannelGroup]] socket threads; hot-path socket I/O runs with `timeout = 0` and outbound peer RPCs use deadline ticks under a single coarse [[SchedulingExtension]] + [[CoarseClock]] watchdog rather than per-operation kernel or sequencer timers. */
-trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnectionCdm, Nio2ClientConnectionCdm, Nio2ConnectionEstablishmentCdm { thisBridgeCdm =>
+trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, BridgeWireProtocolCdm, Nio2PeerConnectionCdm, Nio2ClientConnectionCdm, Nio2ConnectionEstablishmentCdm { thisBridgeCdm =>
 
 	/** Scheduling sequencer confining all consensus state transitions, RPC bookkeeping, and coarse watchdog ticks for this bridge module. */
 	override val sequencer: SchedulingDoer
-
-	// Abstract serializer givens for the abstract types, synthesized automatically in implementations of this trait.
-	/** Wire serializer for [[ParticipantId]] values exchanged in handshakes, snapshots, and consensus RPCs. */
-	given participantIdSerializer: Serializer[ParticipantId] = deferred
-	/** Wire deserializer for [[ParticipantId]] values exchanged in handshakes, snapshots, and consensus RPCs. */
-	given participantIdDeserializer: Deserializer[ParticipantId] = deferred
-	/** Wire serializer for [[ClientCommand]] payloads carried in log records and client submission RPCs. */
-	given clientCommandSerializer: Serializer[ClientCommand] = deferred
-	/** Wire deserializer for [[ClientCommand]] payloads carried in log records and client submission RPCs. */
-	given clientCommandDeserializer: Deserializer[ClientCommand] = deferred
-	/** Wire serializer for [[StateMachineResponse]] values returned to clients. */
-	given stateMachineResponseSerializer: Serializer[StateMachineResponse] = deferred
-	/** Wire deserializer for [[StateMachineResponse]] values returned to clients. */
-	given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = deferred
 
 	/** Resolves the remote TCP socket address for a peer participant.\
 	 * Always invoked off [[sequencer]] on the bridge's blocking I/O executor, so implementations may perform DNS or directory lookups safely.
@@ -54,8 +38,6 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 	/** Transport, timeout, buffer-ring, and batch-encoding configuration governing this bridge instance. */
 	val bridgeConfig: ClusterBridgeConfig = ClusterBridgeConfig.Default
 
-	/** Wire protocol definitions, discriminators, and derived codecs bound to this component definition module's domain types. */
-	val wireProtocol: ClusterWireProtocol[thisBridgeCdm.type] = new ClusterWireProtocol[thisBridgeCdm.type](thisBridgeCdm)
 	import wireProtocol.{*, given}
 	import Nio2ClusterBridgeCdm.*
 
@@ -106,7 +88,7 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 		/** Off-sequencer executor pool, [[AsynchronousChannelGroup]], and socket/executor teardown runtime. */
 		private val transportRuntime: TransportRuntime[ClusterWireMessage] = new TransportRuntime[ClusterWireMessage](
 			blockingIoExecutor = blockingIoExecutorFor(boundParticipantId),
-			batchCodecExecutor = newBatchCodecExecutor(boundParticipantId),
+			batchCodecExecutorService = newBatchCodecExecutor(boundParticipantId),
 			channelGroup = bridgeConfig.channelGroup.getOrElse(newChannelGroup(boundParticipantId)),
 			ownsChannelGroup = bridgeConfig.channelGroup.isEmpty,
 			bridgeConfig = bridgeConfig
@@ -114,7 +96,11 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 		/** Sequencer-confined measurement-only envelope byte-length measurer for batch placement headroom calculation. */
 		private val envelopeMeasurer: EnvelopeMeasurer[thisBridgeCdm.type] = new EnvelopeMeasurer[thisBridgeCdm.type](wireProtocol, bridgeConfig.sizeOfBuffersInRing)
 		/** Sequencer-confined per-record encoding cache shared across unaligned follower batches on this bridge instance. */
-		private[nio2] val encodedRecordCache: EncodedRecordCache = new EncodedRecordCache(bridgeConfig.encodedRecordCacheMaxBytes)
+		private val encodedRecordCache: EncodedRecordCache = new EncodedRecordCache(bridgeConfig.encodedRecordCacheMaxBytes)
+
+		/** Returns the count of cached `Ready` entries in [[encodedRecordCache]] (for diagnostics and testing). */
+		private[nio2] def encodedRecordCacheReadyEntryCount: Int = encodedRecordCache.readyEntryCount
+
 		/** Coarse watchdog clock, stall sweep runner, and handshake timeout tracker. */
 		private val watchdog: ConnectionWatchdog = new ConnectionWatchdog(
 			sequencer,
@@ -128,7 +114,6 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 			boundParticipantId,
 			peerId => new PeerConnection(
 				peerId,
-				ChannelOrigin.INITIATED,
 				transportRuntime,
 				watchdog,
 				envelopeMeasurer,
@@ -187,14 +172,14 @@ trait Nio2ClusterBridgeCdm extends ConsensusClusterBridgeCdm, Nio2PeerConnection
 			}
 		}
 
-		/** Opens the server socket channel on [[localBindAddress]] bound to [[TransportRuntime.channelGroup]] (if not already started) and begins accepting inbound peer and client connections.\
+		/** Opens the server socket channel on [[localBindAddress]] via [[TransportRuntime.openServerChannel]] (if not already started) and begins accepting inbound peer and client connections.\
 		 * Bootstrap-only method intended to be called from host initialization outside [[sequencer]]. */
 		def start(): Unit = connectionEstablishment.startAccepting()
 
 		/** Returns the actual bound local [[SocketAddress]] of the active server channel (useful when [[localBindAddress]] uses ephemeral port `0`), falling back to [[localBindAddress]] if not open. */
 		def localAddress: SocketAddress = connectionEstablishment.localAddress
 
-		/** Stops accepting new connections, cancels the coarse watchdog, and schedules orderly off-sequencer teardown of the server socket, all peer/client/handshake sockets, the batch codec executor, and any bridge-owned [[TransportRuntime.channelGroup]]. */
+		/** Stops accepting new connections, cancels the coarse watchdog, and schedules orderly off-sequencer teardown of the server socket, all peer/client/handshake sockets, the batch codec executor, and any bridge-owned [[AsynchronousChannelGroup]]. */
 		def close(): Unit = {
 			isClosed = true
 			val ssc = connectionEstablishment.stopServerChannel()

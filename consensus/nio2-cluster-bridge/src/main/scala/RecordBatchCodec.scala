@@ -44,7 +44,7 @@ final class EncodedRecordBatch(
 	def writeInlineTo(writer: Serializer.Writer): Unit = payload.writeInlineTo(writer)
 }
 
-/** Wire-level representation of the record batch carried by [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]]. \
+/** Wire-level representation of the record batch carried by [[ClusterWireSchema.AppendRecords]] and [[ClusterWireSchema.InstallSnapshot]]. \
  * Separates the resulting wire placement and reference-deduplication scope ([[RecordBatch.Records]], [[RecordBatch.EncodedInline]], and [[RecordBatch.EncodedOutOfLine]]) from the unstaged-vs-staged encoding and execution-context strategy ([[RecordBatchEncodingStrategy]]).*/
 sealed trait RecordBatch
 
@@ -78,7 +78,7 @@ object RecordBatch {
 
 	/** Pre-encoded batch transmitted out-of-line as a trailing [[ByteSource]] skeleton stream plus deferred nested [[ByteSource]] handles with an isolated per-record deduplication scope ([[ISOLATED_OUT_OF_LINE_STREAM_DISCRIMINATOR]]).
 	 * On outbound, produced by [[RecordBatchCodec.place]] when the pre-encoded skeleton byte length exceeds the negotiated inline threshold, and serialized as a declared byte length plus `O(1)` deferred bundle header via [[ByteSourceWriter]].
-	 * On inbound, instantiated by [[ClusterWireProtocol.recordBatchDeserializer]] from [[ByteSourceReader]] so [[Nio2ClusterBridgeCdm.Nio2ClusterBridge]] can decode the sealed skeleton stream off the sequencer thread via [[RecordBatchCodec.decodeOutOfLine]]. */
+	 * On inbound, instantiated by [[BridgeWireProtocol.recordBatchDeserializer]] from [[ByteSourceReader]] so [[Nio2ClusterBridgeCdm.Nio2ClusterBridge]] can decode the sealed skeleton stream off the sequencer thread via [[RecordBatchCodec.decodeOutOfLine]]. */
 	final case class EncodedOutOfLine(source: ByteSource, nestedByteSources: IArray[ByteSource] = IArray.empty) extends RecordBatch {
 		// Trailing-stream framing skips 0-byte sources without emitting stream chunks, and even an empty IArray[Record] encodes to at least 1 byte;
 		// thus a non-positive ByteSource size cannot represent a valid serialized batch.

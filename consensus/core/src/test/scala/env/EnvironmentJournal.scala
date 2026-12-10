@@ -89,7 +89,11 @@ object EnvOperation {
 	final case class SubmitClientCommand(targetNode: NodeId, client: String, serial: Option[Int], attemptFlag: CommandAttemptFlag) extends EnvOperation
 
 	/** Submits an electorate change proposal to `targetNode` requesting `desiredParticipants`. */
-	final case class SubmitElectorateChange(targetNode: NodeId, desiredParticipants: Set[NodeId]) extends EnvOperation
+	final case class SubmitElectorateChange(
+		targetNode: NodeId,
+		desiredParticipants: Set[NodeId],
+		requestId: Option[ElectorateChangeRequestId] = None
+	) extends EnvOperation
 
 	/** Updates dynamic environment settings and storage auto-succeed thresholds. */
 	final case class UpdateDynamicSettings(
@@ -270,7 +274,7 @@ class EnvironmentJournal(env: ConsensusEnvironment) {
 		case EnvOperation.RestartNode(node) => env.restartNode(node)
 		case EnvOperation.StartAllNodes => env.startAllNodes()
 		case EnvOperation.SubmitClientCommand(target, client, serial, flag) => env.submitClientCommand(target, client, serial, flag)
-		case EnvOperation.SubmitElectorateChange(target, desired) => env.submitElectorateChange(target, desired)
+		case EnvOperation.SubmitElectorateChange(target, desired, reqId) => env.submitElectorateChange(target, desired, reqId)
 		case EnvOperation.UpdateDynamicSettings(retries, retention, term, idx, target) => env.updateDynamicSettings(retries, retention, term, idx, target)
 		case EnvOperation.ToggleStorageAutoSucceed(target) => env.storage.toggleStorageAutoSucceed(target)
 		case EnvOperation.UpdateProbableParticipants(target, peers) => env.updateProbableParticipants(target, peers)

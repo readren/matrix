@@ -62,7 +62,7 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 
 		/** Unregisters a closed [[ClientConnection]] from the active client set. */
-		def remove(client: ClientConnection): Unit = clientConnections.remove(client)
+		private def remove(client: ClientConnection): Unit = clientConnections.remove(client)
 
 		/** Detaches all active client connections, appends their sockets to `socketsToClose`, and clears [[clientConnections]]. */
 		def detachAllForShutdown(socketsToClose: mutable.ArrayBuffer[Closeable]): Unit = {
@@ -73,7 +73,7 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 	}
 
-	/** Active inbound client TCP connection handling [[ClusterWireProtocol.SubmitClientCommand]] and [[ClusterWireProtocol.SubmitElectorateChange]] requests on [[sequencer]].
+	/** Active inbound client TCP connection handling [[ClusterWireSchema.SubmitClientCommand]] and [[ClusterWireSchema.SubmitElectorateChange]] requests on [[sequencer]].
 	 * @param channel the underlying NIO.2 [[AsynchronousSocketChannel]] for this client session.
 	 * @param receiver the single-flight [[Receiver]] reading inbound client requests.
 	 * @param transmitter the pipelined [[PipelinedTransmitter]] sending replies back to the client.
@@ -84,12 +84,12 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 	 * @param isBridgeClosed predicate returning `true` once the owning bridge has begun shutting down.
 	 * @param currentParticipantInboundPort accessor returning the currently bound [[ParticipantInboundPort]] or `null` when unbound.
 	 * @param onClosed callback invoked on [[sequencer]] when this client connection closes to remove it from [[ClientRegistry]]. */
-	private[nio2] final class ClientConnection(
+	private final class ClientConnection(
 		override val channel: AsynchronousSocketChannel,
-		val receiver: Receiver,
-		val transmitter: PipelinedTransmitter[ClusterWireMessage],
+		receiver: Receiver,
+		transmitter: PipelinedTransmitter[ClusterWireMessage],
 		override val watchdogMonitor: ChannelIoWatchdogMonitor,
-		val agreedVersion: ProtocolVersion,
+		agreedVersion: ProtocolVersion,
 		watchdog: ConnectionWatchdog,
 		transportRuntime: TransportRuntime[ClusterWireMessage],
 		isBridgeClosed: () => Boolean,
@@ -97,7 +97,7 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		onClosed: ClientConnection => Unit
 	) extends WatchedSocketChannel {
 		/** `true` while this client connection remains open and tracked for inbound request reception. */
-		var isConnected: Boolean = true
+		private var isConnected: Boolean = true
 		/** Number of dispatched client RPCs whose response [[sequencer.Capture]] has not yet completed. */
 		private var inFlightRequestCount: Int = 0
 		/** `true` when inbound reception was paused upon reaching [[ClusterBridgeConfig.maxInFlightClientRequestsPerConnection]] and must resume when an in-flight request completes. */
@@ -234,7 +234,7 @@ private[nio2] trait Nio2ClientConnectionCdm { thisCdm: Nio2ClusterBridgeCdm =>
 		}
 
 		/** Marks the client connection disconnected, notifies [[onClosed]], detaches from [[ConnectionWatchdog]], and offloads closing its [[AsynchronousSocketChannel]] onto [[TransportRuntime.blockingIoExecutor]]. */
-		def close(): Unit = {
+		private def close(): Unit = {
 			isConnected = false
 			onClosed(this)
 			watchdog.untrackClientChannel(this)

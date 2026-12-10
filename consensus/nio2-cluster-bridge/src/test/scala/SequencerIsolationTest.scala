@@ -20,6 +20,7 @@ import java.nio.file.{Files, Path}
 import java.util.Comparator
 import java.util.concurrent.*
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import scala.collection.immutable.ListSet
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, Promise}
 import scala.util.Success
@@ -172,7 +173,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			strSerializer.serialize(resp, writer)
 		}
 
-		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = (reader: Deserializer.Reader) => {
+		given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = (reader: Deserializer.Reader) => {
 			checkNotOnSequencer("stateMachineResponseDeserializer.deserialize")
 			strDeserializer.deserialize(reader)
 		}
@@ -470,7 +471,15 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		val peerSock = SocketChannel.open(receiverNode.bridge.localAddress)
 		val clientSock = SocketChannel.open(receiverNode.bridge.localAddress)
 		try {
-			import receiverNode.wireProtocol.{*, given}
+			val fullProto = new TestClusterWireProtocol[receiverNode.type](receiverNode)(using
+				receiverNode.participantIdSerializer,
+				receiverNode.participantIdDeserializer,
+				receiverNode.clientCommandSerializer,
+				receiverNode.clientCommandDeserializer,
+				receiverNode.stateMachineResponseSerializer,
+				receiverNode.stateMachineResponseDeserializer
+			)
+			import fullProto.{*, given}
 			val msgSer = clusterWireMessageSerializer.asInstanceOf[Serializer[Any]]
 			val msgDeser = clusterWireMessageDeserializer.asInstanceOf[Deserializer[Any]]
 
@@ -850,7 +859,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		nodeA.start()
 		nodeB.start()
 
-		val client = new ClusterClient[nodeA.type](nodeA)(nodeA.bridge.localAddress, config)
+		val client = new SingleNodeClientProbe[nodeA.type](nodeA)(nodeA.bridge.localAddress, config)(using nodeA.stateMachineResponseDeserializer)
 		try {
 			// Establish active peer connection and active client connection on nodeA.
 			val peerRpc = Promise[StateInfo]()
@@ -887,12 +896,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		}
 	}
 
-	test("ClusterClient.startReceiving processes 2500 pipelined ClientRpcResponse messages in O(1) stack depth") {
+	test("Nio2ClusterCommandClientSdm processes 2500 pipelined SubmitClientCommandReply messages in O(1) stack depth") {
 		SchedulingDoerProviderFixtures.allSchedulingProviders.head.withProvider { schedulerDp =>
 			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
-			val config = ClusterBridgeConfig(sizeOfBuffersInRing = 8192, receiverTimeout = 10000L)
-			val dummyCdm = new InstrumentedNode("cli-cdm", schedulerDp, addressMap, config)
-			import dummyCdm.wireProtocol.{*, given}
+			val transportConfig = ClusterBridgeConfig(sizeOfBuffersInRing = 8192, receiverTimeout = 10000L)
+			val dummyCdm = new InstrumentedNode("cli-cdm", schedulerDp, addressMap, transportConfig)
+			val fullProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+				dummyCdm.participantIdSerializer,
+				dummyCdm.participantIdDeserializer,
+				dummyCdm.clientCommandSerializer,
+				dummyCdm.clientCommandDeserializer,
+				dummyCdm.stateMachineResponseSerializer,
+				dummyCdm.stateMachineResponseDeserializer
+			)
+			import fullProto.{*, given}
 			val msgSer = clusterWireMessageSerializer.asInstanceOf[Serializer[Any]]
 			val msgDeser = clusterWireMessageDeserializer.asInstanceOf[Deserializer[Any]]
 
@@ -908,20 +925,44 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 				}
 			})
 
-			val client = new ClusterClient[dummyCdm.type](dummyCdm)(serverSocket.getLocalAddress, config)
+			object PipelinedClientSdm extends Nio2ClusterCommandClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = BinaryPayloadCommand
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("pipelined-client-seq")
+				override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config(
+					transportConfig = transportConfig,
+					commandTimeout = 15000L
+				)
+				override given clientCommandSerializer: Serializer[ClientCommand] = dummyCdm.clientCommandSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = dummyCdm.participantIdDeserializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = dummyCdm.stateMachineResponseDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = serverSocket.getLocalAddress
+			}
+			val client = new PipelinedClientSdm.ClusterCommandClient(ListSet("srv"))
 			try {
-				val connectFut = client.connect()
+				val count = 2500
+				val responsePromises = IndexedSeq.fill(count)(Promise[PipelinedClientSdm.Processed]())
+				PipelinedClientSdm.sequencer.run {
+					var idx = 0
+					while idx < count do {
+						val promise = responsePromises(idx)
+						client.submit(BinaryPayloadCommand(s"cmd-${idx + 1}", BufferByteSource(Array.emptyByteArray))).andThen(
+							promise.success,
+							promise.failure
+						)
+						idx += 1
+					}
+				}
+
 				val srvSock = Await.result(acceptedFuture.future, 5.seconds)
 				try {
 					val hs = readWirePackage(srvSock, msgDeser).asInstanceOf[ClientHandshake]
 					assert(hs.supportedVersions.contains(ProtocolVersion.OF_THIS_PROJECT))
-					srvSock.write(ByteBuffer.wrap(encodeWirePackage(HandshakeAck("srv", ProtocolVersion.OF_THIS_PROJECT, config.localReceiverControlCapacity), msgSer)))
-					Await.result(connectFut, 5.seconds)
-
-					val count = 2500
-					val responseFutures = (1 to count).map { i =>
-						client.sendCommand(BinaryPayloadCommand(s"cmd-$i", BufferByteSource(Array.emptyByteArray)))
-					}
+					srvSock.write(ByteBuffer.wrap(encodeWirePackage(HandshakeAck("srv", ProtocolVersion.OF_THIS_PROJECT, transportConfig.localReceiverControlCapacity), msgSer)))
 
 					// Drain the 2,500 outbound SubmitClientCommand frames and write all 2,500 SubmitClientCommandReply frames back.
 					val repliesOut = new ByteArrayOutputStream()
@@ -932,14 +973,15 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 					val replyBuf = ByteBuffer.wrap(repliesOut.toByteArray)
 					while replyBuf.hasRemaining do srvSock.write(replyBuf)
 
-					for (fut, idx) <- responseFutures.zipWithIndex do {
-						val resp = Await.result(fut, 10.seconds)
-						assert(resp.isInstanceOf[dummyCdm.Processed], s"Unexpected response at $idx: $resp")
+					for (promise, idx) <- responsePromises.zipWithIndex do {
+						val resp = Await.result(promise.future, 10.seconds)
+						assertEquals(resp, PipelinedClientSdm.Processed(1L, "ok"), s"Unexpected response at $idx: $resp")
 					}
 				} finally {
 					try srvSock.close() catch { case _: Throwable => () }
 				}
 			} finally {
+				dummyCdm.stop()
 				client.close()
 				try serverSocket.close() catch { case _: Throwable => () }
 			}
@@ -1140,13 +1182,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val acceptedPromise = Promise[SocketChannel]()
 		Thread.ofVirtual().start(() => {
@@ -1256,13 +1305,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val acceptedPromise = Promise[SocketChannel]()
 		Thread.ofVirtual().start(() => {
@@ -1450,7 +1506,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		}
 	}
 
-	testWithSchedulingProvider("External vs owned AsynchronousChannelGroup lifecycle for Nio2ClusterBridge and ClusterClient") { schedulerDp =>
+	testWithSchedulingProvider("External vs owned AsynchronousChannelGroup lifecycle for Nio2ClusterBridge, Nio2ClusterCommandClientSdm, and Nio2ClusterAdminClientSdm") { schedulerDp =>
 		val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 		val externalGroup = AsynchronousChannelGroup.withFixedThreadPool(1, (r: Runnable) => {
 			val t = new Thread(r, "external-shared-nio2")
@@ -1459,32 +1515,110 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		})
 
 		try {
-			val extConfig = ClusterBridgeConfig(channelGroup = Maybe.some(externalGroup))
-			val ownedConfig = ClusterBridgeConfig(channelGroup = Maybe.empty, channelGroupThreadCount = 2)
+			val extBridgeConfig = ClusterBridgeConfig(channelGroup = Maybe.some(externalGroup))
+			val ownedBridgeConfig = ClusterBridgeConfig(channelGroup = Maybe.empty, channelGroupThreadCount = 2)
 
-			val extNode = new InstrumentedNode("ext-cg-node", schedulerDp, addressMap, extConfig)
-			val ownedNode = new InstrumentedNode("owned-cg-node", schedulerDp, addressMap, ownedConfig)
+			val extNode = new InstrumentedNode("ext-cg-node", schedulerDp, addressMap, extBridgeConfig)
+			val ownedNode = new InstrumentedNode("owned-cg-node", schedulerDp, addressMap, ownedBridgeConfig)
 			extNode.start()
 			ownedNode.start()
 
-			val extClient = new ClusterClient[extNode.type](extNode)(extNode.bridge.localAddress, extConfig)
-			val ownedClient = new ClusterClient[ownedNode.type](ownedNode)(ownedNode.bridge.localAddress, ownedConfig)
-			Await.result(extClient.connect(3000L), 5.seconds)
-			Await.result(ownedClient.connect(3000L), 5.seconds)
+			object ExtCmdSdm extends Nio2ClusterCommandClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = BinaryPayloadCommand
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("ext-cmd-client-seq")
+				override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config(transportConfig = extBridgeConfig)
+				override given clientCommandSerializer: Serializer[ClientCommand] = extNode.clientCommandSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = extNode.participantIdDeserializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = extNode.stateMachineResponseDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = extNode.bridge.localAddress
+			}
+			object ExtAdminSdm extends Nio2ClusterAdminClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("ext-admin-client-seq")
+				override val clientConfig: Nio2ClusterAdminClientSdm.Config = Nio2ClusterAdminClientSdm.Config(transportConfig = extBridgeConfig)
+				override given participantIdSerializer: Serializer[ParticipantId] = extNode.participantIdSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = extNode.participantIdDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = extNode.bridge.localAddress
+			}
+			object OwnedCmdSdm extends Nio2ClusterCommandClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = BinaryPayloadCommand
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("owned-cmd-client-seq")
+				override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config(transportConfig = ownedBridgeConfig)
+				override given clientCommandSerializer: Serializer[ClientCommand] = ownedNode.clientCommandSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = ownedNode.participantIdDeserializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = ownedNode.stateMachineResponseDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = ownedNode.bridge.localAddress
+			}
+			object OwnedAdminSdm extends Nio2ClusterAdminClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("owned-admin-client-seq")
+				override val clientConfig: Nio2ClusterAdminClientSdm.Config = Nio2ClusterAdminClientSdm.Config(transportConfig = ownedBridgeConfig)
+				override given participantIdSerializer: Serializer[ParticipantId] = ownedNode.participantIdSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = ownedNode.participantIdDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = ownedNode.bridge.localAddress
+			}
 
-			extClient.close()
-			extNode.stop()
-			Thread.sleep(100L)
-			assert(!externalGroup.isShutdown, "Externally injected AsynchronousChannelGroup must NEVER be shut down by bridge or client")
+			val extCmdClient = new ExtCmdSdm.ClusterCommandClient(ListSet("ext-cg-node"))
+			val extAdminClient = new ExtAdminSdm.ClusterAdminClient(ListSet("ext-cg-node"))
+			val ownedCmdClient = new OwnedCmdSdm.ClusterCommandClient(ListSet("owned-cg-node"))
+			val ownedAdminClient = new OwnedAdminSdm.ClusterAdminClient(ListSet("owned-cg-node"))
+			try {
+				val extCmdPromise = Promise[ExtCmdSdm.Processed]()
+				ExtCmdSdm.sequencer.run {
+					extCmdClient.submit(BinaryPayloadCommand("cg-ext", BufferByteSource(Array.emptyByteArray))).andThen(extCmdPromise.success, extCmdPromise.failure)
+				}
+				val extAdminPromise = Promise[ElectorateChangeResponse[String]]()
+				ExtAdminSdm.sequencer.run {
+					extAdminClient.requestElectorateChange("req-cg-ext", Set("ext-cg-node")).andThen(extAdminPromise.success, extAdminPromise.failure)
+				}
+				val ownedCmdPromise = Promise[OwnedCmdSdm.Processed]()
+				OwnedCmdSdm.sequencer.run {
+					ownedCmdClient.submit(BinaryPayloadCommand("cg-owned", BufferByteSource(Array.emptyByteArray))).andThen(ownedCmdPromise.success, ownedCmdPromise.failure)
+				}
+				val ownedAdminPromise = Promise[ElectorateChangeResponse[String]]()
+				OwnedAdminSdm.sequencer.run {
+					ownedAdminClient.requestElectorateChange("req-cg-owned", Set("owned-cg-node")).andThen(ownedAdminPromise.success, ownedAdminPromise.failure)
+				}
 
-			ownedClient.close()
-			ownedNode.stop()
-			val ping = new CountDownLatch(1)
-			ownedNode.sequencer.run(ping.countDown())
-			assert(ping.await(5, TimeUnit.SECONDS))
-			// Verify client/bridge work cleanly with owned groups without hanging sequencer.
-			ownedNode.assertNoViolations()
-			extNode.assertNoViolations()
+				assertEquals(Await.result(extCmdPromise.future, 5.seconds), ExtCmdSdm.Processed(1L, "ok:cg-ext"))
+				assertEquals(Await.result(extAdminPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(ownedCmdPromise.future, 5.seconds), OwnedCmdSdm.Processed(1L, "ok:cg-owned"))
+				assertEquals(Await.result(ownedAdminPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+
+				extCmdClient.close()
+				extAdminClient.close()
+				extNode.stop()
+				Thread.sleep(100L)
+				assert(!externalGroup.isShutdown, "Externally injected AsynchronousChannelGroup must NEVER be shut down by bridge or clients")
+
+				ownedCmdClient.close()
+				ownedAdminClient.close()
+				ownedNode.stop()
+				val ping = new CountDownLatch(1)
+				ownedNode.sequencer.run(ping.countDown())
+				assert(ping.await(5, TimeUnit.SECONDS))
+				ownedNode.assertNoViolations()
+				extNode.assertNoViolations()
+			} finally {
+				extCmdClient.close()
+				extAdminClient.close()
+				ownedCmdClient.close()
+				ownedAdminClient.close()
+				extNode.stop()
+				ownedNode.stop()
+			}
 		} finally {
 			externalGroup.shutdownNow()
 		}
@@ -1589,13 +1723,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val acceptedPromise = Promise[SocketChannel]()
 		Thread.ofVirtual().start(() => {
@@ -1678,13 +1819,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val acceptedPromise = Promise[SocketChannel]()
 		Thread.ofVirtual().start(() => {
@@ -1777,13 +1925,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val acceptedPromise = Promise[SocketChannel]()
 		Thread.ofVirtual().start(() => {
@@ -1862,13 +2017,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val expectedInfo = StateInfo(term(2), ER_CANDIDATE, term(2), 4L, term(2), 3L)
 		val peerWorker = Thread.ofVirtual().start(() => {
@@ -1957,13 +2119,20 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			override given clientCommandSerializer: Serializer[BinaryPayloadCommand] = (_, _) => ()
 			override given clientCommandDeserializer: Deserializer[BinaryPayloadCommand] = _ => BinaryPayloadCommand("", BufferByteSource(Array.emptyByteArray))
 			override given stateMachineResponseSerializer: Serializer[String] = strSerializer
-			override given stateMachineResponseDeserializer: Deserializer[String] = strDeserializer
 			override def contactAddressOf(id: String): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		}
-		val msgSer = dummyCdm.wireProtocol.clusterWireMessageSerializer
-		val msgDeser = dummyCdm.wireProtocol.clusterWireMessageDeserializer
-		import dummyCdm.wireProtocol.*
+		val dummyProto = new TestClusterWireProtocol[dummyCdm.type](dummyCdm)(using
+			dummyCdm.participantIdSerializer,
+			dummyCdm.participantIdDeserializer,
+			dummyCdm.clientCommandSerializer,
+			dummyCdm.clientCommandDeserializer,
+			dummyCdm.stateMachineResponseSerializer,
+			strDeserializer
+		)
+		val msgSer = dummyProto.clusterWireMessageSerializer
+		val msgDeser = dummyProto.clusterWireMessageDeserializer
+		import dummyProto.*
 
 		val releasePeerLatch = new CountDownLatch(1)
 		val peerWorker = Thread.ofVirtual().start(() => {
@@ -2103,7 +2272,15 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 		val server = new InstrumentedNode("bp-server", schedulerDp, addressMap, config)
 		server.start()
 
-		import server.wireProtocol.{*, given}
+		val fullProto = new TestClusterWireProtocol[server.type](server)(using
+			server.participantIdSerializer,
+			server.participantIdDeserializer,
+			server.clientCommandSerializer,
+			server.clientCommandDeserializer,
+			server.stateMachineResponseSerializer,
+			server.stateMachineResponseDeserializer
+		)
+		import fullProto.{*, given}
 		val msgSer = clusterWireMessageSerializer
 		val msgDeser = clusterWireMessageDeserializer
 

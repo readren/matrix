@@ -53,6 +53,11 @@ class SimulatedStorageSubsystem(env: ConsensusEnvironment) {
 		pendingPersistenceMap(p.opId) = p
 	}
 
+	/** Removes all pending persistence operations owned by `nodeId` without invoking completion callbacks. */
+	private[env] def discardPendingPersistenceFor(nodeId: NodeId): Unit = {
+		pendingPersistenceMap.filterInPlace((_, p) => p.nodeId != nodeId)
+	}
+
 	/** Returns all currently suspended persistence operations across the cluster, ordered by `opId`. */
 	def pendingPersistenceOperations: Seq[PendingPersistence] = pendingPersistenceMap.values.toSeq.sortBy(_.opId)
 

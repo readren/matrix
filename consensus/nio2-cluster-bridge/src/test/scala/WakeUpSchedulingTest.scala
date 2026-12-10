@@ -32,7 +32,6 @@ class WakeUpSchedulingTest extends FunSuite with SchedulingDoerProviderSuiteSupp
 		override given clientCommandSerializer: readren.nexus.cluster.serialization.Serializer[ClientCommand] = strSer
 		override given clientCommandDeserializer: readren.nexus.cluster.serialization.Deserializer[ClientCommand] = strDeser
 		override given stateMachineResponseSerializer: readren.nexus.cluster.serialization.Serializer[StateMachineResponse] = strSer
-		override given stateMachineResponseDeserializer: readren.nexus.cluster.serialization.Deserializer[StateMachineResponse] = strDeser
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)

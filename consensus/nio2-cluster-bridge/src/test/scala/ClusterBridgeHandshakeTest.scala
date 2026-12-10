@@ -38,7 +38,6 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 		override given clientCommandSerializer: Serializer[ClientCommand] = strSer
 		override given clientCommandDeserializer: Deserializer[ClientCommand] = strDeser
 		override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSer
-		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeser
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress = peerAddressMap.getOrElse(id, new InetSocketAddress("127.0.0.1", 0))
 		override def localBindAddress: SocketAddress = bindAddress
@@ -68,11 +67,11 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 			val transmitter = new PipelinedTransmitter[sdm.wireProtocol.ClusterWireMessage](clientChannel, transmitterContext)
 			val receiver = new Receiver(clientChannel, receiverContext)
 
-			val promise = Promise[sdm.wireProtocol.ClusterWireMessage]()
-			receiver.receive[sdm.wireProtocol.ClusterWireMessage](ProtocolVersion(1), 5, TimeUnit.SECONDS) {
-				case msg: sdm.wireProtocol.ClusterWireMessage => promise.success(msg)
+			val promise = Promise[sdm.wireProtocol.HandshakeResponse]()
+			receiver.receive[sdm.wireProtocol.HandshakeResponse](ProtocolVersion(1), 5, TimeUnit.SECONDS) {
+				case msg: sdm.wireProtocol.HandshakeResponse => promise.success(msg)
 				case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Fault: $fault"))
-			}(using sdm.wireProtocol.clusterWireMessageDeserializer)
+			}(using sdm.wireProtocol.handshakeResponseDeserializer)
 
 			val handshake = sdm.wireProtocol.PeerHandshake("client-peer", Set(ProtocolVersion(1)), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
 			transmitter.transmit(handshake, ProtocolVersion(1)) { _ => () }(using sdm.wireProtocol.clusterWireMessageSerializer)
@@ -115,11 +114,11 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 			val transmitter = new PipelinedTransmitter[sdm.wireProtocol.ClusterWireMessage](clientChannel, transmitterContext)
 			val receiver = new Receiver(clientChannel, receiverContext)
 
-			val promise = Promise[sdm.wireProtocol.ClusterWireMessage]()
-			receiver.receive[sdm.wireProtocol.ClusterWireMessage](ProtocolVersion(1), 5, TimeUnit.SECONDS) {
-				case msg: sdm.wireProtocol.ClusterWireMessage => promise.success(msg)
+			val promise = Promise[sdm.wireProtocol.HandshakeResponse]()
+			receiver.receive[sdm.wireProtocol.HandshakeResponse](ProtocolVersion(1), 5, TimeUnit.SECONDS) {
+				case msg: sdm.wireProtocol.HandshakeResponse => promise.success(msg)
 				case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Fault: $fault"))
-			}(using sdm.wireProtocol.clusterWireMessageDeserializer)
+			}(using sdm.wireProtocol.handshakeResponseDeserializer)
 
 			val handshake = sdm.wireProtocol.PeerHandshake("client-peer", Set(ProtocolVersion(999)), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
 			transmitter.transmit(handshake, ProtocolVersion(1)) { _ => () }(using sdm.wireProtocol.clusterWireMessageSerializer)
@@ -137,12 +136,12 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 		}
 	}
 
-	testWithSchedulingProvider("ClusterClient establishes connection via ClientHandshake") { schedulingDoerProvider =>
+	testWithSchedulingProvider("SingleNodeClientProbe establishes connection via ClientHandshake") { schedulingDoerProvider =>
 		val sdm = new TestSdm("server-node", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider)
 		val bridge = new sdm.Nio2ClusterBridge("server-node")
 		bridge.start()
 
-		val client = new ClusterClient(sdm)(bridge.localAddress)
+		val client = new SingleNodeClientProbe(sdm)(bridge.localAddress)
 		try {
 			val connectFuture = client.connect(5000L)
 			Await.result(connectFuture, 5.seconds)
@@ -180,11 +179,11 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 			val transmitter = new PipelinedTransmitter[sdm.wireProtocol.ClusterWireMessage](clientChannel, transmitterContext)
 			val receiver = new Receiver(clientChannel, receiverContext)
 
-			val promise = Promise[sdm.wireProtocol.ClusterWireMessage]()
-			receiver.receive[sdm.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
-				case msg: sdm.wireProtocol.ClusterWireMessage => promise.success(msg)
+			val promise = Promise[sdm.wireProtocol.HandshakeResponse]()
+			receiver.receive[sdm.wireProtocol.HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+				case msg: sdm.wireProtocol.HandshakeResponse => promise.success(msg)
 				case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Fault: $fault"))
-			}(using sdm.wireProtocol.clusterWireMessageDeserializer)
+			}(using sdm.wireProtocol.handshakeResponseDeserializer)
 
 			val handshake = sdm.wireProtocol.PeerHandshake("client-peer", Set(ProtocolVersion(1), ProtocolVersion(2)), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
 			transmitter.transmit(handshake, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using sdm.wireProtocol.clusterWireMessageSerializer)
@@ -231,11 +230,11 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 			val transmitter = new PipelinedTransmitter[sdm.wireProtocol.ClusterWireMessage](clientChannel, transmitterContext)
 			val receiver = new Receiver(clientChannel, receiverContext)
 
-			val promise = Promise[sdm.wireProtocol.ClusterWireMessage]()
-			receiver.receive[sdm.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
-				case msg: sdm.wireProtocol.ClusterWireMessage => promise.success(msg)
+			val promise = Promise[sdm.wireProtocol.HandshakeResponse]()
+			receiver.receive[sdm.wireProtocol.HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+				case msg: sdm.wireProtocol.HandshakeResponse => promise.success(msg)
 				case fault: Receiver.Fault => promise.failure(new RuntimeException(s"Fault: $fault"))
-			}(using sdm.wireProtocol.clusterWireMessageDeserializer)
+			}(using sdm.wireProtocol.handshakeResponseDeserializer)
 
 			val handshake = sdm.wireProtocol.PeerHandshake("client-peer", Set(ProtocolVersion(1)), Receiver.DEFAULT_MAX_SINGLE_FRAME_PACKAGE_PAYLOAD_BYTES)
 			transmitter.transmit(handshake, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using sdm.wireProtocol.clusterWireMessageSerializer)

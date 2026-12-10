@@ -21,6 +21,7 @@ import java.nio.file.{Files, Path}
 import java.util.Comparator
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{TimeUnit, *}
+import scala.collection.immutable.ListSet
 import scala.collection.mutable.ArrayBuffer
 import scala.compiletime.uninitialized
 import scala.concurrent.duration.*
@@ -47,7 +48,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 	private val strSerializer: Serializer[String] = summon
 	private val strDeserializer: Deserializer[String] = summon
 
-	private val wireProtocol = new ClusterWireProtocol(WireTestSdm)
+	private val wireProtocol = new TestClusterWireProtocol(WireTestSdm)
 	import wireProtocol.{*, given}
 
 	private inline def term(i: Int): Term = i.asInstanceOf[Term]
@@ -307,7 +308,6 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		override given clientCommandSerializer: Serializer[ClientCommand] = strSerializer
 		override given clientCommandDeserializer: Deserializer[ClientCommand] = strDeserializer
 		override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSerializer
-		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress =
 			addressMap.getOrDefault(id, new InetSocketAddress("127.0.0.1", 0))
@@ -904,7 +904,6 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			}
 		}
 		override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSerializer
-		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress =
 			addressMap.getOrDefault(id, new InetSocketAddress("127.0.0.1", 0))
@@ -1624,7 +1623,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		val oolRec2 = decodedOol(1).asInstanceOf[SoleElectorateChange[String]]
 		assert(oolRec1.newParticipants.find(_ == "node-beta").get.ne(oolRec2.oldParticipants.find(_ == "node-beta").get), "Inter-record boundary must reset deduplication table")
 
-		// Verify IsolatedInlineSlice (EncodedInline via NestedScopeReader + ClusterWireProtocol) isolation
+		// Verify IsolatedInlineSlice (EncodedInline via NestedScopeReader + TestClusterWireProtocol) isolation
 		val writer = new ChunkedHeapWriter(ProtocolVersion(1))
 		clusterWireMessageSerializer.serialize(
 			AppendRecords(CorrelationId(1.toShort), term(2), 0L, term(1), RecordBatch.EncodedInline(assembled), 0L, term(1)),
@@ -1633,7 +1632,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		val wirePayload = writer.finish()
 		val ch = new ChunkedBufferByteSource(wirePayload.chunks, wirePayload.byteLength).openChannel()
 		val reader = new ReadableChannelReader(ch, wirePayload.byteLength, ProtocolVersion(1), nestedByteSources = wirePayload.nestedByteSources)
-		val decodedInlineMsg = clusterWireMessageDeserializer.deserialize(reader).asInstanceOf[AppendRecords]
+		val decodedInlineMsg = peerSessionMessageDeserializer.deserialize(reader).asInstanceOf[AppendRecords]
 		reader.requireFullyConsumed()
 		ch.close()
 		val inlineRecs = decodedInlineMsg.batch match {
@@ -1735,7 +1734,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				assert(Await.result(p.future, 10.seconds).isInstanceOf[AppendResult_Accepted])
 			}
 			assertEquals(zeroCacheSerializeCount.get(), 2, "0L encodedRecordCacheMaxBytes must disable caching cleanly")
-			assertEquals(leader.bridge.encodedRecordCache.readyEntryCount, 0)
+			assertEquals(leader.bridge.encodedRecordCacheReadyEntryCount, 0)
 			for idx <- 0 until follower.receivedAppendBatches.size(); r <- follower.receivedAppendBatches.get(idx)._2 do {
 				r.asInstanceOf[CommandRecord[BinaryCommand]].command.payload.close()
 			}
@@ -1785,10 +1784,10 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				val receiver = new Receiver(clientChannel, rxCtx)
 
 				val eofPromise = Promise[Receiver.Fault]()
-				receiver.receive[server.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+				receiver.receive[server.wireProtocol.HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
 					case f: Receiver.Fault => eofPromise.trySuccess(f)
 					case other => eofPromise.tryFailure(new AssertionError(s"Expected fault on closed handshake channel, got $other"))
-				}(using server.wireProtocol.clusterWireMessageDeserializer)
+				}(using server.wireProtocol.handshakeResponseDeserializer)
 
 				val bogusSnapshot = server.wireProtocol.InstallSnapshot(
 					correlationId = CorrelationId(1.toShort),
@@ -1834,7 +1833,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			val cmdDisk = leakGuard.createTempFile("rbs-unbound-cmd-", ".bin")
 			Files.write(cmdDisk, Array.fill[Byte](200)(6: Byte))
 			val cmdSource = new FileByteSource(cmdDisk, size = 200L, deleteOnClose = true)
-			val client = new ClusterClient(server)(server.bridge.localAddress)
+			val client = new SingleNodeClientProbe(server)(server.bridge.localAddress)(using strDeserializer)
 			try {
 				Await.result(client.connect(5000L), 5.seconds)
 				client.sendCommand(BinaryCommand("unbound-opaque", cmdSource))
@@ -1851,7 +1850,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 		}
 	}
 
-	testWithSchedulingProvider("ClusterClient rejects out-of-phase InstallSnapshot at discriminator before staging files") { schedulerDp =>
+	testWithSchedulingProvider("Nio2ClusterCommandClientSdm rejects out-of-phase InstallSnapshot at discriminator before staging files") { schedulerDp =>
 		StagingDirectoryLeakGuard.withGuard("matrix-rbs-client-dos-") { leakGuard =>
 			val addressMap = new ConcurrentHashMap[String, SocketAddress]()
 			val clientStagedPaths = new CopyOnWriteArrayList[Path]()
@@ -1864,11 +1863,11 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				}
 				sink
 			}
-			val clientConfig = ClusterBridgeConfig(
+			val transportConfig = ClusterBridgeConfig(
 				sizeOfBuffersInRing = 512,
 				inboundStagingAllocator = trackAlloc
 			)
-			val dummySdm = new BinaryBridgeHarnessNode("dummy-sdm", schedulerDp, addressMap, clientConfig)
+			val dummySdm = new BinaryBridgeHarnessNode("dummy-sdm", schedulerDp, addressMap, transportConfig)
 			val serverSocket = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))
 			val serverAddress = serverSocket.getLocalAddress
 			val acceptFuture = serverSocket.accept()
@@ -1876,10 +1875,29 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			val snapDisk = leakGuard.createTempFile("rbs-client-dos-", ".bin")
 			Files.write(snapDisk, Array.fill[Byte](200)(3: Byte))
 			val snapSource = new FileByteSource(snapDisk, size = 200L, deleteOnClose = true)
-			val client = new ClusterClient(dummySdm)(serverAddress, clientConfig)
+			object CommandClientSdm extends Nio2ClusterCommandClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = BinaryCommand
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = String
+				override val sequencer: SchedulingDoer = schedulerDp.provide("rbs-dos-client")
+				override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config(
+					transportConfig = transportConfig,
+					commandTimeout = 5000L
+				)
+				override given clientCommandSerializer: Serializer[ClientCommand] = dummySdm.clientCommandSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
+				override def contactAddressOf(id: ParticipantId): SocketAddress = serverAddress
+			}
+			val client = new CommandClientSdm.ClusterCommandClient(ListSet("dummy-sdm"))
 			var serverConn: AsynchronousSocketChannel | Null = null
 			try {
-				val connectFuture = client.connect(5000L)
+				CommandClientSdm.sequencer.run {
+					client.submit(BinaryCommand("trigger-connect", BufferByteSource(Array.emptyByteArray)))
+				}
 				serverConn = acceptFuture.get(5, TimeUnit.SECONDS)
 				val rxCtx = new Receiver.Context {
 					override def myAddress: SocketAddress = serverAddress
@@ -1901,15 +1919,21 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				}(using dummySdm.wireProtocol.handshakeRequestDeserializer)
 				assert(Await.result(handshakePromise.future, 5.seconds).isInstanceOf[dummySdm.wireProtocol.ClientHandshake])
 
-				val ack = dummySdm.wireProtocol.HandshakeAck("dummy-sdm", ProtocolVersion.OF_THIS_PROJECT, clientConfig.localReceiverControlCapacity)
+				val ack = dummySdm.wireProtocol.HandshakeAck("dummy-sdm", ProtocolVersion.OF_THIS_PROJECT, transportConfig.localReceiverControlCapacity)
 				serverTx.transmit(ack, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using dummySdm.wireProtocol.clusterWireMessageSerializer)
-				Await.result(connectFuture, 5.seconds)
+
+				val triggerReqPromise = Promise[dummySdm.wireProtocol.ClientRpcRequest]()
+				serverRx.receive[dummySdm.wireProtocol.ClientRpcRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case m: dummySdm.wireProtocol.ClientRpcRequest => triggerReqPromise.trySuccess(m)
+					case f: Receiver.Fault => triggerReqPromise.tryFailure(new RuntimeException(s"Fault: $f"))
+				}(using dummySdm.wireProtocol.clientRpcRequestDeserializer)
+				assert(Await.result(triggerReqPromise.future, 5.seconds).isInstanceOf[dummySdm.wireProtocol.SubmitClientCommand])
 
 				val clientCloseObserved = Promise[Receiver.Fault]()
-				serverRx.receive[dummySdm.wireProtocol.ClusterWireMessage](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+				serverRx.receive[dummySdm.wireProtocol.ClientRpcRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
 					case f: Receiver.Fault => clientCloseObserved.trySuccess(f)
 					case other => clientCloseObserved.tryFailure(new AssertionError(s"Expected client close fault, got $other"))
-				}(using dummySdm.wireProtocol.clusterWireMessageDeserializer)
+				}(using dummySdm.wireProtocol.clientRpcRequestDeserializer)
 
 				val unexpectedStream = dummySdm.wireProtocol.InstallSnapshot(
 					correlationId = CorrelationId(1.toShort),
@@ -1927,13 +1951,14 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			} finally {
 				snapSource.close()
 				client.close()
+				dummySdm.stop()
 				if serverConn != null then try serverConn.close() catch { case _: Throwable => () }
 				try serverSocket.close() catch { case _: Throwable => () }
 			}
 		}
 	}
 
-	testWithSchedulingProvider("ClusterClient closes staged ByteSource on unmatched SubmitClientCommandReply") { schedulerDp =>
+	testWithSchedulingProvider("Nio2ClusterCommandClientSdm closes staged ByteSource on unmatched SubmitClientCommandReply") { schedulerDp =>
 		StagingDirectoryLeakGuard.withGuard("matrix-rbs-client-unmatched-") { leakGuard =>
 			val clientStagedPaths = new CopyOnWriteArrayList[Path]()
 			val baseAlloc = leakGuard.allocator(inMemoryThreshold = 64)
@@ -1945,27 +1970,22 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				}
 				sink
 			}
-			val clientConfig = ClusterBridgeConfig(
+			val transportConfig = ClusterBridgeConfig(
 				sizeOfBuffersInRing = 512,
 				inboundStagingAllocator = trackAlloc
 			)
-			object ReplyStreamSdm extends Nio2ClusterBridgeCdm {
+			object ReplyStreamSdm extends BridgeWireProtocolCdm {
 				override type ParticipantId = String
 				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
 				override type ClientId = String
 				override type ClientCommand = String
 				override def discardClientCommand(command: ClientCommand): Unit = ()
 				override type StateMachineResponse = ByteSource
-				override val sequencer: SchedulingDoer = schedulerDp.provide("reply-stream-seq")
-				override val bridgeConfig: ClusterBridgeConfig = clientConfig
 				override given participantIdSerializer: Serializer[ParticipantId] = strSerializer
 				override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
 				override given clientCommandSerializer: Serializer[ClientCommand] = strSerializer
 				override given clientCommandDeserializer: Deserializer[ClientCommand] = strDeserializer
 				override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = summon[Serializer[ByteSource]]
-				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = summon[Deserializer[ByteSource]]
-				override def contactAddressOf(id: ParticipantId): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
-				override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 			}
 
 			val serverSocket = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))
@@ -1975,10 +1995,29 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			val replyDisk = leakGuard.createTempFile("rbs-client-unmatched-reply-", ".bin")
 			Files.write(replyDisk, Array.fill[Byte](200)(11: Byte))
 			val replySource = new FileByteSource(replyDisk, size = 200L, deleteOnClose = true)
-			val client = new ClusterClient(ReplyStreamSdm)(serverAddress, clientConfig)
+			object ReplyStreamClientSdm extends Nio2ClusterCommandClientSdm {
+				override type ParticipantId = String
+				override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+				override type ClientId = String
+				override type ClientCommand = String
+				override def discardClientCommand(command: ClientCommand): Unit = ()
+				override type StateMachineResponse = ByteSource
+				override val sequencer: SchedulingDoer = schedulerDp.provide("rbs-unmatched-client")
+				override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config(
+					transportConfig = transportConfig,
+					commandTimeout = 5000L
+				)
+				override given clientCommandSerializer: Serializer[ClientCommand] = strSerializer
+				override given participantIdDeserializer: Deserializer[ParticipantId] = strDeserializer
+				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = summon[Deserializer[ByteSource]]
+				override def contactAddressOf(id: ParticipantId): SocketAddress = serverAddress
+			}
+			val client = new ReplyStreamClientSdm.ClusterCommandClient(ListSet("reply-sdm"))
 			var serverConn: AsynchronousSocketChannel | Null = null
 			try {
-				val connectFuture = client.connect(5000L)
+				ReplyStreamClientSdm.sequencer.run {
+					client.submit("trigger-connect")
+				}
 				serverConn = acceptFuture.get(5, TimeUnit.SECONDS)
 				val rxCtx = new Receiver.Context {
 					override def myAddress: SocketAddress = serverAddress
@@ -2000,9 +2039,15 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				}(using ReplyStreamSdm.wireProtocol.handshakeRequestDeserializer)
 				assert(Await.result(handshakePromise.future, 5.seconds).isInstanceOf[ReplyStreamSdm.wireProtocol.ClientHandshake])
 
-				val ack = ReplyStreamSdm.wireProtocol.HandshakeAck("reply-sdm", ProtocolVersion.OF_THIS_PROJECT, clientConfig.localReceiverControlCapacity)
+				val ack = ReplyStreamSdm.wireProtocol.HandshakeAck("reply-sdm", ProtocolVersion.OF_THIS_PROJECT, transportConfig.localReceiverControlCapacity)
 				serverTx.transmit(ack, ProtocolVersion.OF_THIS_PROJECT) { _ => () }(using ReplyStreamSdm.wireProtocol.clusterWireMessageSerializer)
-				Await.result(connectFuture, 5.seconds)
+
+				val triggerReqPromise = Promise[ReplyStreamSdm.wireProtocol.ClientRpcRequest]()
+				serverRx.receive[ReplyStreamSdm.wireProtocol.ClientRpcRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+					case m: ReplyStreamSdm.wireProtocol.ClientRpcRequest => triggerReqPromise.trySuccess(m)
+					case f: Receiver.Fault => triggerReqPromise.tryFailure(new RuntimeException(s"Fault: $f"))
+				}(using ReplyStreamSdm.wireProtocol.clientRpcRequestDeserializer)
+				assert(Await.result(triggerReqPromise.future, 5.seconds).isInstanceOf[ReplyStreamSdm.wireProtocol.SubmitClientCommand])
 
 				val unmatchedReply = ReplyStreamSdm.wireProtocol.SubmitClientCommandReply(
 					CorrelationId(99.toShort),
@@ -2228,7 +2273,6 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 					BinaryCommand(tag, payload, None)
 				}
 				override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSerializer
-				override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeserializer
 
 				override def contactAddressOf(id: ParticipantId): SocketAddress =
 					addressMap.getOrDefault(id, new InetSocketAddress("127.0.0.1", 0))
@@ -2392,7 +2436,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			val s2 = new FileByteSource(f2Disk, size = 200L, deleteOnClose = true)
 			val s3 = new FileByteSource(f3Disk, size = 200L, deleteOnClose = true)
 			val s4 = new FileByteSource(f4Disk, size = 200L, deleteOnClose = true)
-			val client = new ClusterClient(follower)(follower.bridge.localAddress)
+			val client = new SingleNodeClientProbe(follower)(follower.bridge.localAddress)(using strDeserializer)
 			try {
 				// 1. Append initial EC (idx 1) + cmd-1 (idx 2, staged file index 1 on follower after batchSource index 0)
 				val ec = SoleElectorateChange[String](term(1), "ec", term(1), Set("leader-node", "follower-node"), Set("leader-node", "follower-node"))

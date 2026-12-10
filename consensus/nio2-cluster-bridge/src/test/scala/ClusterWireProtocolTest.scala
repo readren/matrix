@@ -35,7 +35,9 @@ object ClusterWireProtocolTest {
 
 class ClusterWireProtocolTest extends ScalaCheckSuite {
 
-	private val wireProtocol = new ClusterWireProtocol(TestSdm)
+	private val plainStringSerializer: Serializer[String] = summon
+	private val plainStringDeserializer: Deserializer[String] = summon
+	private val wireProtocol = new TestClusterWireProtocol(TestSdm)
 	import wireProtocol.*
 	import wireProtocol.given
 
@@ -492,6 +494,134 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 		}
 		intercept[Deserializer.InvalidDiscriminatorException] {
 			decodeWith(howAreYouBytes, wireProtocol.clientRpcResponseDeserializer)
+		}
+	}
+
+	test("CommandClientWireProtocol (3 codecs) interoperates with BridgeWireProtocol (5 codecs) and rejects SubmitElectorateChangeReply at byte 0") {
+		val strSer: Serializer[String] = plainStringSerializer
+		val strDeser: Deserializer[String] = plainStringDeserializer
+
+		val clientProtocol = new CommandClientWireProtocol(TestSdm)(using strSer, strDeser, strDeser)
+		val bridgeProtocol = new BridgeWireProtocol(TestSdm)(using strSer, strDeser, strSer, strDeser, strSer)
+
+		def encodeClient(msg: clientProtocol.CommandClientRequest): Array[Byte] = {
+			val buffer = ByteBuffer.allocate(512)
+			val (writer, _) = createWriterAndReader(buffer)
+			clientProtocol.commandClientRequestSerializer.serialize(msg, writer)
+			buffer.flip()
+			val bytes = new Array[Byte](buffer.remaining())
+			buffer.get(bytes)
+			bytes
+		}
+
+		def encodeBridge(msg: bridgeProtocol.ClusterWireMessage): Array[Byte] = {
+			val buffer = ByteBuffer.allocate(512)
+			val (writer, _) = createWriterAndReader(buffer)
+			bridgeProtocol.clusterWireMessageSerializer.serialize(msg, writer)
+			buffer.flip()
+			val bytes = new Array[Byte](buffer.remaining())
+			buffer.get(bytes)
+			bytes
+		}
+
+		def decodeWith[M](bytes: Array[Byte], deserializer: Deserializer[M]): M = {
+			val buffer = ByteBuffer.wrap(bytes)
+			val (_, reader) = createWriterAndReader(buffer)
+			deserializer.deserialize(reader)
+		}
+
+		val hsBytes = encodeClient(clientProtocol.ClientHandshake(Set(ProtocolVersion(1))))
+		assertEquals(
+			decodeWith(hsBytes, bridgeProtocol.handshakeRequestDeserializer),
+			bridgeProtocol.ClientHandshake(Set(ProtocolVersion(1)))
+		)
+
+		val cmdBytes = encodeClient(clientProtocol.SubmitClientCommand(CorrelationId(5.toShort), "cmd-split", REDIRECTED))
+		assertEquals(
+			decodeWith(cmdBytes, bridgeProtocol.clientRpcRequestDeserializer),
+			bridgeProtocol.SubmitClientCommand(CorrelationId(5.toShort), "cmd-split", REDIRECTED)
+		)
+
+		val ackBytes = encodeBridge(bridgeProtocol.HandshakeAck("leader-1", ProtocolVersion(1), 65536))
+		assertEquals(
+			decodeWith(ackBytes, clientProtocol.handshakeResponseDeserializer),
+			clientProtocol.HandshakeAck("leader-1", ProtocolVersion(1), 65536)
+		)
+
+		val replyBytes = encodeBridge(bridgeProtocol.SubmitClientCommandReply(CorrelationId(5.toShort), TestSdm.Processed(12L, "res-split")))
+		assertEquals(
+			decodeWith(replyBytes, clientProtocol.commandClientResponseDeserializer),
+			clientProtocol.SubmitClientCommandReply(CorrelationId(5.toShort), TestSdm.Processed(12L, "res-split"))
+		)
+
+		val ecReplyBytes = encodeBridge(bridgeProtocol.SubmitElectorateChangeReply(CorrelationId(6.toShort), ElectorateChangeResponse.SuccessfullyChanged))
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(ecReplyBytes, clientProtocol.commandClientResponseDeserializer)
+		}
+	}
+
+	test("AdminClientWireProtocol (2 codecs) interoperates with BridgeWireProtocol (5 codecs) and rejects SubmitClientCommandReply at byte 0") {
+		val stringSer: Serializer[String] = plainStringSerializer
+		val stringDeser: Deserializer[String] = plainStringDeserializer
+		object AdminIdentitySdm extends ParticipantIdentityCdm {
+			override type ParticipantId = String
+		}
+		val adminProtocol = new AdminClientWireProtocol(AdminIdentitySdm)(using stringSer, stringDeser)
+		val bridgeProtocol = new BridgeWireProtocol(TestSdm)(using stringSer, stringDeser, stringSer, stringDeser, stringSer)
+
+		def encodeBridge(message: bridgeProtocol.ClusterWireMessage): Array[Byte] = {
+			val buffer = ByteBuffer.allocate(512)
+			val (writer, _) = createWriterAndReader(buffer)
+			bridgeProtocol.clusterWireMessageSerializer.serialize(message, writer)
+			buffer.flip()
+			val bytes = new Array[Byte](buffer.remaining())
+			buffer.get(bytes)
+			bytes
+		}
+
+		def encodeAdmin(message: adminProtocol.AdminClientRequest): Array[Byte] = {
+			val buffer = ByteBuffer.allocate(512)
+			val (writer, _) = createWriterAndReader(buffer)
+			adminProtocol.adminClientRequestSerializer.serialize(message, writer)
+			buffer.flip()
+			val bytes = new Array[Byte](buffer.remaining())
+			buffer.get(bytes)
+			bytes
+		}
+
+		def decodeWith[T](bytes: Array[Byte], deserializer: Deserializer[T]): T = {
+			val buffer = ByteBuffer.wrap(bytes)
+			val (_, reader) = createWriterAndReader(buffer)
+			deserializer.deserialize(reader)
+		}
+
+		val handshakeBytes = encodeAdmin(adminProtocol.ClientHandshake(Set(ProtocolVersion(1))))
+		assertEquals(
+			decodeWith(handshakeBytes, bridgeProtocol.handshakeRequestDeserializer),
+			bridgeProtocol.ClientHandshake(Set(ProtocolVersion(1)))
+		)
+
+		val ecReqBytes = encodeAdmin(adminProtocol.SubmitElectorateChange(CorrelationId(9.toShort), "req-admin-2", Set("node-1", "node-2")))
+		assertEquals(
+			decodeWith(ecReqBytes, bridgeProtocol.clientRpcRequestDeserializer),
+			bridgeProtocol.SubmitElectorateChange(CorrelationId(9.toShort), "req-admin-2", Set("node-1", "node-2"))
+		)
+
+		val ackBytes = encodeBridge(bridgeProtocol.HandshakeAck("leader-1", ProtocolVersion(1), 65536))
+		assertEquals(
+			decodeWith(ackBytes, adminProtocol.handshakeResponseDeserializer),
+			adminProtocol.HandshakeAck("leader-1", ProtocolVersion(1), 65536)
+		)
+
+		val ecReplyBytes = encodeBridge(bridgeProtocol.SubmitElectorateChangeReply(CorrelationId(9.toShort), ElectorateChangeResponse.AskTheLeader(ListSet("node-1", "node-2"))))
+		assertEquals(
+			decodeWith(ecReplyBytes, adminProtocol.adminClientResponseDeserializer),
+			adminProtocol.SubmitElectorateChangeReply(CorrelationId(9.toShort), ElectorateChangeResponse.AskTheLeader(ListSet("node-1", "node-2")))
+		)
+
+		val cmdReplyBytes = encodeBridge(bridgeProtocol.SubmitClientCommandReply(CorrelationId(10.toShort), TestSdm.Processed(42L, "res-cmd")))
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(cmdReplyBytes, adminProtocol.adminClientResponseDeserializer)
 		}
 	}
 

@@ -28,7 +28,7 @@ private[nio2] object EncodedRecordCache {
 		case object CacheDisabled extends LookupResult
 	}
 
-	private[nio2] final class WeakIdentityKey(
+	private final class WeakIdentityKey(
 		record: Record,
 		val governingVersion: ProtocolVersion,
 		queue: ReferenceQueue[Record] | Null
@@ -50,11 +50,11 @@ private[nio2] object EncodedRecordCache {
 	}
 
 	/** Sequencer-confined handle representing a single-flight off-sequencer encoding operation. */
-	final class InFlightEntry private[nio2] (
-		private[nio2] val key: WeakIdentityKey
+	final class InFlightEntry private[EncodedRecordCache] (
+		private[EncodedRecordCache] val key: WeakIdentityKey
 	) {
-		private[nio2] val waiters: ArrayBuffer[Try[EncodedRecord] => Unit] = new ArrayBuffer(2)
-		private[nio2] var settled: Boolean = false
+		private[EncodedRecordCache] val waiters: ArrayBuffer[Try[EncodedRecord] => Unit] = new ArrayBuffer(2)
+		private[EncodedRecordCache] var settled: Boolean = false
 
 		/** Registers a waiter callback to be invoked on the `sequencer` thread when this in-flight encoding completes. */
 		def addWaiter(callback: Try[EncodedRecord] => Unit): Unit = waiters.addOne(callback)
@@ -82,7 +82,7 @@ private[nio2] final class EncodedRecordCache(val maxSkeletonBytes: Long) {
 	inline def isEnabled: Boolean = maxSkeletonBytes > 0L
 
 	/** Drains GC'd [[Record]] keys from [[referenceQueue]], subtracting their skeleton bytes from [[totalReadySkeletonBytes]]. */
-	private[nio2] def drainReferenceQueue(): Unit = {
+	def drainReferenceQueue(): Unit = {
 		var polled = referenceQueue.poll()
 		while polled != null do {
 			val weakKey = polled.asInstanceOf[WeakIdentityKey]
@@ -97,13 +97,13 @@ private[nio2] final class EncodedRecordCache(val maxSkeletonBytes: Long) {
 	}
 
 	/** Current aggregate skeleton bytes retained in cached `Ready` entries (for diagnostics and testing). */
-	private[nio2] def currentSkeletonBytes: Long = {
+	def currentSkeletonBytes: Long = {
 		drainReferenceQueue()
 		totalReadySkeletonBytes
 	}
 
 	/** Current count of cached `Ready` entries (for diagnostics and testing). */
-	private[nio2] def readyEntryCount: Int = {
+	def readyEntryCount: Int = {
 		drainReferenceQueue()
 		readyCount
 	}

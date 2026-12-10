@@ -1,6 +1,5 @@
 package readren.consensus
 
-import ConsensusParticipantSdm.*
 import protocol.*
 
 import munit.ScalaCheckEffectSuite
@@ -16,8 +15,9 @@ import scribe.output.TextOutput
 import scribe.throwable.TraceLoggableMessage
 import scribe.{LogRecord, Priority}
 
+import java.util.Comparator
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
-import java.util.concurrent.{Executors, TimeUnit}
+import java.util.concurrent.{Executors, TimeUnit, TimeoutException}
 import scala.collection.immutable.{ListMap, ListSet}
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -70,7 +70,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 	// type TickTime = Int
 	// type TickDuration = Int
 
-	/** Id of a [[Node]]. Implements [[ConsensusParticipantSdm.ParticipantId]]. */
+	/** Identifier of a [[Node]]. Implements [[ConsensusParticipantSdm.ParticipantId]]. */
 	private type Id = String
 
 
@@ -82,7 +82,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 	 * @param requestFailurePercentage Probability (as a percentage) that a request message fails to reach its target [[Node]].
 	 * @param responseFailurePercentage Probability (as a percentage) that a response message—sent in reply to a successfully delivered request—fails to reach the originating [[Node]].
 	 * @param stimulusSettlingTime duration (in milliseconds) allotted for the system to settle after a stimulus (i.e., message delivery), before releasing the next traveling message.
-	 *	This pause ensures that all [[Node]]s complete their internal processing and inter-node communication, preserving test determinism.
+	 *	This pause ensures that all [[Node]]s complete their internal processing and internode communication, preserving test determinism.
 	 *	Note: Test execution time scales with this value, so avoid setting it excessively high.
 	 * @param enqueueThresholdForEarlyDelivery Threshold for the number of traveling messages enqueued before one is delivered, even if the [[stimulusSettlingTime]] has not yet elapsed.
 	 * 	When this threshold is reached, a single message is selected pseudo-randomly and delivered, allowing the system to progress without waiting for full settling.
@@ -133,7 +133,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		private var electorateChangeRequestSequencer: Int = 0
 		/** Counts how many times the [[TestClientCommand]] was sent. */
 		private var commandsSentByClients_count = 0
-		/** Counts how many times the [[injectElectorateNoise]] method was invoked in all nodes. The probability that a electorate change actually occurs in an invocation is very low. */
+		/** Counts how many times the [[injectElectorateNoise]] method was invoked in all nodes. The probability that an electorate change actually occurs in an invocation is very low. */
 		private var electorateNoiseInjection_count = 0
 		/** Counts how many times the [[injectElectorateNoise]] method was invoked since the last [[TestClientCommand]] was sent. */
 		private var electorateNoiseInjectionsSinceLastClientCommand_count = 2 * clusterSize * clusterSize // Initialized with an estimation
@@ -478,7 +478,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			commandsSentByClients_count += 1
 		}
 
-		/** Introduces a electorate change during test execution based on the provided probability. */
+		/** Introduces an electorate change during test execution based on the provided probability. */
 		private def injectElectorateNoise(changeProbability: Float): Unit = {
 			assert(netSequencer.isInSequence)
 			if isConfigNoiseEnabled then {
@@ -515,7 +515,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			s"ccReq-$electorateChangeRequestSequencer"
 		}
 
-		/** Sends a electorate change request to each [[Node]] of this [[Net]].
+		/** Sends an electorate change request to each [[Node]] of this [[Net]].
 		 * @return a [[Capture]] of the responses of the [[Node]]s */
 		private def sendsElectorateChangeRequests(targetNodes: Seq[Id], electorateChangeRequest: String, includedParticipants: ListSet[Id]): netSequencer.Capture[ListMap[Id, ElectorateChangeResponse[Id]]] = {
 			scribe.info(s"Net: About to request (#$electorateChangeRequest) a electorate change to $includedParticipants")
@@ -623,7 +623,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		}
 
 		/**
-		 * Attempts to gracefully shut down the network by repeatedly requesting a electorate change to an empty set of participants.\
+		 * Attempts to gracefully shut down the network by repeatedly requesting an electorate change to an empty set of participants.\
 		 * In order to give the network time to process the request and handle any ongoing communication deterministically, it waits for the network to "settle" between failed attempts.\
 		 * The test considers the network settled when either a maximum number of messages have been dispatched (`maxTotalIncrements`) or `stimulusSettlingTime` has passed without any new messages being dispatched.\
 		 *
@@ -663,81 +663,111 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 	}
 
 	/**
-	 * Simulates a client interacting with the consensus cluster.
-	 * @param net The network to use.
-	 * @param startWithHighestPriorityParticipant determines from with side of the known participants queue to start the attempts to send commands. */
+	 * Adapts [[ClusterCommandClientSdm]] to the in-memory [[Net]] simulation used by [[ConsensusParticipantSdmTest]].
+	 * @param clientId logical identifier of this client stamped on every [[TestClientCommand]].
+	 * @param net the network to use.
+	 * @param startWithHighestPriorityParticipant determines from which side of the known participants set to seed initial command attempts. */
 	private class Client[N <: Net](clientId: String, val net: N, startWithHighestPriorityParticipant: Boolean) {
-		private var knownParticipants: ListSet[Id] = net.nodesIncludedIn(net.initialElectorateMask)
-		private var targetParticipant: Node = net.getNode(if startWithHighestPriorityParticipant then knownParticipants.head else knownParticipants.last)
-		private val alreadyTriedParticipants: mutable.Set[Id] = mutable.Set.empty
-
-		/**
-		 * Sends a command to a [[Node]] of the net.
-		 * Initially, the target [[Node]] is the [[Node]] at the [[initialReceiverIndex]].
-		 * If the target [[Node]] responds with a [[RedirectTo]] the target [[Node]] is updated to the redirected [[Node]] and following commands are sent to the new target [[Node]].
-		 * If the target [[Node]] responds with an [[Unable]] the target [[Node]] is updated to the next [[Node]] of the [[Net]] and the command is retried to it.
-		 * If the target [[Node]] responds with a [[Processed]], [[Superseded]], [[Stale]], or [[TooOld]] the command is considered processed and the target [[Node]] is not updated.
-		 * @param commandPayload The payload of the command to send.
-		 * @param attemptFlag tells the participant that will receive the command whether this is the first attempt, a redirect, or a fallback.
-		 * @return A task that completes with [[Maybe.empty]] if the command was processed; a [[Maybe]] containing the next attempt flag if the command was not processed despite all nodes were tried or the net is empty. */
-		private def sendCommand(commandPayload: Int, attemptFlag: CommandAttemptFlag): net.netSequencer.Capture[Maybe[CommandAttemptFlag]] = {
-			if knownParticipants.isEmpty then return net.netSequencer.Keeper(Maybe(attemptFlag))
-			val receiverNode = targetParticipant
-			scribe.info(s"Client: Sent command:$commandPayload, attemptFlag:$attemptFlag, to:${receiverNode.myId}")
-			net.onBeforeClientCommandSent()
-
-			def retry(nextAttemptFlag: CommandAttemptFlag): net.netSequencer.Capture[Maybe[CommandAttemptFlag]] = {
-				knownParticipants.find(p => !alreadyTriedParticipants.contains(p)).fold {
-					alreadyTriedParticipants.clear()
-					net.netSequencer.Keeper(Maybe(nextAttemptFlag))
-				} { chosen =>
-					targetParticipant = net.getNode(chosen)
-					sendCommand(commandPayload, nextAttemptFlag)
-				}
-			}
-
-			net.netSequencer.Capture_from(receiverNode.sequencer)(receiverNode.sequencer.Capture_defer { () =>
-				receiverNode.clusterBridge.boundParticipantInboundPort.onCommandFromClient(TestClientCommand(commandPayload, clientId), attemptFlag)
-			}).flatMap {
-				case receiverNode.Processed(_, content) =>
-					scribe.info(s"Client: command `$commandPayload` was processed by ${receiverNode.myId} which replied with `$content`.")
-					alreadyTriedParticipants.clear()
-					net.netSequencer.Keeper(Maybe.empty)
-				case receiverNode.RedirectTo(otherParticipants) =>
-					val leaderId = otherParticipants.head
-					scribe.info(s"Client: the follower ${receiverNode.myId} redirected the command `$commandPayload` to the leader $leaderId.")
-					knownParticipants = otherParticipants + receiverNode.myId
-					targetParticipant = net.getNode(leaderId)
-					// if despite the attempt flag sent to the participant was FALLBACK (which instructs to update the role before responding) it responds with a redirection to an already tried participant, add it to the already tried ones.
-					if attemptFlag.isFallback && alreadyTriedParticipants.contains(leaderId) then alreadyTriedParticipants.addOne(targetParticipant.myId)
-					sendCommand(commandPayload, REDIRECTED)
-				case receiverNode.Unable(nextAttemptFlag, otherParticipants) =>
-					knownParticipants = otherParticipants + receiverNode.myId
-					alreadyTriedParticipants.addOne(targetParticipant.myId)
-					scribe.info(s"Client: the participant ${receiverNode.myId} is unable to process the command `$commandPayload`, nextAttemptFlag=$nextAttemptFlag, otherParticipants=$otherParticipants, knowParticipants=$knownParticipants, alreadyTriedParticipants=$alreadyTriedParticipants")
-					retry(nextAttemptFlag)
-			}
-		}
-
+		/** Triggers [[sendCommandsUntil]] over a [[ClusterCommandClientSdm]] wired to [[net.netSequencer]], converting consensus redirects, fallbacks, and retries into sequential [[TestClientCommand]] submissions until `predicate(commandIndex)` holds or `maxRetries` full rounds are exhausted.
+		 * @param predicate termination predicate evaluated before each command index; returns true to stop cleanly.
+		 * @param maxRetries maximum number of completed full-round backoffs before reporting that the cluster is stuck.
+		 * @return a capture completing with [[Maybe.empty]] once `predicate` holds, or an error description when progress stalls. */
 		def sendCommandsUntil(predicate: (commandIndex: Int) => Boolean, maxRetries: Int = 9): net.netSequencer.Capture[Maybe[String]] = {
+			val initialKnown = net.nodesIncludedIn(net.initialElectorateMask)
+			if initialKnown.isEmpty then net.netSequencer.Keeper(Maybe("The cluster got stuck unable to progress"))
+			else {
+				val seedParticipants: ListSet[Id] =
+					if startWithHighestPriorityParticipant then initialKnown
+					else ListSet.from(initialKnown.toSeq.reverse)
 
-			def sendCommandLoop(commandIndex: Int, attemptsCounter: Int, attemptFlag: CommandAttemptFlag): net.netSequencer.Capture[Maybe[String]] = {
-				if predicate.apply(commandIndex) then net.netSequencer.Keeper(Maybe.empty)
-				else if attemptsCounter > maxRetries then net.netSequencer.Keeper(Maybe("The cluster got stuck unable to progress"))
-				else for {
-					wasProcessed <- sendCommand(commandIndex, attemptFlag)
-					maybeError <- {
-						wasProcessed.fold(sendCommandLoop(commandIndex + 1, 0, attemptFlag)) { nextAttemptFlag =>
-							scribe.info(s"Client: The command $commandIndex was tried with all the participants. Retrying all again. Attempts done so far: ${attemptsCounter + 1}.")
-							sendCommandLoop(commandIndex, attemptsCounter + 1, nextAttemptFlag)
+				val clientSdm = new ClusterCommandClientSdm {
+					override type ParticipantId = Id
+					override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+					override type ClientCommand = TestClientCommand
+					override type StateMachineResponse = Int
+					override type ClientId = String
+					override val sequencer: net.netSequencer.type = net.netSequencer
+					override def discardClientCommand(command: ClientCommand): Unit = ()
+
+					override protected def newCommandClientTransport(isClosed: () => Boolean): CommandClientTransport =
+						new CommandClientTransport {
+							private var currentTick: Long = 0L
+
+							override def determineRequestDeadline(command: ClientCommand): RequestDeadline = RequestDeadline.fromRaw(currentTick + maxRetries.toLong + 1L)
+
+							override def isDeadlineReached(deadline: RequestDeadline): Boolean = currentTick >= deadline.toRaw
+
+							override def sendCommand(
+								participantId: ParticipantId,
+								command: ClientCommand,
+								attemptFlag: CommandAttemptFlag,
+								deadline: RequestDeadline
+							): net.netSequencer.Capture[ResponseToClient] = {
+								val receiverNode = net.getNode(participantId)
+								scribe.info(s"Client: Sent command:${command.serial}, attemptFlag:$attemptFlag, to:${receiverNode.myId}")
+								net.onBeforeClientCommandSent()
+
+								net.netSequencer
+									.Capture_from(receiverNode.sequencer)(receiverNode.sequencer.Capture_defer { () =>
+										val inbound = receiverNode.clusterBridge.boundParticipantInboundPort
+										if inbound == null then receiverNode.sequencer.Failed(new IllegalStateException(s"Node ${receiverNode.myId} inbound port is null"))
+										else inbound.onCommandFromClient(command, attemptFlag)
+									})
+									.map {
+										case receiverNode.Processed(idx, content) =>
+											scribe.info(s"Client: command `${command.serial}` was processed by ${receiverNode.myId} which replied with `$content`.")
+											Processed(idx, content)
+										case receiverNode.RedirectTo(otherParticipants) =>
+											scribe.info(s"Client: the follower ${receiverNode.myId} redirected the command `${command.serial}` to the leader ${otherParticipants.headOption.getOrElse("<none>")}.")
+											RedirectTo(otherParticipants)
+										case receiverNode.Unable(nextAttemptFlag, otherParticipants) =>
+											scribe.info(s"Client: the participant ${receiverNode.myId} is unable to process the command `${command.serial}`, nextAttemptFlag=$nextAttemptFlag, otherParticipants=$otherParticipants")
+											Unable(nextAttemptFlag, otherParticipants)
+									}
+							}
+
+							override def scheduleBackoff(wakeUpsDone: Int, deadline: RequestDeadline, callback: () => Unit): WakeUpToken = {
+								if wakeUpsDone >= maxRetries then currentTick = deadline.toRaw
+								else scribe.info(s"Client: The command was tried with all the participants. Retrying all again. Attempts done so far: ${wakeUpsDone + 1}.")
+								var cancelled = false
+								net.netSequencer.run {
+									if !cancelled && !isClosed() then callback()
+								}
+								new WakeUpToken {
+									override def cancel(): Unit = cancelled = true
+								}
+							}
+
+							override def close(): Unit = ()
 						}
-					}
-				} yield maybeError
-			}
+				}
 
-			net.netSequencer.Capture_defer[Maybe[String]](() =>
-				sendCommandLoop(1, 0, FIRST_ATTEMPT)
-			)
+				val commandClient = new clientSdm.ClusterCommandClient(seedParticipants)
+
+				def sendCommandLoop(commandIndex: Int): net.netSequencer.Capture[Maybe[String]] = {
+					if predicate.apply(commandIndex) then {
+						commandClient.close()
+						net.netSequencer.Keeper(Maybe.empty)
+					} else {
+						commandClient
+							.submit(TestClientCommand(commandIndex, clientId))
+							.castTypePath(net.netSequencer)
+							.flatMap { _ => sendCommandLoop(commandIndex + 1) }
+							.recoverWith {
+								case _: TimeoutException =>
+									commandClient.close()
+									Maybe.some(net.netSequencer.Keeper(Maybe("The cluster got stuck unable to progress")))
+								case err =>
+									commandClient.close()
+									Maybe.some(net.netSequencer.Keeper(Maybe(Option(err.getMessage).getOrElse(err.getClass.getSimpleName))))
+							}
+					}
+				}
+
+				net.netSequencer.Capture_defer[Maybe[String]](() =>
+					sendCommandLoop(1)
+				)
+			}
 		}
 	}
 

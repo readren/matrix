@@ -671,12 +671,12 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		 * @note CAUTION: Must be called within the $DoSerEx */
 		inline def isPending: Boolean = maybeResult.isEmpty
 
-		override def andThen(onSuccess: A => Unit, onError: Throwable => Unit): Capture[A] = {
+		override final def andThen(onSuccess: A => Unit, onError: Throwable => Unit): Capture[A] = {
 			triggerSyncCallbacks(onSuccess, onError)
 			this
 		}
 
-		override def andThen(monoObserver: MonoObserver[A]): Capture[A] = {
+		override final def andThen(monoObserver: MonoObserver[A]): Capture[A] = {
 			triggerSync(monoObserver)
 			this
 		}
@@ -733,12 +733,12 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 
 		override def onBehalfOf(otherDoer: Doer): otherDoer.Capture[A]
 
-		override def castTypePath[E <: Doer](doer: E): doer.Capture[A] = {
+		override final def castTypePath[E <: Doer](doer: E): doer.Capture[A] = {
 			assert(thisDoer eq doer)
 			this.asInstanceOf[doer.Capture[A]]
 		}
 
-		override def guarded: GuardedCapture[A] = new GuardedCapture[A](this)
+		override final def guarded: GuardedCapture[A] = new GuardedCapture[A](this)
 	}
 
 	final class GuardedCapture[+A](val underlying: Capture[A]) extends GuardedMono[A] {
@@ -781,10 +781,10 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 
 	/** A partial implementation of [[Capture]]. Implements everything except [[state]].
 	 * Implementation note: Despite extending [[Muxer]], the [[Muxer]] state is actually a component of this class. The composition is implemented by extending [[Muxer]], instead of holding it as a component, to avoid an allocation. Also, given the [[Muxer]] pseudo-component is not public (none of its methods are public), it should not prevent variance on this class. */
-	abstract class DefaultCapture[+A] extends Capture[A], Muxer[A @uncheckedVariance, MonoObserver] { thisCaptor =>
+	sealed abstract class DefaultCapture[+A] extends Capture[A], Muxer[A @uncheckedVariance, MonoObserver] { thisCaptor =>
 		protected def state: Trial[A]
 
-		override def subscribeSync(monoObserver: MonoObserver[A]): Subscription = {
+		final override def subscribeSync(monoObserver: MonoObserver[A]): Subscription = {
 			state.fold {
 				addTarget(monoObserver)
 				new Subscription {
@@ -802,7 +802,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def triggerSync(downChainObserver: MonoObserver[A]): Unit = {
+		final override def triggerSync(downChainObserver: MonoObserver[A]): Unit = {
 			state.fold {
 				addTarget(downChainObserver)
 			} { ex =>
@@ -812,19 +812,19 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def maybeResult: Trial[A] = {
+		final override def maybeResult: Trial[A] = {
 			checkWithin()
 			state
 		}
 
-		override def foreach(consumer: A => Unit): Unit = {
+		final override def foreach(consumer: A => Unit): Unit = {
 			checkWithin()
 			state.fold {
 				triggerSyncCallbacks(consumer, _ => ())
 			}(_ => ())(consumer)
 		}
 
-		override def reconcile: Capture[Try[A]] = {
+		final override def reconcile: Capture[Try[A]] = {
 			state.fold {
 				new Captor[Try[A]] with MonoObserver[A] {
 					thisCaptor.triggerSync(this)
@@ -838,7 +838,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def withFilter(predicate: A => Boolean): Capture[A] = {
+		final override def withFilter(predicate: A => Boolean): Capture[A] = {
 			checkWithin()
 			state.fold[Capture[A]] {
 				new Captor[A] with MonoObserver[A] {
@@ -857,7 +857,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def withFilterGuarded(predicate: A => Boolean): Capture[A] = {
+		final override def withFilterGuarded(predicate: A => Boolean): Capture[A] = {
 			checkWithin()
 			state.fold[Capture[A]] {
 				new Captor[A] with MonoObserver[A] {
@@ -876,7 +876,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def map[B](f: A => B): Capture[B] = {
+		final override def map[B](f: A => B): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -889,7 +889,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			} { ex => new Failed(ex) } { a => new Keeper[B](f(a)) }
 		}
 
-		override def mapGuarded[B](f: A => B): Capture[B] = {
+		final override def mapGuarded[B](f: A => B): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -915,7 +915,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def flatMap[B](f: A => Mono[B]): Mono[B] = {
+		final override def flatMap[B](f: A => Mono[B]): Mono[B] = {
 			checkWithin()
 			state.fold {
 				new Captor_FlatMap[A, B](this, f, false)
@@ -923,14 +923,14 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("flatMapCapture")
-		override def flatMap[B](f: A => Capture[B]): Capture[B] = {
+		final override def flatMap[B](f: A => Capture[B]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
 					thisCaptor.triggerSync(this)
 
 					override def onSuccess(a: A): Unit = {
-						f(a).subscribeSync(new MonoObserver[B] {
+						f(a).triggerSync(new MonoObserver[B] {
 							override def onSuccess(b: B): Unit = captureSync(b)
 
 							override def onError(ex: Throwable): Unit = trapSync(ex)
@@ -943,14 +943,14 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("flatMapTask")
-		override def flatMap[B](f: A => Task[B]): Task[B] = {
+		final override def flatMap[B](f: A => Task[B]): Task[B] = {
 			checkWithin()
 			state.fold[Task[B]] {
 				new Captor_FlatMap[A, B](this, f, false)
 			} { ex => Task_fail(ex) } { a => f(a) }
 		}
 
-		override def flatMapGuarded[B](f: A => Mono[B]): Mono[B] = {
+		final override def flatMapGuarded[B](f: A => Mono[B]): Mono[B] = {
 			checkWithin()
 			state.fold[Mono[B]] {
 				new Captor_FlatMap[A, B](this, f, true)
@@ -964,7 +964,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("flatMapGuardedCapture")
-		override def flatMapGuarded[B](f: A => Capture[B]): Capture[B] = {
+		final override def flatMapGuarded[B](f: A => Capture[B]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -976,7 +976,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 								trapSync(e)
 								Maybe.empty
 						}
-						next.foreach(_.subscribeSync(new MonoObserver[B] {
+						next.foreach(_.triggerSync(new MonoObserver[B] {
 							override def onSuccess(b: B): Unit = captureSync(b)
 
 							override def onError(ex: Throwable): Unit = trapSync(ex)
@@ -995,7 +995,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("flatMapGuardedTask")
-		override def flatMapGuarded[B](f: A => Task[B]): Task[B] = {
+		final override def flatMapGuarded[B](f: A => Task[B]): Task[B] = {
 			checkWithin()
 			state.fold[Task[B]] {
 				new Captor_FlatMap[A, B](this, f, true)
@@ -1008,7 +1008,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def reconcile[B](transformer: MonoTransformer[A, B]): Capture[B] = {
+		final override def reconcile[B](transformer: MonoTransformer[A, B]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -1021,7 +1021,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			} { ex => Keeper(transformer.mapError(ex)) } { a => Keeper(transformer.mapSuccess(a)) }
 		}
 
-		override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Capture[B] = {
+		final override def reconcileGuarded[B](transformer: MonoTransformer[A, B]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -1060,7 +1060,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def transform[B](transformer: MonoTransformer[A, Try[B]]): Capture[B] = {
+		final override def transform[B](transformer: MonoTransformer[A, Try[B]]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -1109,7 +1109,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def transformWith[B](f: MonoTransformer[A, Mono[B]]): Mono[B] = {
+		final override def transformWith[B](f: MonoTransformer[A, Mono[B]]): Mono[B] = {
 			checkWithin()
 			state.fold[Mono[B]] {
 				new Captor_TransformWith[A, B](this, f, false)
@@ -1125,11 +1125,11 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("transformWithCapture")
-		override def transformWith[B](f: MonoTransformer[A, Capture[B]]): Capture[B] = {
+		final override def transformWith[B](f: MonoTransformer[A, Capture[B]]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
-					thisCaptor.subscribeSync(this)
+					thisCaptor.triggerSync(this)
 
 					override def onSuccess(a: A): Unit = handle(f.mapSuccess(a))
 
@@ -1159,7 +1159,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("transformWithTask")
-		override def transformWith[B](f: MonoTransformer[A, Task[B]]): Task[B] = {
+		final override def transformWith[B](f: MonoTransformer[A, Task[B]]): Task[B] = {
 			checkWithin()
 			state.fold[Task[B]] {
 				new Captor_TransformWith[A, B](this, f, false)
@@ -1170,7 +1170,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def recover[B >: A](pf: Throwable => Maybe[B]): Capture[B] = {
+		final override def recover[B >: A](pf: Throwable => Maybe[B]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -1193,7 +1193,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			} { a => thisCaptor }
 		}
 
-		override def recoverWith[B >: A](pf: Throwable => Maybe[Mono[B]]): Mono[B] = {
+		final override def recoverWith[B >: A](pf: Throwable => Maybe[Mono[B]]): Mono[B] = {
 			checkWithin()
 			state.fold[Mono[B]] {
 				new Captor_RecoverWith[A, B](thisCaptor, pf, false)
@@ -1205,7 +1205,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("recoverWithCapture")
-		override def recoverWith[B >: A](pf: Throwable => Maybe[Capture[B]]): Capture[B] = {
+		final override def recoverWith[B >: A](pf: Throwable => Maybe[Capture[B]]): Capture[B] = {
 			checkWithin()
 			state.fold[Capture[B]] {
 				new Captor[B] with MonoObserver[A] {
@@ -1217,7 +1217,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 						pf(ex).fold {
 							trapSync(ex)
 						} { mb =>
-							mb.subscribeSync(new MonoObserver[B] {
+							mb.triggerSync(new MonoObserver[B] {
 								override def onSuccess(b: B): Unit = captureSync(b)
 
 								override def onError(e: Throwable): Unit = trapSync(e)
@@ -1231,7 +1231,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		@targetName("recoverWithTask")
-		override def recoverWith[B >: A](pf: Throwable => Maybe[Task[B]]): Task[B] = {
+		final override def recoverWith[B >: A](pf: Throwable => Maybe[Task[B]]): Task[B] = {
 			checkWithin()
 			state.fold[Task[B]] {
 				new Captor_RecoverWith[A, B](thisCaptor, pf, false)
@@ -1242,7 +1242,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		override def toFuture(isWithinDoSerEx: Boolean): Future[A] = {
+		final override def toFuture(isWithinDoSerEx: Boolean): Future[A] = {
 			state.fold {
 				val promise = Promise[A]()
 				subscribe(isWithinDoSerEx)(new MonoObserver[A] {
@@ -1254,25 +1254,11 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			} { ex => Future.failed(ex) } { a => Future.successful(a) }
 		}
 
-		override def onBehalfOf(otherDoer: Doer): otherDoer.Capture[A] = {
+		final override def onBehalfOf(otherDoer: Doer): otherDoer.Capture[A] = {
 			state.fold {
 				otherDoer.Capture_from(thisDoer)(this)
 			} { ex => otherDoer.Failed(ex) } { a => new otherDoer.Keeper(a) }
 		}
-	}
-
-	/** A [[Capture]] that captures a value derived from an observed result. */
-	abstract class ChainedCapture[-A, +B] extends DefaultCapture[B], MonoObserver[A]
-
-	/** A [[Capture]] that captures the first value it observes. */
-	abstract class DirectlyChainedCaptor[A] extends ChainedCapture[A, A] {
-		private var theState: Trial[A] = Trial.empty
-
-		override protected def state: Trial[A] = theState
-
-		override def onSuccess(a: A): Unit = theState = Trial.success(a)
-
-		override def onError(e: Throwable): Unit = theState = Trial.failure(e)
 	}
 
 	//// Capture factory methods ////
@@ -1682,9 +1668,9 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 	 * Synchronous completion methods (`captureSync`, `trapSync`, `seizeSync`, `seizeWithSync`) must be invoked within the owning [[Doer]]'s sequential timeline ($DoSerEx), whereas asynchronous variants (`capture`, `trap`, `seize`, `seizeWith`) are thread-safe.\
 	 * @param initialState the initial completion state of the captor; defaults to [[Trial.empty]] (pending). */
 	open class Captor[A](initialState: Trial[A] = Trial.empty) extends DefaultCapture[A] { thisCaptor =>
-		protected var theState: Trial[A] = initialState
+		private var theState: Trial[A] = initialState
 
-		override protected def state: Trial[A] = theState
+		override protected final def state: Trial[A] = theState
 
 		/** Sets this [[Captor]]'s captured value with the given successful `result`, unless it has already been set.
 		 *
@@ -1796,7 +1782,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		}
 
 		/** @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
-		def seizeSync(result: Try[A], completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
+		final def seizeSync(result: Try[A], completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			result match {
 				case Success(a) =>
 					captureSync(a, completionObserver)
@@ -2136,7 +2122,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		private var followingTargetsSize: Int = 0
 		private var recursionDepth: Int = 0
 
-		protected def addTarget(target: Target): Unit = {
+		private[sequencer] final def addTarget(target: Target): Unit = {
 			if maybeFirstTarget.isEmpty && followingTargetsSize == 0 then {
 				maybeFirstTarget = Maybe(target)
 			} else {
@@ -2161,7 +2147,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		protected def removeAllMatching(target: Target): Int = {
+		private[sequencer] final def removeAllMatching(target: Target): Int = {
 			var removedCount = 0
 			maybeFirstTarget = maybeFirstTarget.flatMap { firstTarget =>
 				if firstTarget ne target then Maybe(firstTarget)
@@ -2226,7 +2212,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		protected def countAllMatching(target: Target): Int = {
+		protected final def countAllMatching(target: Target): Int = {
 			var counter = 0
 			maybeFirstTarget.foreach { firstTarget =>
 				if firstTarget eq target then counter += 1
@@ -2241,7 +2227,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			counter
 		}
 
-		protected inline def foreachTarget(inline consumer: T[A] => Unit): Unit = {
+		private[sequencer] inline final def foreachTarget(inline consumer: T[A] => Unit): Unit = {
 			recursionDepth += 1
 			maybeFirstTarget.foreach {
 				case proxy: TargetProxy[A, ?] @unchecked => consumer(proxy.target.asInstanceOf[T[A]])
@@ -2265,9 +2251,9 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			if recursionDepth == 0 then removeHoles()
 		}
 
-		protected def isRegistryEmpty: Boolean = maybeFirstTarget.isEmpty
+		protected final def isRegistryEmpty: Boolean = maybeFirstTarget.isEmpty
 
-		protected def clearRegistry(): Unit = {
+		private[sequencer] final def clearRegistry(): Unit = {
 			maybeFollowingTargets.foreach { followingTargets =>
 				var index = followingTargetsSize
 				while index > 0 do {

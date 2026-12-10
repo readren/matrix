@@ -133,6 +133,17 @@ class EnvironmentNode(
 	/** True when this node is currently crashed, unstarted, or dismantled after quiescence. */
 	var isDown: Boolean = true
 	private var _participant: ConsensusParticipant = null
+	private var crashGeneration: Int = 0
+
+	/** Simulates an abrupt node crash by advancing [[crashGeneration]], dismantling volatile runtime state, discarding queued tasks, and clearing in-memory resource tracking. */
+	private[env] def crash(): Unit = {
+		crashGeneration += 1
+		isDown = true
+		_participant = null
+		clusterBridge.removeBound()
+		stepDoer.forgetPendingTasks()
+		clearInMemoryResourceTrackingOnCrash()
+	}
 
 	/** The active [[ConsensusParticipant]] instance running on this node, or `null` if uninitialized or released. */
 	inline def participant: ConsensusParticipant = _participant
@@ -428,6 +439,7 @@ class EnvironmentNode(
 				sequencer.Capture_ready(Doer.successUnit)
 			} else {
 				val opId = env.storage.nextStorageOpId()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[Unit]()
 				val pending = PendingPersistence(
 					opId = opId,
@@ -438,12 +450,20 @@ class EnvironmentNode(
 					records = workspace.getRecordsBetween(workspace.logBufferOffset, workspace.firstEmptyRecordIndex),
 					snapshot = workspace.latestSnapshot,
 					completeOp = () => {
-						savedMemory = workspace.deepCopy(registerInNodeTracker = false)
-						env.oracle.onStorageSaved(thisNode)
-						stepDoer.executeSequentially(() => captor.captureSync(()))
+						if crashGeneration == gen then {
+							savedMemory = workspace.deepCopy(registerInNodeTracker = false)
+							env.oracle.onStorageSaved(thisNode)
+							stepDoer.executeSequentially(() => {
+								if crashGeneration == gen then captor.captureSync(())
+							})
+						}
 					},
 					failOp = err => {
-						stepDoer.executeSequentially(() => captor.trapSync(err))
+						if crashGeneration == gen then {
+							stepDoer.executeSequentially(() => {
+								if crashGeneration == gen then captor.trapSync(err)
+							})
+						}
 					}
 				)
 				env.storage.registerPendingPersistence(pending)
@@ -540,6 +560,7 @@ class EnvironmentNode(
 		extension (destinationId: ParticipantId) {
 			override def howAreYou(inquirerInfo: StateInfo): sequencer.Capture[StateInfo] = {
 				sequencer.checkWithin()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[StateInfo]()
 				val req = RequestPacket(
 					id = env.network.nextPacketId(),
@@ -547,7 +568,9 @@ class EnvironmentNode(
 					destination = destinationId,
 					departureTime = env.clock.currentVirtualTime,
 					rpc = ConsensusRpc.HowAreYou(inquirerInfo),
-					completeCaller = res => stepDoer.executeSequentially(() => res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[StateInfo])))
+					completeCaller = res => stepDoer.executeSequentially(() => {
+						if crashGeneration == gen then res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[StateInfo]))
+					})
 				)
 				env.network.enqueuePacket(req)
 				captor
@@ -555,6 +578,7 @@ class EnvironmentNode(
 
 			override def requestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo): sequencer.Capture[Ballot] = {
 				sequencer.checkWithin()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[Ballot]()
 				val req = RequestPacket(
 					id = env.network.nextPacketId(),
@@ -562,22 +586,27 @@ class EnvironmentNode(
 					destination = destinationId,
 					departureTime = env.clock.currentVirtualTime,
 					rpc = ConsensusRpc.RequestBallot(inquirerId, inquirerInfo),
-					completeCaller = res => stepDoer.executeSequentially(() => res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[Ballot])))
+					completeCaller = res => stepDoer.executeSequentially(() => {
+						if crashGeneration == gen then res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[Ballot]))
+					})
 				)
 				env.network.enqueuePacket(req)
 				captor
 			}
 
-			override def appendRecords(inquirerTerm: Term, prevLogIndex: RecordIndex, prevLogTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
+			override def appendRecords(inquirerTerm: Term, prevLogIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
 				sequencer.checkWithin()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[AppendResult]()
 				val req = RequestPacket(
 					id = env.network.nextPacketId(),
 					source = myId,
 					destination = destinationId,
 					departureTime = env.clock.currentVirtualTime,
-					rpc = ConsensusRpc.AppendRecords(inquirerTerm, prevLogIndex, prevLogTerm, batch, leaderCommit, termAtLeaderCommit),
-					completeCaller = res => stepDoer.executeSequentially(() => res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[AppendResult])))
+					rpc = ConsensusRpc.AppendRecords(inquirerTerm, prevLogIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit),
+					completeCaller = res => stepDoer.executeSequentially(() => {
+						if crashGeneration == gen then res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[AppendResult]))
+					})
 				)
 				env.network.enqueuePacket(req)
 				captor
@@ -585,6 +614,7 @@ class EnvironmentNode(
 
 			override def installSnapshot(inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
 				sequencer.checkWithin()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[AppendResult]()
 				val req = RequestPacket(
 					id = env.network.nextPacketId(),
@@ -592,7 +622,9 @@ class EnvironmentNode(
 					destination = destinationId,
 					departureTime = env.clock.currentVirtualTime,
 					rpc = ConsensusRpc.InstallSnapshot(inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit),
-					completeCaller = res => stepDoer.executeSequentially(() => res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[AppendResult])))
+					completeCaller = res => stepDoer.executeSequentially(() => {
+						if crashGeneration == gen then res.fold(e => captor.trapSync(e), v => captor.captureSync(v.asInstanceOf[AppendResult]))
+					})
 				)
 				env.network.enqueuePacket(req)
 				captor
@@ -600,6 +632,7 @@ class EnvironmentNode(
 
 			override def permitQuiescence(indexOfGrantedSec: RecordIndex): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
+				val gen = crashGeneration
 				val captor = sequencer.Captor[Unit]()
 				val req = RequestPacket(
 					id = env.network.nextPacketId(),
@@ -607,7 +640,9 @@ class EnvironmentNode(
 					destination = destinationId,
 					departureTime = env.clock.currentVirtualTime,
 					rpc = ConsensusRpc.PermitQuiescence(indexOfGrantedSec),
-					completeCaller = res => stepDoer.executeSequentially(() => res.fold(e => captor.trapSync(e), _ => captor.captureSync(())))
+					completeCaller = res => stepDoer.executeSequentially(() => {
+						if crashGeneration == gen then res.fold(e => captor.trapSync(e), _ => captor.captureSync(()))
+					})
 				)
 				env.network.enqueuePacket(req)
 				captor

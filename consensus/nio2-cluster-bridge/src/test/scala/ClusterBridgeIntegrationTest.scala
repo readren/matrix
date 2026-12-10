@@ -147,7 +147,6 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		override given clientCommandSerializer: Serializer[ClientCommand] = strSer
 		override given clientCommandDeserializer: Deserializer[ClientCommand] = strDeser
 		override given stateMachineResponseSerializer: Serializer[StateMachineResponse] = strSer
-		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeser
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress = peerAddressLookup(id)
 		override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)
@@ -158,7 +157,6 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				ClusterBridgeConfig(
 					fastRpcTimeout = 4000L,
 					snapshotRpcTimeout = 10000L,
-					clientRpcTimeout = 5000L,
 					connectTimeout = 4000L,
 					unreachableFollowersRetryDelay = 100L,
 					replicationLoopRetryDelay = 50L,
@@ -648,8 +646,8 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		}
 	}
 
-	def withClient[T](node: TestNode)(body: ClusterClient[node.type] => T): T = {
-		val client = new ClusterClient[node.type](node)(node.bridge.localAddress)
+	def withClient[T](node: TestNode)(body: SingleNodeClientProbe[node.type] => T): T = {
+		val client = new SingleNodeClientProbe[node.type](node)(node.bridge.localAddress)
 		try {
 			Await.result(client.connect(), 5.seconds)
 			body(client)
@@ -658,25 +656,82 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 		}
 	}
 
+	/** 3-codec [[Nio2ClusterCommandClientSdm]] bound to [[TestNode]] wire types and a dynamic participant address registry. */
+	private final class IntegrationCommandClientSdm(
+		override val sequencer: SchedulingDoer,
+		addressRegistry: ConcurrentHashMap[String, SocketAddress],
+		override val clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config.Default
+	) extends Nio2ClusterCommandClientSdm {
+		override type ParticipantId = String
+		override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+		override type ClientId = String
+		override type ClientCommand = String
+		override def discardClientCommand(command: ClientCommand): Unit = ()
+		override type StateMachineResponse = String
+		override given clientCommandSerializer: Serializer[ClientCommand] = strSer
+		override given participantIdDeserializer: Deserializer[ParticipantId] = strDeser
+		override given stateMachineResponseDeserializer: Deserializer[StateMachineResponse] = strDeser
+		override def contactAddressOf(id: ParticipantId): SocketAddress = {
+			val addr = addressRegistry.get(id)
+			if addr == null then new InetSocketAddress("127.0.0.1", 0) else addr
+		}
+	}
+
+	/** Blocking test helper driving [[ClusterCommandClientSdm.ClusterCommandClient]] over its [[SchedulingDoer]]. */
+	private final class CommandClientRunner(
+		val sdm: IntegrationCommandClientSdm,
+		seedParticipants: ListSet[String]
+	) {
+		val client: sdm.ClusterCommandClient = new sdm.ClusterCommandClient(seedParticipants)
+
+		def submit(command: String, timeout: FiniteDuration = 10.seconds): sdm.Processed = {
+			val promise = Promise[sdm.Processed]()
+			sdm.sequencer.run {
+				client.submit(command).andThen(promise.trySuccess, promise.tryFailure)
+			}
+			Await.result(promise.future, timeout)
+		}
+
+		def currentLeaderHint(timeout: FiniteDuration = 5.seconds): Maybe[String] = {
+			val promise = Promise[Maybe[String]]()
+			sdm.sequencer.run {
+				promise.trySuccess(client.currentLeaderHint)
+			}
+			Await.result(promise.future, timeout)
+		}
+
+		def close(): Unit = client.close()
+	}
+
+	private def withCommandClient[T](
+		schedulingDoerProvider: SchedulingDoerProvider,
+		addressRegistry: ConcurrentHashMap[String, SocketAddress],
+		seedParticipants: ListSet[String],
+		clientConfig: Nio2ClusterCommandClientSdm.Config = Nio2ClusterCommandClientSdm.Config.Default,
+		name: String = "cmd-client"
+	)(body: CommandClientRunner => T): T = {
+		val sdm = new IntegrationCommandClientSdm(schedulingDoerProvider.provide(name), addressRegistry, clientConfig)
+		val runner = new CommandClientRunner(sdm, seedParticipants)
+		try body(runner)
+		finally runner.close()
+	}
+
 	// -------------------------------------------------------------------------
 	// Planned End-to-End Scenarios
 	// -------------------------------------------------------------------------
 
 	testWithSchedulingProvider("Scenario 1 - Multi-node discovery and leader election over loopback TCP") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, _, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
 
-			withClient(node1) { client =>
-				val response = Await.result(client.sendCommand("bootstrap-command"), 10.seconds)
-				response match {
-					case node1.Processed(idx, content) =>
-						assertEquals(content, "ack-bootstrap-command")
-						assert(idx >= 1L)
-					case other => fail(s"Expected Processed response, got: $other")
-				}
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s1-cmd") { runner =>
+				val response = runner.submit("bootstrap-command")
+				assertEquals(response.content, "ack-bootstrap-command")
+				assert(response.recordIndex >= 1L)
+				assertEquals(runner.currentLeaderHint(), Maybe.some("node-1"))
 			}
 
 			val electedTerm = Await.result(node1.listener.leaderPromise.future, 5.seconds)
@@ -696,26 +751,23 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 	testWithSchedulingProvider("Scenario 2 - Linearizable client command replication and follower redirection") { schedulingDoerProvider =>
 		val clusterIds = List("node-1", "node-2", "node-3")
-		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, _, _) =>
+		withCluster(schedulingDoerProvider, clusterIds, clusterIds.toSet) { (nodes, addressRegistry, _) =>
 			val node1 = nodes("node-1")
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
 
-			withClient(node1) { client1 =>
-				val r1 = Await.result(client1.sendCommand("cmd-1"), 5.seconds)
-				r1 match {
-					case node1.Processed(_, content) => assertEquals(content, "ack-cmd-1")
-					case other => fail(s"Expected Processed, got $other")
-				}
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s2-bootstrap") { runner =>
+				val r1 = runner.submit("cmd-1")
+				assertEquals(r1.content, "ack-cmd-1")
 			}
 
 			Await.result(node1.listener.leaderPromise.future, 5.seconds)
 			Await.result(node2.listener.followerPromise.future, 5.seconds)
 			Await.result(node3.listener.followerPromise.future, 5.seconds)
 
-			// Follower redirection
+			// Verify raw follower RedirectTo frame directly via SingleNodeClientProbe
 			withClient(node2) { client2 =>
-				val redirectResponse = Await.result(client2.sendCommand("cmd-redirect", FIRST_ATTEMPT), 5.seconds)
+				val redirectResponse = Await.result(client2.sendCommand("cmd-redirect-probe", FIRST_ATTEMPT), 5.seconds)
 				redirectResponse match {
 					case node2.RedirectTo(candidates) =>
 						assert(candidates.nonEmpty)
@@ -724,17 +776,14 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				}
 			}
 
-			// Submit to redirected leader
-			withClient(node1) { client1 =>
-				val r2 = Await.result(client1.sendCommand("cmd-redirect"), 5.seconds)
-				r2 match {
-					case node1.Processed(idx, content) =>
-						assertEquals(content, "ack-cmd-redirect")
-						Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node3.listener.awaitApplied(idx), 5.seconds)
-					case other => fail(s"Expected Processed, got $other")
-				}
+			// Verify end-to-end transparent follower redirection through Nio2ClusterCommandClientSdm seeded strictly on followers
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-2", "node-3"), name = "s2-redirect") { runner =>
+				val r2 = runner.submit("cmd-redirect")
+				assertEquals(r2.content, "ack-cmd-redirect")
+				assertEquals(runner.currentLeaderHint(), Maybe.some("node-1"))
+				Await.result(node1.listener.awaitApplied(r2.recordIndex), 5.seconds)
+				Await.result(node2.listener.awaitApplied(r2.recordIndex), 5.seconds)
+				Await.result(node3.listener.awaitApplied(r2.recordIndex), 5.seconds)
 			}
 
 			assertEquals(node1.stateMachine.highestAppliedIndex, node2.stateMachine.highestAppliedIndex)
@@ -751,8 +800,8 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 			node1.stateMachine.useFileSnapshot = true
 
-			withClient(node1) { client =>
-				Await.result(client.sendCommand("cmd-init"), 5.seconds)
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s3-cmd") { runner =>
+				runner.submit("cmd-init", timeout = 5.seconds)
 				Await.result(node1.listener.leaderPromise.future, 5.seconds)
 
 				// Disconnect node-3 so it misses entries
@@ -760,7 +809,7 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 				// Commit multiple commands through quorum (node-1 + node-2) to exceed compaction threshold
 				for (i <- 1 to 5) {
-					Await.result(client.sendCommand(s"cmd-compact-$i"), 10.seconds)
+					runner.submit(s"cmd-compact-$i")
 				}
 			}
 
@@ -845,29 +894,42 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 					node.startParticipant()
 				}
 
-				withClient(node1) { client =>
-					Await.result(client.sendCommand("bootstrap-electorate"), 5.seconds)
+				withCommandClient(schedulerDp, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s4-cmd") { runner =>
+					runner.submit("bootstrap-electorate", timeout = 5.seconds)
 					Await.result(node1.listener.leaderPromise.future, 5.seconds)
 
 					// Start node-4 as dynamic joining participant
 					node4.startParticipant()
 
-					// Request electorate change: replace node-3 with node-4
-					val changeResponse = Await.result(
-						client.requestElectorateChange("req-reconfig-1", Set("node-1", "node-2", "node-4")),
-						10.seconds
-					)
-					assertEquals(changeResponse, ElectorateChangeResponse.SuccessfullyChanged)
+					// Request electorate change through the 2-codec cluster-aware Nio2ClusterAdminClientSdm (seeded on followers to exercise AskTheLeader redirection)
+					object AdminClientSdm extends Nio2ClusterAdminClientSdm {
+						override type ParticipantId = String
+						override val participantIdComparator: Comparator[ParticipantId] = Ordering.String
+						override val sequencer: SchedulingDoer = schedulerDp.provide("admin-client-seq")
+						override given participantIdSerializer: Serializer[ParticipantId] = strSer
+						override given participantIdDeserializer: Deserializer[ParticipantId] = strDeser
+						override def contactAddressOf(id: ParticipantId): SocketAddress = peerLookup(id)
+					}
+					val adminClient = new AdminClientSdm.ClusterAdminClient(ListSet("node-2", "node-3"))
+					try {
+						val changePromise = Promise[ElectorateChangeResponse[String]]()
+						AdminClientSdm.sequencer.run {
+							adminClient.requestElectorateChange("req-reconfig-1", Set("node-1", "node-2", "node-4")).andThen(
+								changePromise.trySuccess,
+								changePromise.tryFailure
+							)
+						}
+						val changeResponse = Await.result(changePromise.future, 10.seconds)
+						assertEquals(changeResponse, ElectorateChangeResponse.SuccessfullyChanged)
+					} finally {
+						adminClient.close()
+					}
 
 					// Subsequent commands commit across new electorate {node-1, node-2, node-4}
-					val r = Await.result(client.sendCommand("post-reconfig-command"), 5.seconds)
-					r match {
-						case node1.Processed(idx, _) =>
-							Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-							Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-							Await.result(node4.listener.awaitApplied(idx), 5.seconds)
-						case other => fail(s"Expected Processed, got: $other")
-					}
+					val r = runner.submit("post-reconfig-command", timeout = 5.seconds)
+					Await.result(node1.listener.awaitApplied(r.recordIndex), 5.seconds)
+					Await.result(node2.listener.awaitApplied(r.recordIndex), 5.seconds)
+					Await.result(node4.listener.awaitApplied(r.recordIndex), 5.seconds)
 				}
 
 				// Excluded node-3 must receive quiescence permission and transition to QUIESCED
@@ -899,8 +961,8 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
 
-			withClient(node1) { client =>
-				Await.result(client.sendCommand("cmd-baseline"), 5.seconds)
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s5-cmd") { runner =>
+				runner.submit("cmd-baseline", timeout = 5.seconds)
 				Await.result(node1.listener.leaderPromise.future, 5.seconds)
 
 				// Disconnect node-3
@@ -908,13 +970,9 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 				// Quorum commits on surviving nodes {node-1, node-2}
 				for (i <- 1 to 3) {
-					val resp = Await.result(client.sendCommand(s"cmd-quorum-$i"), 5.seconds)
-					resp match {
-						case node1.Processed(idx, _) =>
-							Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-							Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-						case other => fail(s"Expected Processed, got: $other")
-					}
+					val resp = runner.submit(s"cmd-quorum-$i", timeout = 5.seconds)
+					Await.result(node1.listener.awaitApplied(resp.recordIndex), 5.seconds)
+					Await.result(node2.listener.awaitApplied(resp.recordIndex), 5.seconds)
 				}
 			}
 
@@ -927,16 +985,13 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 			assertEquals(node3.stateMachine.highestAppliedIndex, highestIdx)
 
-			// Subsequent commands commit across all three nodes
-			withClient(node1) { client =>
-				val resp = Await.result(client.sendCommand("cmd-after-reconnect"), 5.seconds)
-				resp match {
-					case node1.Processed(idx, _) =>
-						Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-						Await.result(node3.listener.awaitApplied(idx), 5.seconds)
-					case other => fail(s"Expected Processed, got: $other")
-				}
+			// Subsequent commands submitted via reconnected follower node-3 transparently redirect and commit across all three nodes
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-3", "node-2"), name = "s5-after-reconnect") { runner =>
+				val resp = runner.submit("cmd-after-reconnect", timeout = 5.seconds)
+				assertEquals(runner.currentLeaderHint(), Maybe.some("node-1"))
+				Await.result(node1.listener.awaitApplied(resp.recordIndex), 5.seconds)
+				Await.result(node2.listener.awaitApplied(resp.recordIndex), 5.seconds)
+				Await.result(node3.listener.awaitApplied(resp.recordIndex), 5.seconds)
 			}
 		}
 	}
@@ -951,7 +1006,6 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			stagedBatchInlineThreshold = RingLength(1),
 			fastRpcTimeout = 5000L,
 			snapshotRpcTimeout = 10000L,
-			clientRpcTimeout = 5000L,
 			connectTimeout = 4000L,
 			unreachableFollowersRetryDelay = 100L,
 			replicationLoopRetryDelay = 50L
@@ -961,8 +1015,8 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			val node2 = nodes("node-2")
 			val node3 = nodes("node-3")
 
-			withClient(node1) { client =>
-				Await.result(client.sendCommand("cmd-init"), 5.seconds)
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s6-cmd") { runner =>
+				runner.submit("cmd-init", timeout = 5.seconds)
 				Await.result(node1.listener.leaderPromise.future, 5.seconds)
 
 				// Disconnect node-3 while committing five 16 KiB commands (~80 KiB catch-up batch, far above stagedBatchInlineThreshold = 1 buffer / 4 KiB and 64 KiB control ring)
@@ -970,13 +1024,9 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 				val largePayload = "L" * (16 * 1024)
 				for i <- 1 to 5 do {
-					val resp = Await.result(client.sendCommand(s"large-$i-$largePayload"), 5.seconds)
-					resp match {
-						case node1.Processed(idx, _) =>
-							Await.result(node1.listener.awaitApplied(idx), 5.seconds)
-							Await.result(node2.listener.awaitApplied(idx), 5.seconds)
-						case other => fail(s"Expected Processed, got: $other")
-					}
+					val resp = runner.submit(s"large-$i-$largePayload", timeout = 5.seconds)
+					Await.result(node1.listener.awaitApplied(resp.recordIndex), 5.seconds)
+					Await.result(node2.listener.awaitApplied(resp.recordIndex), 5.seconds)
 				}
 			}
 

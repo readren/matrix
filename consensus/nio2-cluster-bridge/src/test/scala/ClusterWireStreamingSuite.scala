@@ -39,7 +39,7 @@ class ClusterWireStreamingSuite extends ScalaCheckSuite {
 		override type StateMachineResponse = String
 	}
 
-	private val wireProtocol = new ClusterWireProtocol(TestSdm)
+	private val wireProtocol = new TestClusterWireProtocol(TestSdm)
 	import wireProtocol.*
 	import wireProtocol.given
 

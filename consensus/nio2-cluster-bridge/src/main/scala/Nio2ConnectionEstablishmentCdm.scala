@@ -18,7 +18,6 @@ import scala.util.control.NonFatal
 private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeCdm =>
 
 	import wireProtocol.{*, given}
-	import ConnectionWatchdog.HandshakeActive
 	import Nio2ClusterBridgeCdm.*
 
 	/** Selects the highest mutually supported [[ProtocolVersion]] according to [[ProtocolVersion.newerFirstOrdering]]. */
@@ -50,10 +49,10 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 		/** Active listening server socket channel opened by [[startAccepting]], or `null` before start or after [[stopServerChannel]]. */
 		private val serverChannelRef: AtomicReference[AsynchronousServerSocketChannel | Null] = new AtomicReference(null)
 
-		/** Opens the server socket channel on [[localBindAddress]] bound to [[TransportRuntime.channelGroup]] (if not already started) and begins accepting inbound peer and client connections. */
+		/** Opens the server socket channel on [[localBindAddress]] via [[TransportRuntime.openServerChannel]] (if not already started) and begins accepting inbound peer and client connections. */
 		def startAccepting(): Unit = {
 			if serverChannelRef.get() == null then {
-				val ssc = AsynchronousServerSocketChannel.open(transportRuntime.channelGroup).bind(localBindAddress)
+				val ssc = transportRuntime.openServerChannel(localBindAddress)
 				if serverChannelRef.compareAndSet(null, ssc) then {
 					sequencer.run {
 						watchdog.ensureStarted()
@@ -100,7 +99,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			val endpoints = transportRuntime.createTransportEndpoints(socketChannel, ChannelOrigin.ACCEPTED, monitor)
 			if isBridgeClosed() && handshake.tryComplete() then {
 				transportRuntime.closeChannelAsync(socketChannel)
-			} else if isBridgeClosed() || handshake.state.get() != HandshakeActive then {
+			} else if isBridgeClosed() || !handshake.isActive then {
 				if handshake.tryComplete() then transportRuntime.closeChannelAsync(socketChannel)
 			} else {
 				// Reuse the handshake Receiver and PipelinedTransmitter directly with timeout = 0 under the coarse watchdog so bytes already buffered after handshake are preserved.
@@ -213,8 +212,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			} else {
 				transportRuntime.closeChannelAsync(socketChannel)
 				if origin == ChannelOrigin.INITIATED then {
-					conn.isConnecting = false
-					conn.drainOutboundBacklog()
+					conn.onOutboundConnectLostTieBreaker()
 				}
 			}
 		}
@@ -227,7 +225,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 				conn.failAllPending(new ClosedChannelException())
 			} else {
 				watchdog.ensureStarted()
-				conn.isConnecting = true
+				conn.markConnectAttemptStarted()
 				val handshake = watchdog.registerHandshake(
 					null,
 					timeoutExc => {
@@ -248,9 +246,9 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			}
 		}
 
-		/** Resolves [[contactAddressOf]], opens the client [[AsynchronousSocketChannel]] on [[TransportRuntime.channelGroup]], and initiates non-blocking connect and handshake off [[sequencer]]. */
+		/** Resolves [[contactAddressOf]], opens the client [[AsynchronousSocketChannel]] via [[TransportRuntime.openSocketChannel]], and initiates non-blocking connect and handshake off [[sequencer]]. */
 		private def initiateOutboundConnectAsync(peerId: ParticipantId, conn: PeerConnection, connectAttemptId: Int, handshake: watchdog.PendingHandshake): Unit = {
-			if !isBridgeClosed() && handshake.state.get() == HandshakeActive then {
+			if !isBridgeClosed() && handshake.isActive then {
 				try {
 					val targetAddress = contactAddressOf(peerId)
 					if isBridgeClosed() then {
@@ -259,29 +257,29 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 								peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new ClosedChannelException())
 							}
 						}
-					} else if handshake.state.get() != HandshakeActive then {
+					} else if !handshake.isActive then {
 						// Watchdog already expired during DNS lookup in contactAddressOf and triggered handshake.onTimeout.
 						()
 					} else {
-						val clientChannel = AsynchronousSocketChannel.open(transportRuntime.channelGroup)
-						handshake.channelRef.set(clientChannel)
-						// Double-check state AFTER publishing clientChannel into channelRef so a concurrent sweep cannot miss closing it.
+						val clientChannel = transportRuntime.openSocketChannel()
+						handshake.attachChannel(clientChannel)
+						// Double-check state AFTER publishing clientChannel into PendingHandshake so a concurrent sweep cannot miss closing it.
 						if isBridgeClosed() then {
 							handshake.tryComplete()
-							handshake.channelRef.compareAndSet(clientChannel, null)
+							handshake.detachChannelIfMatches(clientChannel)
 							try clientChannel.close() catch { case NonFatal(_) => () }
 							sequencer.run {
 								peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new ClosedChannelException())
 							}
-						} else if handshake.state.get() != HandshakeActive then {
-							handshake.channelRef.compareAndSet(clientChannel, null)
+						} else if !handshake.isActive then {
+							handshake.detachChannelIfMatches(clientChannel)
 							try clientChannel.close() catch { case NonFatal(_) => () }
 						} else {
 							clientChannel.connect(targetAddress, null, new CompletionHandler[Void, Null] {
 								override def completed(result: Void, attachment: Null): Unit = {
-									if isBridgeClosed() || handshake.state.get() != HandshakeActive then {
+									if isBridgeClosed() || !handshake.isActive then {
 										handshake.tryComplete()
-										handshake.channelRef.compareAndSet(clientChannel, null)
+										handshake.detachChannelIfMatches(clientChannel)
 										transportRuntime.closeChannelAsync(clientChannel)
 										if isBridgeClosed() then {
 											sequencer.run {
@@ -291,7 +289,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 									} else {
 										val monitor = handshake.watchdogMonitor
 										val endpoints = transportRuntime.createTransportEndpoints(clientChannel, ChannelOrigin.INITIATED, monitor)
-										if handshake.state.get() != HandshakeActive then {
+										if !handshake.isActive then {
 											transportRuntime.closeChannelAsync(clientChannel)
 										} else {
 											try {
@@ -300,7 +298,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 													case PipelinedTransmitter.Delivered => ()
 													case notDelivered: PipelinedTransmitter.NotDelivered =>
 														val wonCompletion = handshake.tryComplete()
-														handshake.channelRef.compareAndSet(clientChannel, null)
+														handshake.detachChannelIfMatches(clientChannel)
 														transportRuntime.closeChannelAsync(clientChannel)
 														if wonCompletion then {
 															val cause = extractNotDeliveredCause(notDelivered)
@@ -332,7 +330,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 															sequencer.run {
 																if isBridgeClosed() then {
 																	transportRuntime.closeChannelAsync(clientChannel)
-																	conn.isConnecting = false
+																	conn.markConnectAttemptStopped()
 																	peerRegistry.remove(peerId, conn)
 																	conn.failAllPending(new ClosedChannelException())
 																} else {
@@ -366,7 +364,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 											} catch {
 												case NonFatal(exc) =>
 													val wonCompletion = handshake.tryComplete()
-													handshake.channelRef.compareAndSet(clientChannel, null)
+													handshake.detachChannelIfMatches(clientChannel)
 													transportRuntime.closeChannelAsync(clientChannel)
 													if wonCompletion then {
 														sequencer.run {
@@ -380,7 +378,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 
 								override def failed(exc: Throwable, attachment: Null): Unit = {
 									val wonCompletion = handshake.tryComplete()
-									handshake.channelRef.compareAndSet(clientChannel, null)
+									handshake.detachChannelIfMatches(clientChannel)
 									transportRuntime.closeChannelAsync(clientChannel)
 									if wonCompletion then {
 										sequencer.run {
@@ -394,7 +392,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 				} catch {
 					case NonFatal(exc) =>
 						val wonCompletion = handshake.tryComplete()
-						val opened = handshake.channelRef.getAndSet(null)
+						val opened = handshake.takeChannel()
 						if opened ne null then {
 							try opened.close() catch { case NonFatal(_) => () }
 						}

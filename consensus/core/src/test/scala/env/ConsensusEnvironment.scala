@@ -62,6 +62,7 @@ class ConsensusEnvironment(
 
 	private var commandIdSequencer: Int = 0
 	private var electorateReqIdSequencer: Int = 0
+	private var electorateAttemptIdSequencer: Int = 0
 
 	private val nodesMap: mutable.Map[NodeId, EnvironmentNode] = mutable.Map.empty
 	private val clientStatuses: mutable.Map[Int, ClientCommandStatus] = mutable.Map.empty
@@ -71,6 +72,7 @@ class ConsensusEnvironment(
 	private val clientLastRecordIndex: mutable.Map[String, Long] = mutable.Map.empty
 	private val clientLastStatus: mutable.Map[String, ClientCommandStatus] = mutable.Map.empty
 	private val electorateChangeStatuses: mutable.Map[String, ElectorateChangeStatus] = mutable.Map.empty
+	private val electorateChangeAttemptStatuses: mutable.Map[Int, ElectorateChangeStatus] = mutable.Map.empty
 	private val inFlightElectorateChanges: mutable.Map[String, ElectorateChangeHandle] = mutable.Map.empty
 	private final case class PendingDownNodeCommand(targetId: NodeId, clientId: String, var remainingSteps: Int)
 	private val pendingDownNodeCommands: mutable.Map[Int, PendingDownNodeCommand] = mutable.Map.empty
@@ -109,6 +111,7 @@ class ConsensusEnvironment(
 
 		commandIdSequencer = 0
 		electorateReqIdSequencer = 0
+		electorateAttemptIdSequencer = 0
 
 		nodesMap.clear()
 		clientStatuses.clear()
@@ -118,6 +121,7 @@ class ConsensusEnvironment(
 		clientLastRecordIndex.clear()
 		clientLastStatus.clear()
 		electorateChangeStatuses.clear()
+		electorateChangeAttemptStatuses.clear()
 		inFlightElectorateChanges.clear()
 		pendingDownNodeCommands.clear()
 
@@ -173,6 +177,11 @@ class ConsensusEnvironment(
 		electorateReqIdSequencer
 	}
 
+	private def nextElectorateAttemptId(): Int = {
+		electorateAttemptIdSequencer += 1
+		electorateAttemptIdSequencer
+	}
+
 	//// NODE MANAGEMENT (TIER 1) ////
 
 	/** Returns the [[EnvironmentNode]] corresponding to `ref`. */
@@ -194,12 +203,12 @@ class ConsensusEnvironment(
 		for id <- defaultInitialParticipants do startNode(id)
 	}
 
-	/** Simulates an abrupt crash of node `ref` by marking it down and discarding all unexecuted tasks in its [[StepDoer]] queue while preserving its durable [[EnvironmentNode.TestStorage.savedMemory]]. */
+	/** Simulates an abrupt crash of node `ref` by marking it down, clearing its volatile runtime instance and pending timers/persistence writes, and preserving its durable [[EnvironmentNode.TestStorage.savedMemory]]. */
 	def crashNode(ref: NodeRef): Unit = journal.recordOrExecute(EnvOperation.CrashNode(ref.asNodeId)) {
 		val n = node(ref)
-		n.isDown = true
-		n.stepDoer.forgetPendingTasks()
-		n.clearInMemoryResourceTrackingOnCrash()
+		n.crash()
+		clock.cancelWakeUpsFor(n.myId)
+		storage.discardPendingPersistenceFor(n.myId)
 	}
 
 	/** Restarts node `ref` from its durable storage state. */
@@ -388,34 +397,44 @@ class ConsensusEnvironment(
 	/** Submits an electorate change request to `targetNode` proposing `desiredParticipants` as the new voting electorate.
 	 * @param targetNode the node to which the reconfiguration request is sent.
 	 * @param desiredParticipants the target set of voting participant references.
-	 * @return an [[ElectorateChangeHandle]] tracking the request ID and target membership. */
+	 * @param requestId optional explicit request identifier; generates a unique `ccReq-N` identifier when [[None]].
+	 * @return an [[ElectorateChangeHandle]] tracking the request ID, attempt ID, and target membership. */
 	def submitElectorateChange(
 		targetNode: NodeRef,
-		desiredParticipants: Set[? <: NodeRef]
+		desiredParticipants: Set[? <: NodeRef],
+		requestId: Option[ElectorateChangeRequestId] = None
 	): ElectorateChangeHandle = {
 		val targetId = targetNode.asNodeId
 		val desiredIds: Set[NodeId] = desiredParticipants.map(_.asNodeId)
-		journal.recordOrExecute(EnvOperation.SubmitElectorateChange(targetId, desiredIds)) {
-			val reqId = s"ccReq-${nextConfigReqId()}"
-			val handle = ElectorateChangeHandle(reqId, targetId, desiredIds, clock.currentVirtualTime)
+		journal.recordOrExecute(EnvOperation.SubmitElectorateChange(targetId, desiredIds, requestId)) {
+			val reqId = requestId.getOrElse(s"ccReq-${nextConfigReqId()}")
+			val attemptId = nextElectorateAttemptId()
+			val handle = ElectorateChangeHandle(reqId, targetId, desiredIds, clock.currentVirtualTime, attemptId)
 			electorateChangeStatuses(reqId) = ElectorateChangeStatus.InFlight
+			electorateChangeAttemptStatuses(attemptId) = ElectorateChangeStatus.InFlight
 			inFlightElectorateChanges(reqId) = handle
 
 			val n = node(targetId)
 			n.stepDoer.executeSequentially(() => {
 				if n.isDown || n.participant == null then {
 					inFlightElectorateChanges.remove(reqId)
-					electorateChangeStatuses(reqId) = ElectorateChangeStatus.Failed(new RuntimeException(s"Node $targetId is down"))
+					val status = ElectorateChangeStatus.Failed(new RuntimeException(s"Node $targetId is down"))
+					electorateChangeStatuses(reqId) = status
+					electorateChangeAttemptStatuses(attemptId) = status
 				} else {
 					val capture = n.clusterBridge.boundParticipantInboundPort.requestElectorateChange(reqId, desiredIds)
 					capture.triggerSyncCallbacks(
 						res => {
 							inFlightElectorateChanges.remove(reqId)
-							electorateChangeStatuses(reqId) = ElectorateChangeStatus.Completed(res)
+							val status = ElectorateChangeStatus.Completed(res)
+							electorateChangeStatuses(reqId) = status
+							electorateChangeAttemptStatuses(attemptId) = status
 						},
 						ex => {
 							inFlightElectorateChanges.remove(reqId)
-							electorateChangeStatuses(reqId) = ElectorateChangeStatus.Failed(ex)
+							val status = ElectorateChangeStatus.Failed(ex)
+							electorateChangeStatuses(reqId) = status
+							electorateChangeAttemptStatuses(attemptId) = status
 						}
 					)
 				}
@@ -426,6 +445,9 @@ class ConsensusEnvironment(
 
 	/** Returns the current [[ElectorateChangeStatus]] of the reconfiguration request identified by `requestId`. */
 	def electorateChangeStatus(requestId: String): ElectorateChangeStatus = electorateChangeStatuses.getOrElse(requestId, ElectorateChangeStatus.InFlight)
+
+	/** Returns the current [[ElectorateChangeStatus]] of the specific reconfiguration attempt identified by `attemptId`. */
+	def electorateChangeAttemptStatus(attemptId: Int): ElectorateChangeStatus = electorateChangeAttemptStatuses.getOrElse(attemptId, ElectorateChangeStatus.InFlight)
 
 	/** Administrative control-plane gateway operation updating the cluster tier's memorized probable participants on `targetNode`.
 	 * Delegated to [[controlPlane]]. */

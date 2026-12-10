@@ -3,13 +3,16 @@ type: "Log"
 title: "Matrix Roadmap Modification Log"
 description: "Changelog recording milestone state transitions, dependency adjustments, and roadmap scope evolutions."
 tags: ["roadmap", "log"]
-timestamp: "2026-11-26T19:40:00Z"
+timestamp: "2026-12-07T21:25:00Z"
 ---
 
 # Matrix Roadmap Modification Log
 
 This log chronicles modifications, status transitions, and scope definitions across the Matrix architectural roadmap.
 
+- 2026-12-07: Aligned the ADR link title in `doc/roadmap/index.md` and `doc/roadmap/milestones/milestone-c-actor-runtime-hosting.md` with `Service and Component Definition Module (SDM/CDM) Patterns`.
+
+- 2026-12-05: Removed the deferred `Doer.Capture`-based `ClusterClient` variant (`SequencedClusterClient`) entry from Section 5 of `doc/roadmap/index.md` after removing `ClusterClient` from production code in favor of the `Doer`-confined `ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm` and `ClusterAdminClientSdm` / `Nio2ClusterAdminClientSdm` modules.
 - 2026-11-26: Aligned `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` with `RecordBatchEncodingStrategy.Unstaged` and per-record isolated reference-deduplication scopes.
 - 2026-11-26: Updated `doc/roadmap/backlog-transport-optimizations.md` and `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` to align with `RecordBatchEncodingStrategy.Unstaged` and the named `RecordBatch` wire discriminators (`ISOLATED_INLINE_SLICE_DISCRIMINATOR` and `ISOLATED_OUT_OF_LINE_STREAM_DISCRIMINATOR`).
 - 2026-11-20: Added **Leader Broadcast `EncodedRecordBatch` Reuse Across Followers** to `doc/roadmap/backlog-transport-optimizations.md` (`T-OPT`, Section 1) and updated the `T-OPT` summaries in `doc/roadmap/index.md` to track sharing pre-encoded `EncodedRecordBatch` instances across followers at the same `ProtocolVersion` when replicating identical `(prevLogIndex, batch)` slices.

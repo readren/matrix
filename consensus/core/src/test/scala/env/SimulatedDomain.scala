@@ -266,13 +266,15 @@ final case class ClientCommandHandle(
 )
 
 /** External handle tracking an in-flight or completed electorate change request.
- * @param requestId unique protocol request identifier (`ccReq-N`).
+ * @param requestId unique protocol request identifier (`ccReq-N` or caller-provided ID).
  * @param targetNodeId the node to which this reconfiguration request was directed.
  * @param desiredParticipants the target voting electorate requested by the control plane.
- * @param submissionTime the [[VirtualTime]] at which the request was submitted. */
+ * @param submissionTime the [[VirtualTime]] at which the request was submitted.
+ * @param attemptId unique environment-assigned attempt identifier distinguishing concurrent or retried attempts for the same `requestId`. */
 final case class ElectorateChangeHandle(
 	requestId: String,
 	targetNodeId: NodeId,
 	desiredParticipants: Set[NodeId],
-	submissionTime: VirtualTime
+	submissionTime: VirtualTime,
+	attemptId: Int = 0
 )

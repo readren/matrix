@@ -3,8 +3,81 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-04T01:57:00Z"
+timestamp: "2026-12-09T20:25:00Z"
 ---
+
+## [2026-12-09T20:25:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.V to reflect renaming `newRequestDeadline` to `determineRequestDeadline` (accepting `command: ClientCommand` on `CommandClientTransport` for optionally command-specific timeout policies and remaining parameterless on `AdminClientTransport`) and to clarify permitted non-blocking lazy timer startup on deadline determination.
+
+## [2026-12-09T19:40:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.V to characterize `CommandClientTransport` and `AdminClientTransport` as client-owned required transport delegate contracts instantiated via `protected` SDM factory hooks (`newCommandClientTransport` / `newAdminClientTransport`) with strict sequencer confinement and non-blocking lifecycle guarantees.
+
+## [2026-12-09T00:30:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.V to specify the unboxed `opaque final type RequestDeadline = Long` deadline contract (`newRequestDeadline` / `isDeadlineReached`) on `CommandClientTransport` and `AdminClientTransport`, keeping encoding and timer mechanisms private to each transport.
+
+## [2026-12-08T21:15:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.IV to specify `Nio2PooledClientTransportCdm`'s `TransportWireProtocol` port over `WireRequest` and `ClientAppResponse` paired with host-specialized `PendingAttempt` request builders.
+
+## [2026-12-08T15:50:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 8.I, 8.IV, and 8.V to specify `AdminClientWireProtocol`'s standalone `AdminWireMessage` / `adminWireMessageDc` hierarchy, `Nio2PooledClientTransportCdm.TransportWireProtocol`, `WatchedSocketChannel`'s trait contract, `TestClusterWireProtocol` in test suites, sequencer-confined `currentLeaderHint`, wake-up-time candidate seeding, isolated `close()` error notification, per-message codec fault isolation, and staged resource ownership under concurrent shutdown.
+- Updated [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md) to reference `ClusterWireSchema` and `BridgeWireProtocol`, and aligned the ADR cross-reference title in [system-architecture.md](system-architecture.md).
+
+## [2026-12-07T18:53:00Z]
+
+- Reordered Part 1 of [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) to present the containment problem before the SDM mental model and solution, moved the shared `Sequencer` and `DispatcherConfig` foundation definitions directly before the first containment code example, and kept `Context` purely conceptual.
+
+## [2026-12-07T17:41:00Z]
+
+- Added `Relationship to Established Patterns` to [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) clarifying the lineage from Scala's object-encoded ML functors (*Scalable Component Abstractions*) and family polymorphism and explicitly distinguishing SDM/CDM from the classic Cake Pattern.
+
+## [2026-12-07T17:12:00Z]
+
+- Refined [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Part 1 and Part 2 to remove `WireProtocol` and unused codec/endpoint parameters from Part 1 (deferring `Codec`, `EndpointAddress`, and `WireProtocol` to Part 2 where transport serialization is introduced), keep `config: DispatcherConfig` strictly abstract without defaults in both containment and SDM comparisons, and remove redundant codec constructor parameters from `JobWireProtocolCdm.WireProtocol`.
+
+## [2026-12-06T18:52:00Z]
+
+- Relocated repository-specific consensus CDM decoupling invariants (`Electorate` domain authority terminology, `PeerProgressView` and `LogTermLookup` narrow read-only view traits, `ConsensusPrimaryStateCdm` horizontal self-type and pure state-mutator decoupling) and the NIO.2 bridge/client hybrid decomposition inventory (instance-scoped `Nio2ClusterBridge` wiring with lifted `ParticipantInboundPort`, `private[nio2]` mixin CDM traits and companion requirement traits, and top-level `private[nio2]` standalone collaborators) from [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) into [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.IV with a cross-link to the pattern ADR.
+- Rewrote [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) as a self-contained Scala 3 architectural decision record titled `Service and Component Definition Module (SDM/CDM) Patterns`, explaining both the SDM and CDM patterns against traditional object containment via a single synthetic `JobDispatcher` domain, and updated the ADR title in [index.md](index.md).
+
+## [2026-12-06T13:45:00Z]
+
+- Updated [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to clarify the trait-initialization and instance-state invariants for package-private mixin CDM traits and document companion-scoped requirement traits (`Nio2PooledClientTransportCdm.Config`, `Nio2PooledClientTransportCdm.WireProtocol`) paired with companion-scoped SDM configuration classes (`Nio2ClusterCommandClientSdm.Config`, `Nio2ClusterAdminClientSdm.Config`).
+
+## [2026-12-05T22:30:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.V and [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to document replacing `ClientWakeUpReason` and imperative attempt handles/callbacks with host-parameterized `RequestBudget`, `sequencer.Capture`-returning dispatch (`sendCommand` / `sendElectorateChange`), `scheduleBackoff`, and converting `Nio2PooledClientTransport` into the zero-initialization `private[nio2]` mixin trait `Nio2PooledClientTransportCdm` enforcing timeouts directly on `ConnectionWatchdog` sweeps of `ShortSequenceRingMap` and `queuedAttempts`.
+
+## [2026-12-05T22:20:00Z]
+
+- Updated [sequencer-core.md](sequencer-core.md) (`Subscription & Muxing`) to document that `Capture` and `DefaultCapture` are `sealed` with `final` contract methods, `Captor` keeps its latch state private behind `final` completion methods while remaining `open` for intrusive subclassing, and mutable and traversal operations on `Muxer` are scoped `private[sequencer] final` (with read-only registry inspection kept `protected final`).
+
+## [2026-12-05T19:30:00Z]
+
+- Updated [consensus-test-framework.md](consensus-test-framework.md) Section 3 to document `ConsensusEnvironmentClients` (`EnvClusterCommandClientSdm`, `EnvClusterAdminClientSdm`, and `StepWakeUpScheduler`) as Tier 2 deterministic simulation adapters wiring production cluster-aware client SDMs onto `ConsensusEnvironment`.
+
+## [2026-12-05T17:20:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 5 to reflect exposing `ElectorateChangeResponse.suggestedParticipants` covariantly as `Iterable[P]` while preserving an insertion-ordered, deduplicated `ListSet` backing on each concrete variant.
+
+## [2026-12-05T15:15:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 8.I, 8.IV, and 8.V to document extracting `ParticipantIdentityCdm`, replacing the standalone production client (`ClusterClient`) with role-specific directional client SDMs (`ClusterAdminClientSdm` / `Nio2ClusterAdminClientSdm` over the 2-codec `AdminClientWireProtocolCdm` alongside `ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm` over the 3-codec `CommandClientWireProtocolCdm`), sharing `ClientWakeUpReason.RequestDeadline` and `Nio2PooledClientTransport`, and scoping the 6-codec `ClusterWireProtocol` and `SingleNodeClientProbe` to test suites.
+- Updated [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to document `ParticipantIdentityCdm`, the 2-codec `AdminClientWireProtocolCdm` paired with `ClusterAdminClientSdm` / `Nio2ClusterAdminClientSdm`, and `Nio2PooledClientTransport` as a shared top-level package-private collaborator.
+
+## [2026-12-05T07:40:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 8.I, 8.IV, and 8.V to document splitting the wire protocol layer over shared `ClusterWireSchema` into the 5-codec `BridgeWireProtocolCdm` (`BridgeWireProtocol`) and 3-codec `CommandClientWireProtocolCdm` (`CommandClientWireProtocol`), including byte-0 rejection of `SubmitElectorateChangeReply` on `CommandClientResponse`.
+- Updated [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to document role-split directional wire protocol CDMs (`BridgeWireProtocolCdm` and `CommandClientWireProtocolCdm`) over shared `ClusterWireSchema`.
+
+## [2026-12-05T07:25:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.IV (`ClusterWireProtocolCdm` decoupling) and added Section 8.V (`ClusterCommandClient Architecture`) documenting role separation from electorate changes, clock-free `Doer`-confined routing and wake-up delegation (`WakeUpToken` with `ClientWakeUpReason`), sticky leader routing with cycle suppression and `CommandAttemptFlag` promotion, coarse-watchdog deadline tracking, and NIO.2 staged resource ownership.
+- Updated [adr-component-definition-module-pattern.md](adr-component-definition-module-pattern.md) Section 8 to document symmetrical client-side SDM specialization (`ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm`) over shared `ClusterWireProtocolCdm` with a `final lazy val wireProtocol` path.
 
 ## [2026-12-04T01:57:00Z]
 

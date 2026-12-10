@@ -7,7 +7,7 @@ import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
 
 import java.io.Closeable
 import java.net.{InetSocketAddress, SocketAddress}
-import java.nio.channels.{AsynchronousChannelGroup, AsynchronousSocketChannel}
+import java.nio.channels.{AsynchronousChannelGroup, AsynchronousServerSocketChannel, AsynchronousSocketChannel}
 import java.util.concurrent.{Executor, ExecutorService, TimeUnit}
 import scala.collection.mutable
 import scala.util.control.NonFatal
@@ -35,17 +35,28 @@ private[nio2] final class TransportEndpoints[M](
 
 /** Owns the bridge's off-sequencer executors, [[AsynchronousChannelGroup]], transport endpoint factory, and asynchronous channel/executor teardown.
  * @param blockingIoExecutor executor dedicated to off-sequencer blocking socket lifecycle operations (`open`, `connect`, `close`) and address resolution.
- * @param batchCodecExecutor worker pool dedicated to off-sequencer record-batch encoding/decoding and [[PipelinedTransmitter]] / [[Receiver]] serialization/deserialization offload.
+ * @param batchCodecExecutorService worker pool dedicated to off-sequencer record-batch encoding/decoding and [[PipelinedTransmitter]] / [[Receiver]] serialization/deserialization offload.
  * @param channelGroup fixed-pool [[AsynchronousChannelGroup]] used for all server, peer, and client channels created by the owning bridge instance.
  * @param ownsChannelGroup `true` when the owning bridge created [[channelGroup]] and must shut it down on close; `false` for externally injected groups.
  * @param bridgeConfig transport, buffer-ring, and staging configuration governing created endpoints. */
 private[nio2] final class TransportRuntime[M](
 	val blockingIoExecutor: Executor,
-	val batchCodecExecutor: ExecutorService,
-	val channelGroup: AsynchronousChannelGroup,
+	batchCodecExecutorService: ExecutorService,
+	channelGroup: AsynchronousChannelGroup,
 	ownsChannelGroup: Boolean,
 	bridgeConfig: ClusterBridgeConfig
 ) {
+
+	/** Non-shutdown-able [[Executor]] view of the batch-codec worker pool for off-sequencer codec tasks. */
+	val batchCodecExecutor: Executor = batchCodecExecutorService
+
+	/** Opens and binds a new [[AsynchronousServerSocketChannel]] on `bindAddress` registered with this runtime's channel group. */
+	def openServerChannel(bindAddress: SocketAddress): AsynchronousServerSocketChannel =
+		AsynchronousServerSocketChannel.open(channelGroup).bind(bindAddress)
+
+	/** Opens a new [[AsynchronousSocketChannel]] registered with this runtime's channel group. */
+	def openSocketChannel(): AsynchronousSocketChannel =
+		AsynchronousSocketChannel.open(channelGroup)
 
 	/** Guarantees closing `channel` off the caller thread via [[BlockingIoExecutor.executeAlways]] so the sequencer never executes blocking socket close I/O inline. */
 	def closeChannelAsync(channel: Closeable | Null): Unit = {
@@ -94,9 +105,9 @@ private[nio2] final class TransportRuntime[M](
 		new TransportEndpoints[M](receiver, transmitter)
 	}
 
-	/** Shuts down [[batchCodecExecutor]] and schedules off-sequencer closure of `socketsToClose` followed by any bridge-owned [[channelGroup]]. */
+	/** Shuts down the batch-codec executor pool and schedules off-sequencer closure of `socketsToClose` followed by any bridge-owned channel group. */
 	def shutdown(socketsToClose: mutable.ArrayBuffer[Closeable]): Unit = {
-		batchCodecExecutor.shutdown()
+		batchCodecExecutorService.shutdown()
 		if socketsToClose.nonEmpty || ownsChannelGroup then {
 			// Close every channel before shutting down a bridge-owned channelGroup so callbacks unwind cleanly off the sequencer.
 			BlockingIoExecutor.executeAlways(

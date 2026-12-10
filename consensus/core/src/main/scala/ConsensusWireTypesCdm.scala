@@ -5,6 +5,16 @@ import java.util.Comparator
 import scala.collection.immutable.ListSet
 import scala.reflect.ClassTag
 
+/** Minimal component definition module declaring only the cluster participant identifier type and its canonical ordering comparator.\
+ * Shared by full consensus wire-type modules ([[ConsensusWireTypesCdm]]) and administrative clients ([[ClusterAdminClientSdm]]) that do not depend on application command or state-machine response types. */
+trait ParticipantIdentityCdm {
+	/** The type of participant identifiers. */
+	type ParticipantId <: AnyRef: {Ordering, ClassTag}
+
+	/** Canonical comparator ordering [[ParticipantId]] instances consistently across consensus and transport tie-breaking. */
+	val participantIdComparator: Comparator[ParticipantId] = summon[Ordering[ParticipantId]]
+}
+
 /**
  * Component Definition Module (CDM) for consensus domain data types,
  * cluster view abstractions, and client response contracts.
@@ -13,12 +23,7 @@ import scala.reflect.ClassTag
  * wire-transmitted responses to clients and narrow cluster views.
  * It contains no threading or sequencer execution model dependencies.
  */
-trait ConsensusWireTypesCdm {
-
-	/** The type of participant ids. */
-	type ParticipantId <: AnyRef: {Ordering, ClassTag}
-
-	val participantIdComparator: Comparator[ParticipantId] = summon[Ordering[ParticipantId]]
+trait ConsensusWireTypesCdm extends ParticipantIdentityCdm {
 
 	/** The type of the client identifier.
 	 *

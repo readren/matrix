@@ -18,17 +18,17 @@ private[nio2] trait WatchedSocketChannel {
 	def watchdogMonitor: ChannelIoWatchdogMonitor
 }
 
-/** Companion object hosting handshake lifecycle state constants and tick-conversion helpers shared across [[ConnectionWatchdog]] and [[Nio2ClusterBridgeCdm]]. */
+/** Companion object hosting handshake lifecycle state constants and tick-conversion helpers for [[ConnectionWatchdog]]. */
 private[nio2] object ConnectionWatchdog {
 
 	/** Handshake lifecycle state `0`: active and subject to [[ClusterBridgeConfig.connectTimeout]] watchdog expiration. */
-	inline val HandshakeActive = 0
+	private inline val HandshakeActive = 0
 
 	/** Handshake lifecycle state `1`: completed or torn down by normal handshake/error flow. */
-	inline val HandshakeCompleted = 1
+	private inline val HandshakeCompleted = 1
 
 	/** Handshake lifecycle state `2`: claimed and expired by the coarse watchdog sweep. */
-	inline val HandshakeTimedOut = 2
+	private inline val HandshakeTimedOut = 2
 
 	/** Computes whole-tick threshold `ceil(timeoutMs / tickMs) + 1` so watchdog expiration never fires earlier than the configured millisecond bound (`actual >= expected`, firing within `[timeoutMs, timeoutMs + 2 * tickMs)` under steady ticking). */
 	inline def timeoutToTicks(timeoutMs: MilliDuration, tickMs: MilliDuration): Long =
@@ -42,7 +42,7 @@ private[nio2] object ConnectionWatchdog {
  * @param isBridgeClosed predicate returning `true` once the owning bridge has begun shutting down.
  * @param onSequencerTick callback invoked on [[sequencer]] after advancing [[coarseClock]] on each tick. */
 private[nio2] final class ConnectionWatchdog(
-	val sequencer: SchedulingDoer,
+	sequencer: SchedulingDoer,
 	bridgeConfig: ClusterBridgeConfig,
 	blockingIoExecutor: Executor,
 	isBridgeClosed: () => Boolean,
@@ -65,7 +65,7 @@ private[nio2] final class ConnectionWatchdog(
 	/** Coarse-tick threshold enforcing [[ClusterBridgeConfig.fastRpcTimeout]] across outbound low-latency control and replication RPCs. */
 	val fastRpcTimeoutTicks: Long = timeoutToTicks(bridgeConfig.fastRpcTimeout, bridgeConfig.watchdogTickInterval)
 
-	/** Coarse-tick threshold enforcing [[ClusterBridgeConfig.snapshotRpcTimeout]] across outbound [[ClusterWireProtocol.InstallSnapshot]] RPCs. */
+	/** Coarse-tick threshold enforcing [[ClusterBridgeConfig.snapshotRpcTimeout]] across outbound [[ClusterWireSchema.InstallSnapshot]] RPCs. */
 	val snapshotRpcTimeoutTicks: Long = timeoutToTicks(bridgeConfig.snapshotRpcTimeout, bridgeConfig.watchdogTickInterval)
 
 	/** Single-flight guard preventing overlapping watchdog sweep tasks on [[blockingIoExecutor]]. */
@@ -90,18 +90,35 @@ private[nio2] final class ConnectionWatchdog(
 	 * Pre-registering on [[sequencer]] before dispatching address resolution ensures even hanging DNS lookups expire on schedule and close any late-opened socket immediately. */
 	final class PendingHandshake private[ConnectionWatchdog] (
 		val deadlineTick: Long,
-		val onTimeout: TimeoutException => Unit
+		private[ConnectionWatchdog] val onTimeout: TimeoutException => Unit
 	) {
 		/** Atomic state word (`HandshakeActive`, `HandshakeCompleted`, or `HandshakeTimedOut`) ensuring single-owner teardown vs. completion. */
-		val state: AtomicInteger = new AtomicInteger(HandshakeActive)
+		private val state: AtomicInteger = new AtomicInteger(HandshakeActive)
+
+		/** Returns the internal handshake lifecycle state code (`0` = active, `1` = completed, `2` = timed out) for test diagnostics. */
+		def currentState: Int = state.get
+
+		/** Returns `true` while this handshake is still active (neither completed nor timed out). */
+		def isActive: Boolean = state.get() == HandshakeActive
+
+		private[ConnectionWatchdog] def compareStateAndSet(expectedValue: Int, newValue: Int): Boolean = state.compareAndSet(expectedValue, newValue)
 
 		/** Cancellable socket slot populated once [[AsynchronousSocketChannel.open]] succeeds (or `null` if DNS/open has not completed yet). */
-		val channelRef: AtomicReference[AsynchronousSocketChannel | Null] = new AtomicReference(null)
+		private val channelRef: AtomicReference[AsynchronousSocketChannel | Null] = new AtomicReference(null)
+
+		/** Binds `channel` as the cancellable socket tracked by this handshake. */
+		def attachChannel(channel: AsynchronousSocketChannel): Unit = channelRef.set(channel)
+
+		/** Atomically clears the tracked socket only if it still equals `expectedChannel`, returning `true` when cleared. */
+		def detachChannelIfMatches(expectedChannel: AsynchronousSocketChannel): Boolean = channelRef.compareAndSet(expectedChannel, null)
+
+		/** Atomically removes and returns the tracked socket (or `null` if none). */
+		def takeChannel(): AsynchronousSocketChannel | Null = channelRef.getAndSet(null)
 
 		/** Per-connection watchdog monitor passed to both [[Receiver]] and [[PipelinedTransmitter]] upon channel creation. */
 		val watchdogMonitor: ChannelIoWatchdogMonitor = new ChannelIoWatchdogMonitor(coarseClock)
 
-		/** Atomically transitions [[ConnectionWatchdog.HandshakeActive]] to [[ConnectionWatchdog.HandshakeCompleted]] and removes this record from [[trackedHandshakes]]; returns `false` if already completed or expired. */
+		/** Atomically transitions this handshake from active to completed and removes this record from [[trackedHandshakes]]; returns `false` if already completed or expired. */
 		def tryComplete(): Boolean = {
 			if state.compareAndSet(HandshakeActive, HandshakeCompleted) then {
 				trackedHandshakes.remove(this)
@@ -143,7 +160,7 @@ private[nio2] final class ConnectionWatchdog(
 			deadlineTick = coarseClock.currentTick + connectTimeoutTicks,
 			onTimeout = onTimeout
 		)
-		if initialChannelOrNull ne null then handshake.channelRef.set(initialChannelOrNull)
+		if initialChannelOrNull ne null then handshake.attachChannel(initialChannelOrNull)
 		trackedHandshakes.add(handshake)
 		handshake
 	}
@@ -169,7 +186,7 @@ private[nio2] final class ConnectionWatchdog(
 		while hsIter.hasNext do {
 			val hs = hsIter.next()
 			hs.tryComplete()
-			val ch = hs.channelRef.getAndSet(null)
+			val ch = hs.takeChannel()
 			if ch ne null then socketsToClose.addOne(ch)
 		}
 		trackedHandshakes.clear()
@@ -184,11 +201,11 @@ private[nio2] final class ConnectionWatchdog(
 				val hsIter = trackedHandshakes.iterator()
 				while hsIter.hasNext do {
 					val hs = hsIter.next()
-					if (now - hs.deadlineTick) >= 0L && hs.state.compareAndSet(HandshakeActive, HandshakeTimedOut) then {
+					if (now - hs.deadlineTick) >= 0L && hs.compareStateAndSet(HandshakeActive, HandshakeTimedOut) then {
 						trackedHandshakes.remove(hs)
 						val timeoutExc = new TimeoutException(s"Handshake timed out after ${bridgeConfig.connectTimeout}ms")
 						hs.watchdogMonitor.markTimedOut(timeoutExc)
-						val ch = hs.channelRef.getAndSet(null)
+						val ch = hs.takeChannel()
 						if ch ne null then try ch.close() catch { case NonFatal(_) => () }
 						hs.onTimeout(timeoutExc)
 					}

@@ -3,7 +3,7 @@ type: "Decision"
 title: "Generic Out-of-Line ByteSource Serialization and Constant-Memory Trailing Streams"
 description: "Decision to represent arbitrarily large binary streams via a foundational ByteSource trait in common and stream them out-of-line after the control package in Transmitter and Receiver without changing synchronous Serializer or Deserializer signatures."
 tags: ["design-history", "common", "nexus", "consensus", "transport", "serialization", "snapshot"]
-timestamp: "2026-12-02T17:00:00Z"
+timestamp: "2026-12-07T21:25:00Z"
 ---
 
 # Architectural Decision Record: Generic Out-of-Line ByteSource Serialization
@@ -26,7 +26,7 @@ At the same time, forcing `Serializer` and `Deserializer` (and the TASTy macro d
 ### Bulk Serialization and Streaming Architecture
 
 1. **Virtual-thread pipelined de-accumulation.** Run `Deserializer.deserialize` on a virtual thread concurrently with socket reception. Rejected: it does not solve the synchronous transmitter overrun on the caller thread without asynchronous serializer continuations, and materializing snapshots into contiguous heap arrays (`IArray[Byte]`) causes severe garbage-collection pressure.
-2. **Application-level control envelope plus manual transport streaming API.** Split `InstallSnapshot` in `ClusterWireProtocol` into an envelope message and invoke dedicated `transmitWithStream` / `receiveTrailingStream` methods in `Nio2ClusterBridgeCdm`. Rejected: leaks streaming mechanics into protocol schemas and bridge dispatchers, cannot handle `ByteSource` values nested inside arbitrary composite types automatically, and duplicates framing concepts.
+2. **Application-level control envelope plus manual transport streaming API.** Split `InstallSnapshot` in `ClusterWireSchema` / `BridgeWireProtocol` into an envelope message and invoke dedicated `transmitWithStream` / `receiveTrailingStream` methods in `Nio2ClusterBridgeCdm`. Rejected: leaks streaming mechanics into protocol schemas and bridge dispatchers, cannot handle `ByteSource` values nested inside arbitrary composite types automatically, and duplicates framing concepts.
 3. **Generic `ByteSource` trait in `common` with Deferred Out-of-Line Queueing in `Serializer.Writer` / `Deserializer.Reader` and Eager Pre-Delivery in `Receiver`.** Selected.
 
 ### Pipelined Stream Leftover Management Options
@@ -106,7 +106,7 @@ To seamlessly transition between constant-memory stream mode and framed message 
 
 ## Consequences
 
-- **Total protocol and bridge transparency:** `ClusterWireProtocol`, `SnapshotData`, `Transmitter.transmit`, `SequentialTransmitter.transmit`, and `Receiver.receive` retain their exact existing types and signatures. Any message type containing zero, one, or multiple `ByteSource` fields at any nesting depth is streamed automatically.
+- **Total protocol and bridge transparency:** `ClusterWireSchema`, `BridgeWireProtocol`, `SnapshotData`, `Transmitter.transmit`, `SequentialTransmitter.transmit`, and `Receiver.receive` retain their exact existing types and signatures. Any message type containing zero, one, or multiple `ByteSource` fields at any nesting depth is streamed automatically.
 - **Constant memory and zero heap copies:** Bulk payloads bypass `DualEndedCircularStorage` and heap arrays on both sides, using a single reusable direct buffer per direction and streaming between disk and socket.
 - **Head-of-line blocking with overlapping serialization preparation on shared connection:** While a trailing stream is in flight in the transmission stage of a peer connection, subsequent messages submitted concurrently queue safely in `PipelinedTransmitter` (with the next message pre-serialized in the serialization stage) and wait for the active stream to finish on the wire. In heartbeat-less Lazy Raft, this cannot cause spurious elections.
 - **Evolution to shared elastic buffer pooling and consensus concurrency governance:** While static per-channel streaming buffers provide strict $O(1)$ direct memory bounds per connection, scaling to hundreds of concurrent connections motivates migrating from per-instance transfer buffers to an elastic direct buffer pool in `nexus/cluster` paired with an application-level snapshot concurrency governor in `consensus/core`. Capping pool retention to $K$ idle buffers while allowing unbounded on-demand allocation prevents socket deadlocks and TCP ZeroWindow stalls, while consensus-level admission control prevents physical disk and network thrashing.

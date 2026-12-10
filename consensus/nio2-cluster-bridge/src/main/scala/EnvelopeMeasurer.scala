@@ -7,12 +7,12 @@ import readren.nexus.cluster.serialization.*
 
 import java.nio.ByteBuffer
 
-/** Sequencer-confined measurement-only envelope byte-length measurer for [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]], replacing static headroom heuristics.\
- * Derives fixed non-batch envelope sizes by serializing dummy [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]] instances, and implements [[ByteSourceWriter]] to encode only length/count headers without opening or streaming payload channels (producing non-round-trippable byte counts solely for headroom sizing).
+/** Sequencer-confined measurement-only envelope byte-length measurer for [[ClusterWireSchema.AppendRecords]] and [[ClusterWireSchema.InstallSnapshot]], replacing static headroom heuristics.\
+ * Derives fixed non-batch envelope sizes by serializing dummy [[ClusterWireSchema.AppendRecords]] and [[ClusterWireSchema.InstallSnapshot]] instances, and implements [[ByteSourceWriter]] to encode only length/count headers without opening or streaming payload channels (producing non-round-trippable byte counts solely for headroom sizing).
  * @param wireProtocol the wire protocol instance supplying serializers bound to `S`.
  * @param sizeOfBuffersInRing configured ring-buffer capacity in bytes used to compute worst-case primitive alignment slack across ring buffer boundaries. */
 private[nio2] final class EnvelopeMeasurer[S <: ConsensusWireTypesCdm](
-	val wireProtocol: ClusterWireProtocol[S],
+	val wireProtocol: BridgeWireProtocol[S],
 	sizeOfBuffersInRing: Int
 ) extends Serializer.Writer(new RecyclableIdentityIntMap()), ByteSourceWriter {
 	import wireProtocol.{*, given}
@@ -38,7 +38,7 @@ private[nio2] final class EnvelopeMeasurer[S <: ConsensusWireTypesCdm](
 	/** Synthetic empty-payload inline [[RecordBatch]] carrying `Int.MaxValue` length to measure worst-case VLQ header overhead. */
 	private val dummyMaxLengthInlineBatch: RecordBatch =
 		RecordBatch.EncodedInline(new EncodedRecordBatch(ChunkedHeapWriter.EncodedPayload(IArray.empty, Int.MaxValue.toLong, IArray.empty), ProtocolVersion.OF_THIS_PROJECT))
-	/** Synthetic [[SnapshotData]] instance used to subtract variable snapshot metadata size from fixed [[ClusterWireProtocol.InstallSnapshot]] envelope overhead. */
+	/** Synthetic [[SnapshotData]] instance used to subtract variable snapshot metadata size from fixed [[ClusterWireSchema.InstallSnapshot]] envelope overhead. */
 	private val dummySnapshot: SnapshotData[wireProtocol.cwt.ParticipantId] = SnapshotData[wireProtocol.cwt.ParticipantId](
 		lastIncludedRecordIndex = 0L,
 		lastIncludedRecordTerm = PRE_INIT,
@@ -46,10 +46,10 @@ private[nio2] final class EnvelopeMeasurer[S <: ConsensusWireTypesCdm](
 		latestElectorateChangeIndex = 0L,
 		stateMachineSnapshot = new ChunkedBufferByteSource(IArray.empty, 0L)
 	)
-	/** Synthetic [[ClusterWireProtocol.AppendRecords]] envelope template measured per protocol version. */
+	/** Synthetic [[ClusterWireSchema.AppendRecords]] envelope template measured per protocol version. */
 	private val dummyAppendRecords: ClusterWireMessage =
 		new AppendRecords(CorrelationId.Initial, PRE_INIT, 0L, PRE_INIT, dummyMaxLengthInlineBatch, 0L, PRE_INIT)
-	/** Synthetic [[ClusterWireProtocol.InstallSnapshot]] envelope template measured per protocol version. */
+	/** Synthetic [[ClusterWireSchema.InstallSnapshot]] envelope template measured per protocol version. */
 	private val dummyInstallSnapshot: ClusterWireMessage =
 		new InstallSnapshot(CorrelationId.Initial, PRE_INIT, dummySnapshot, dummyMaxLengthInlineBatch, 0L, PRE_INIT)
 
@@ -57,9 +57,9 @@ private[nio2] final class EnvelopeMeasurer[S <: ConsensusWireTypesCdm](
 	private var measuredVersion: ProtocolVersion = ProtocolVersion.OF_THIS_PROJECT
 	/** `true` once [[measureAndCacheEnvelopeConstants]] has populated the cached constants for [[measuredVersion]]. */
 	private var constantsInitialized: Boolean = false
-	/** Cached non-batch serialized byte count for [[ClusterWireProtocol.AppendRecords]] under [[measuredVersion]]. */
+	/** Cached non-batch serialized byte count for [[ClusterWireSchema.AppendRecords]] under [[measuredVersion]]. */
 	private var appendRecordsNonBatchBytes: Long = 0L
-	/** Cached fixed non-batch serialized byte count for [[ClusterWireProtocol.InstallSnapshot]] excluding snapshot metadata under [[measuredVersion]]. */
+	/** Cached fixed non-batch serialized byte count for [[ClusterWireSchema.InstallSnapshot]] excluding snapshot metadata under [[measuredVersion]]. */
 	private var installSnapshotFixedNonBatchBytes: Long = 0L
 
 	/** Returns the [[ProtocolVersion]] governing the active measurement pass. */
@@ -130,8 +130,8 @@ private[nio2] final class EnvelopeMeasurer[S <: ConsensusWireTypesCdm](
 		math.min(Int.MaxValue.toLong, total).toInt
 	}
 
-	/** Measures the worst-case control-package byte footprint of all non-batch fields (plus ring-buffer alignment slack) for an [[ClusterWireProtocol.AppendRecords]] or [[ClusterWireProtocol.InstallSnapshot]] message.
-	 * @param snapshotOrNull the [[SnapshotData]] for [[ClusterWireProtocol.InstallSnapshot]], or `null` for [[ClusterWireProtocol.AppendRecords]].
+	/** Measures the worst-case control-package byte footprint of all non-batch fields (plus ring-buffer alignment slack) for an [[ClusterWireSchema.AppendRecords]] or [[ClusterWireSchema.InstallSnapshot]] message.
+	 * @param snapshotOrNull the [[SnapshotData]] for [[ClusterWireSchema.InstallSnapshot]], or `null` for [[ClusterWireSchema.AppendRecords]].
 	 * @param version the negotiated [[ProtocolVersion]] governing serialization on the target connection.
 	 * @return the conservative envelope byte count subtracted from the peer's inline control-package capacity.*/
 	def measureEnvelopeBytes(snapshotOrNull: SnapshotData[wireProtocol.cwt.ParticipantId] | Null, version: ProtocolVersion): Int = {

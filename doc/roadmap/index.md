@@ -3,7 +3,7 @@ type: "Index"
 title: "Matrix System Architecture Roadmap"
 description: "Central dashboard, architectural alignment matrix, gap analysis, dependency graph, and milestone tracker for transitioning Matrix to a production-grade Multi-Raft application runtime."
 tags: [ "roadmap", "index", "consensus", "cluster", "nexus" ]
-timestamp: "2026-11-20T16:39:00Z"
+timestamp: "2026-12-07T21:25:00Z"
 ---
 
 # Matrix System Architecture Roadmap
@@ -84,9 +84,8 @@ graph TD
 
 ## 5. Potential Future Convenience Features
 
-This section catalogs architectural enhancements, specialized client adapters, and convenience features that provide concrete performance, ergonomics, or determinism advantages under advanced deployment topologies, but are deferred until concrete consumer components require them:
+This section catalogs architectural enhancements, specialized adapters, and convenience features that provide concrete performance, ergonomics, or determinism advantages under advanced deployment topologies, but are deferred until concrete consumer components require them:
 
-- **`Doer.Capture`-Based `ClusterClient` Variant (`SequencedClusterClient`)**: An alternative TCP client implementation confined to a single-threaded `SchedulingDoer` that returns path-dependent `sequencer.Capture` instances rather than `scala.concurrent.Future`. While external JVM applications and HTTP gateways require standard thread-safe `Future` handles, internal actor runtimes (such as `nexus/core` actants or inter-cluster coordinators) running on `Doer` incur thread-hop context switches, volatile write fences, and extraneous heap allocations when interacting through `Future`-based client interfaces. Confining the client to a `Doer` enables lock-free unsynchronized correlation tracking (`mutable.Map[CorrelationId, doer.Captor[?]]`), eliminates context switching onto `scala.concurrent.ExecutionContext`, and allows multi-client workloads to run deterministically within discrete-event simulation test harnesses where virtual time is controlled step-by-step. This feature is deferred until cross-cluster federation, hierarchical Raft coordination, or actant-driven gateway services in `nexus` require high-throughput client multiplexing over a single-threaded sequencer.
 - **Consensus Snapshot Concurrency Governor & Elastic Transport Streaming Pool**: Relocated alongside Optimization `O8` (`Pooled ByteSink.Allocator`) into the [Transport Optimization & Cleanup Backlog](backlog-transport-optimizations.md) so multi-shard concurrency governance ($K$ concurrent transfers) and node-wide direct/heap buffer pooling are designed together once Multi-Raft sharding (`M-D`) establishes shard concurrency bounds.
 
 ---
@@ -96,4 +95,4 @@ This section catalogs architectural enhancements, specialized client adapters, a
 - [Multi-Raft System Architecture](../architecture/system-architecture.md): Scalability analysis, USL framing, control/data plane separation, and lazy consensus pillars.
 - [Lazy Raft Consensus Protocol Specification](../architecture/lazy-multi-raft-consensus.md): Formal single-group state machine invariants, message specifications, and election mechanics.
 - [CausalFence and Decoupled Mutation Contract](../architecture/adr-causal-fence-state-synchronization.md): Deterministic mutation barrier and ordered notification invariants.
-- [Component Definition Module Pattern](../architecture/adr-component-definition-module-pattern.md): Standardized service decomposition architecture.
+- [Service and Component Definition Module (SDM/CDM) Patterns](../architecture/adr-component-definition-module-pattern.md): Standardized service decomposition architecture.

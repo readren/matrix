@@ -3,7 +3,7 @@ type: "Component"
 title: "Sequencer Core Component"
 description: "Core execution model, Task hierarchy, and Capture (Captor) implementation details."
 tags: ["sequencer", "task", "captor", "flux", "testing"]
-timestamp: "2026-11-23T16:10:00Z"
+timestamp: "2026-12-05T22:20:00Z"
 ---
 
 # Sequencer Core Component
@@ -35,9 +35,7 @@ the [Multi-Raft System Architecture](system-architecture.md) and [Lazy Raft Cons
   compaction deferred until the outermost iteration exits.
 * **FIFO Subscription Order**: To guarantee that observers are notified in subscription order (FIFO), `addTarget` must not occupy an empty `maybeFirstTarget` if `maybeFollowingTargets` contains elements. Instead, it must append the new
   observer to the end of `maybeFollowingTargets`, allowing deferred compaction to promote the oldest active observer to `maybeFirstTarget` once the iteration exits.
-* **Inheritance Model & Encapsulation**: To avoid extra allocations, `DefaultCapture` directly extends `Muxer[A, MonoObserver]` instead of containing it as a component. Because `Muxer` is invariant on `A`, `DefaultCapture` bypasses
-  standard Scala variance limits using `@uncheckedVariance` on the parent type. This remains safe because all mutable and traversal methods on `Muxer` are `protected` or `private`, preventing type-unsafe operations from being exposed to
-  external clients.
+* **Inheritance Model & Encapsulation**: To avoid extra allocations, `DefaultCapture` directly extends `Muxer[A, MonoObserver]` instead of containing it as a component. Because `Muxer` is invariant on `A`, `DefaultCapture` bypasses standard Scala variance limits using `@uncheckedVariance` on the parent type. Both `Capture` and `DefaultCapture` are `sealed` with all `Capture` contract methods marked `final`, while `Captor` remains `open` solely for zero-allocation intrusive subclassing and encapsulates its latch state as `private` behind `final` completion methods. To prevent external `Captor` subclasses from bypassing single-assignment latching or mutating the observer registry directly, all mutable and traversal operations on `Muxer` are scoped `private[sequencer]` and `final` (with read-only registry inspection kept `protected final`), ensuring type-unsafe and lifecycle-breaking operations stay inaccessible outside the `readren.sequencer` package.
 
 ## Monotonic Convergence
 

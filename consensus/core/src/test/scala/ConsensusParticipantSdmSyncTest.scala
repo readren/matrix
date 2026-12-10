@@ -407,10 +407,10 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 												} else {
 													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
 												}
-											case res: ElectorateChangeResponse.AnotherChangeInProgress[_] =>
-												if currentHandle.desiredParticipants == res.inProgressTargetParticipants.asInstanceOf[Set[NodeId]] then {
+											case ElectorateChangeResponse.AnotherChangeInProgress(_, inProgressTargetParticipants, _) =>
+												if currentHandle.desiredParticipants == inProgressTargetParticipants then {
 													if inFlight.retries < maxRetries then {
-														val candidatePool = res.suggestedParticipants.asInstanceOf[Iterable[NodeId]] ++ env.controlPlane.presumedActiveParticipants
+														val candidatePool = res.suggestedParticipants ++ env.controlPlane.presumedActiveParticipants
 														val nextTarget = rotateAmong(candidatePool, currentHandle.targetNodeId).getOrElse {
 															rotateTargetParticipant(currentHandle.targetNodeId)
 															reconfigTarget

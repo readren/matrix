@@ -16,50 +16,59 @@ import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ThreadFactory
 import scala.concurrent.{Future, Promise}
 import scala.util.control.NonFatal
 
-object ClusterClient {
-	/** Monotonic counter distinguishing self-owned NIO.2 client thread pools across [[ClusterClient]] instances. */
-	private val nextClientGroupId: AtomicInteger = new AtomicInteger(0)
+object SingleNodeClientProbe {
+	/** Monotonic counter distinguishing self-owned NIO.2 test-probe thread pools across [[SingleNodeClientProbe]] instances. */
+	private val nextProbeGroupId: AtomicInteger = new AtomicInteger(0)
 }
 
-/** Standalone NIO.2 client connecting to a cluster participant for submitting client commands and electorate changes.\
- * Uses either an externally provided `AsynchronousChannelGroup` from [[config]] or a client-owned 1-thread fixed daemon group, offloads socket/group teardown onto [[BlockingIoExecutor.Default]] so NIO.2 callbacks never block, and enforces `timeout` across TCP connect and handshake completion.
- * @param sdm the cluster bridge component definition module supplying protocol codecs and types.
+/** Test-only raw single-node NIO.2 client probe connecting directly to one participant [[SocketAddress]] using the test-only 6-codec [[TestClusterWireProtocol]].\
+ * Used strictly by low-level framing, handshake, out-of-phase rejection, and staged-resource tests that require direct wire-frame control rather than cluster-aware failover.
+ * @param sdm the bridge wire-protocol component definition module supplying participant, command, and response serializers.
  * @param targetAddress the target participant socket address to connect to.
- * @param config transport and timeout configuration governing this client connection. */
-class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
+ * @param config transport and timeout configuration governing this client connection.
+ * @param stateMachineResponseDeserializer deserializer for inbound [[ConsensusWireTypesCdm.StateMachineResponse]] payloads received in committed command replies. */
+class SingleNodeClientProbe[S <: BridgeWireProtocolCdm](val sdm: S)(
 	val targetAddress: SocketAddress,
 	val config: ClusterBridgeConfig = ClusterBridgeConfig.Default
-) {
-	import sdm.wireProtocol.*
-	import sdm.wireProtocol.given
+)(using stateMachineResponseDeserializer: Deserializer[sdm.StateMachineResponse]) {
+	private val wireProtocol: TestClusterWireProtocol[sdm.type] = new TestClusterWireProtocol[sdm.type](sdm)(using
+		sdm.participantIdSerializer,
+		sdm.participantIdDeserializer,
+		sdm.clientCommandSerializer,
+		sdm.clientCommandDeserializer,
+		sdm.stateMachineResponseSerializer,
+		stateMachineResponseDeserializer
+	)
+	import wireProtocol.*
+	import wireProtocol.given
 
-	/** `true` if this client allocated its own single-thread [[AsynchronousChannelGroup]] and must shut it down on [[close]]. */
+	/** `true` if this probe allocated its own single-thread [[AsynchronousChannelGroup]] and must shut it down on [[close]]. */
 	private val ownsChannelGroup: Boolean = config.channelGroup.isEmpty
 
 	/** Single-shot guard ensuring a self-owned [[channelGroup]] is shut down at most once. */
 	private val channelGroupClosed: AtomicBoolean = new AtomicBoolean(false)
 
-	/** [[AsynchronousChannelGroup]] backing this client's TCP socket, honoring [[ClusterBridgeConfig.channelGroup]] when defined or creating a 1-thread fixed daemon pool otherwise. */
+	/** [[AsynchronousChannelGroup]] backing this probe's TCP socket, honoring [[ClusterBridgeConfig.channelGroup]] when defined or creating a 1-thread fixed daemon pool otherwise. */
 	private val channelGroup: AsynchronousChannelGroup = config.channelGroup.getOrElse {
-		val groupId = ClusterClient.nextClientGroupId.incrementAndGet()
+		val groupId = SingleNodeClientProbe.nextProbeGroupId.incrementAndGet()
 		val threadFactory: ThreadFactory = (runnable: Runnable) => {
-			val t = new Thread(runnable, s"nio2-client-io-$groupId")
+			val t = new Thread(runnable, s"nio2-probe-client-io-$groupId")
 			t.setDaemon(true)
 			t
 		}
 		AsynchronousChannelGroup.withFixedThreadPool(1, threadFactory)
 	}
 
-	/** Active NIO.2 socket channel for this client, or `null` when disconnected/closed. */
+	/** Active NIO.2 socket channel for this probe, or `null` when disconnected/closed. */
 	@volatile private var channel: AsynchronousSocketChannel | Null = null
 
 	/** Active single-flight [[Receiver]] bound to [[channel]], or `null` when disconnected/closed. */
-	private var receiver: Receiver | Null = null
+	@volatile private var receiver: Receiver | Null = null
 
 	/** Active [[PipelinedTransmitter]] bound to [[channel]], or `null` when disconnected/closed. */
-	private var transmitter: PipelinedTransmitter[ClusterWireMessage] | Null = null
+	@volatile private var transmitter: PipelinedTransmitter[ClusterWireMessage] | Null = null
 
-	/** Whether [[close]] has been called on this client instance. */
+	/** Whether [[close]] has been called on this probe instance. */
 	@volatile private var isClosed: Boolean = false
 
 	/** Last 16-bit request correlation identifier issued by [[nextCorrelationId]]. */
@@ -71,7 +80,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 	/** Negotiated [[ProtocolVersion]] once the handshake completes, or [[ProtocolVersion.NOT_SPECIFIED]] before/after connection. */
 	@volatile private var agreedVersion: ProtocolVersion = ProtocolVersion.NOT_SPECIFIED
 
-	/** Single-flight trampoline counter keeping pipelined [[startReceiving]] restarts iterative in $O(1)$ stack depth. */
+	/** Single-flight trampoline counter keeping pipelined [[startReceiving]] restarts iterative in O(1) stack depth. */
 	private val receiveLoopPermits: AtomicInteger = new AtomicInteger(0)
 
 	def isConnected: Boolean = (agreedVersion != ProtocolVersion.NOT_SPECIFIED) && !isClosed
@@ -109,11 +118,10 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 		val connectCompleted = new AtomicBoolean(false)
 
 		if timeout > 0L then {
-			// Enforce connect timeout across stalled TCP SYN handshakes where NIO.2 AsynchronousSocketChannel.connect lacks a built-in timeout parameter.
 			CompletableFuture.delayedExecutor(timeout, TimeUnit.MILLISECONDS).execute(() => {
 				if !connectCompleted.get() && !promise.isCompleted then {
 					connectAttemptTimedOut.set(true)
-					promise.tryFailure(new TimeoutException(s"ClusterClient connect to $targetAddress timed out after ${timeout}ms"))
+					promise.tryFailure(new TimeoutException(s"SingleNodeClientProbe connect to $targetAddress timed out after ${timeout}ms"))
 					close()
 				}
 			})
@@ -124,7 +132,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 				connectCompleted.set(true)
 				if connectAttemptTimedOut.get() || isClosed then {
 					close()
-					promise.tryFailure(new TimeoutException(s"ClusterClient connect to $targetAddress aborted or timed out"))
+					promise.tryFailure(new TimeoutException(s"SingleNodeClientProbe connect to $targetAddress aborted or timed out"))
 				} else {
 					val localAddr = try asc.getLocalAddress catch { case _: Throwable => new InetSocketAddress("127.0.0.1", 0) }
 					val remoteAddr = try Maybe(asc.getRemoteAddress) catch { case _: Throwable => Maybe.empty }
@@ -155,7 +163,13 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 					receiver = recv
 
 					val handshake = ClientHandshake(config.supportedVersions)
-					trans.transmit(handshake, ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) { _ => () }(using clusterWireMessageSerializer)
+					trans.transmit(handshake, ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) {
+						case PipelinedTransmitter.Delivered => ()
+						case notDelivered: PipelinedTransmitter.NotDelivered =>
+							if promise.tryFailure(toTransmitFailure(s"Client handshake transmit to $targetAddress", notDelivered)) then {
+								close()
+							}
+					}(using clusterWireMessageSerializer)
 
 					recv.receive[HandshakeResponse](ProtocolVersion.OF_THIS_PROJECT, timeout, TimeUnit.MILLISECONDS) {
 						case HandshakeAck(_, remoteAgreedVersion, _) =>
@@ -198,6 +212,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 		promise.future
 	}
 
+	/** Drives iterative single-flight reception of inbound [[ClusterWireSchema.ClientRpcResponse]] frames in O(1) stack depth. */
 	private def startReceiving(): Unit = {
 		if receiveLoopPermits.getAndIncrement() == 0 then {
 			var keepLooping = true
@@ -214,6 +229,7 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 									startReceiving()
 
 								case fault: Receiver.Fault =>
+									stagedResources.closeQuietly()
 									failAllPending(new IOException(s"Client connection fault: $fault"))
 									close()
 							}
@@ -231,46 +247,70 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 		}
 	}
 
+	/** Allocates the next monotonically wrapped 16-bit request correlation identifier. */
 	private def nextCorrelationId(): CorrelationId = synchronized {
 		val next = lastCorrelationId.next
 		lastCorrelationId = next
 		next
 	}
 
+	/** Converts a [[PipelinedTransmitter.NotDelivered]] failure report into a thrown exception preserving timeouts. */
+	private def toTransmitFailure(operation: String, report: PipelinedTransmitter.NotDelivered): Throwable = {
+		Nio2ClusterBridgeCdm.extractNotDeliveredCause(report) match {
+			case te: TimeoutException => te
+			case cause => new IOException(s"$operation failed: $report", cause)
+		}
+	}
+
+	/** Submits a raw client RPC message over the active transmitter, failing the returned [[Future]] promptly if closed concurrently or if delivery fails. */
+	private def submitRpc(buildMessage: CorrelationId => ClientRpcRequest): Future[ClusterWireMessage] = {
+		val activeTransmitter = transmitter
+		val version = agreedVersion
+		if isClosed || (activeTransmitter eq null) || (version == ProtocolVersion.NOT_SPECIFIED) then {
+			Future.failed(new ClosedChannelException())
+		} else {
+			val corrId = nextCorrelationId()
+			val promise = Promise[ClusterWireMessage]()
+			pendingResponses.put(corrId.toShort, promise)
+			if isClosed then {
+				pendingResponses.remove(corrId.toShort, promise)
+				Future.failed(new ClosedChannelException())
+			} else {
+				val msg = buildMessage(corrId)
+				try {
+					activeTransmitter.nn.transmit(msg, version, config.writeTimeout, TimeUnit.MILLISECONDS) {
+						case PipelinedTransmitter.Delivered => ()
+						case notDelivered: PipelinedTransmitter.NotDelivered =>
+							pendingResponses.remove(corrId.toShort, promise)
+							promise.tryFailure(toTransmitFailure(s"Client RPC ${msg.getClass.getSimpleName} transmit", notDelivered))
+					}(using clusterWireMessageSerializer)
+				} catch {
+					case NonFatal(exc) =>
+						pendingResponses.remove(corrId.toShort, promise)
+						promise.tryFailure(exc)
+				}
+				promise.future
+			}
+		}
+	}
+
+	/** Sends a single [[ClusterWireSchema.SubmitClientCommand]] frame directly to [[targetAddress]] without routing or retry. */
 	def sendCommand(command: sdm.ClientCommand, attemptFlag: CommandAttemptFlag = FIRST_ATTEMPT): Future[sdm.ResponseToClient] = {
-		if !isConnected then Future.failed(new ClosedChannelException())
-		else {
-			val corrId = nextCorrelationId()
-			val promise = Promise[ClusterWireMessage]()
-			pendingResponses.put(corrId.toShort, promise)
-
-			val msg = SubmitClientCommand(corrId, command, attemptFlag)
-			transmitter.nn.transmit(msg, agreedVersion, config.writeTimeout, TimeUnit.MILLISECONDS) { _ => () }(using clusterWireMessageSerializer)
-
-			promise.future.map {
-				case SubmitClientCommandReply(_, response) => response
-				case other => throw new IllegalStateException(s"Unexpected response message: $other")
-			}(using scala.concurrent.ExecutionContext.parasitic)
-		}
+		submitRpc(corrId => SubmitClientCommand(corrId, command, attemptFlag)).map {
+			case SubmitClientCommandReply(_, response) => response
+			case other => throw new IllegalStateException(s"Unexpected response message: $other")
+		}(using scala.concurrent.ExecutionContext.parasitic)
 	}
 
+	/** Sends a single [[ClusterWireSchema.SubmitElectorateChange]] frame directly to [[targetAddress]] without routing or retry. */
 	def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[sdm.ParticipantId]): Future[ElectorateChangeResponse[sdm.ParticipantId]] = {
-		if !isConnected then Future.failed(new ClosedChannelException())
-		else {
-			val corrId = nextCorrelationId()
-			val promise = Promise[ClusterWireMessage]()
-			pendingResponses.put(corrId.toShort, promise)
-
-			val msg = SubmitElectorateChange(corrId, requestId, desiredParticipants)
-			transmitter.nn.transmit(msg, agreedVersion, config.writeTimeout, TimeUnit.MILLISECONDS) { _ => () }(using clusterWireMessageSerializer)
-
-			promise.future.map {
-				case SubmitElectorateChangeReply(_, response) => response
-				case other => throw new IllegalStateException(s"Unexpected response message: $other")
-			}(using scala.concurrent.ExecutionContext.parasitic)
-		}
+		submitRpc(corrId => SubmitElectorateChange(corrId, requestId, desiredParticipants)).map {
+			case SubmitElectorateChangeReply(_, response) => response
+			case other => throw new IllegalStateException(s"Unexpected response message: $other")
+		}(using scala.concurrent.ExecutionContext.parasitic)
 	}
 
+	/** Fails all currently registered in-flight RPC promises with `exc` and clears [[pendingResponses]]. */
 	private def failAllPending(exc: Throwable): Unit = {
 		val iterator = pendingResponses.values().iterator()
 		while iterator.hasNext do {
@@ -279,14 +319,14 @@ class ClusterClient[S <: Nio2ClusterBridgeCdm](val sdm: S)(
 		pendingResponses.clear()
 	}
 
-	/** Closes this client connection non-blockingly, failing all pending RPCs and offloading socket closure and self-owned [[AsynchronousChannelGroup]] shutdown onto [[BlockingIoExecutor.Default]]. */
+	/** Closes this probe connection non-blockingly, failing all pending RPCs and offloading socket closure and self-owned [[AsynchronousChannelGroup]] shutdown onto [[BlockingIoExecutor.Default]]. */
 	def close(): Unit = {
 		isClosed = true
-		failAllPending(new ClosedChannelException())
 		val ch = channel
 		channel = null
 		receiver = null
 		transmitter = null
+		failAllPending(new ClosedChannelException())
 		closeChannelAndOwnedGroupAsync(ch)
 	}
 }

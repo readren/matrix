@@ -11,6 +11,7 @@ import readren.sequencer.*
 
 import java.io.{Closeable, IOException}
 import java.nio.channels.{AsynchronousSocketChannel, ClosedChannelException}
+import java.util.HashMap
 import java.util.concurrent.{TimeUnit, TimeoutException}
 import scala.collection.immutable.ListSet
 import scala.collection.mutable
@@ -34,23 +35,23 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 	) extends sequencer.Captor[R] {
 		/** Tracks the [[PeerConnection.connectionGeneration]] on which this RPC actually entered [[PipelinedTransmitter.transmit]], \
 		 * so tie-breaking supersession fails only requests transmitted on the replaced socket and preserves queued slots. */
-		var transmittedOnGeneration: Int = 0
+		private[Nio2PeerConnectionCdm] var transmittedOnGeneration: Int = 0
 	}
 
 	/** FIFO slot in [[PeerConnection.outboundBacklog]] representing a pending outbound consensus RPC awaiting connection, async batch encoding, or head-of-line draining.
 	 * @param correlationId the [[CorrelationId]] assigned to the pending RPC.
 	 * @param records the raw consensus records to encode (empty for prepared non-batch RPCs).
 	 * @param requestedStrategy the normalized [[RecordBatchEncodingStrategy]] chosen for this batch.
-	 * @param snapshotOrNull non-null only for [[ClusterWireProtocol.InstallSnapshot]] requests so envelope sizing can measure [[SnapshotData]] without opening its payload stream.
-	 * @param buildMessage factory assembling the final [[ClusterWireProtocol.ConsensusRpcRequest]] from `correlationId` and its placed [[RecordBatch]]. */
-	private[nio2] final class OutboundSlot(
+	 * @param snapshotOrNull non-null only for [[ClusterWireSchema.InstallSnapshot]] requests so envelope sizing can measure [[SnapshotData]] without opening its payload stream.
+	 * @param buildMessage factory assembling the final [[ClusterWireSchema.ConsensusRpcRequest]] from `correlationId` and its placed [[RecordBatch]]. */
+	private final class OutboundSlot(
 		val correlationId: CorrelationId,
 		val records: IArray[Record],
 		val requestedStrategy: RecordBatchEncodingStrategy,
 		val snapshotOrNull: SnapshotData[ParticipantId] | Null,
 		val buildMessage: (CorrelationId, RecordBatch) => ConsensusRpcRequest
 	) {
-		/** Pre-built [[ClusterWireProtocol.ConsensusRpcRequest]] ready for immediate transmission when unstaged or non-batch, or `null` while awaiting batch encoding. */
+		/** Pre-built [[ClusterWireSchema.ConsensusRpcRequest]] ready for immediate transmission when unstaged or non-batch, or `null` while awaiting batch encoding. */
 		var preparedMessage: ConsensusRpcRequest | Null = null
 		/** Pre-encoded [[EncodedRecordBatch]] ready for inline-vs-stream placement once async record encoding finishes, or `null` until resolved. */
 		var encodedBatch: EncodedRecordBatch | Null = null
@@ -94,7 +95,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 		/** Latest active electorate peer set reported by [[onActiveElectorateChanged]] (excluding [[boundParticipantId]]), used to retain active members in [[memorizedProbableParticipants]] across transient socket faults. */
 		private var activeElectoratePeers: Set[ParticipantId] = Set.empty
 		/** Canonical [[sequencer]]-confined map of per-peer connection state keyed by remote [[ParticipantId]]. */
-		private val peerConnections: mutable.Map[ParticipantId, PeerConnection] = mutable.Map.empty
+		private val peerConnections: HashMap[ParticipantId, PeerConnection] = new HashMap()
 		/** Flat [[sequencer]]-confined mirror of [[peerConnections]] values so [[expireTimedOutRpcs]] scans active connections by index with zero iterator allocations on idle ticks. */
 		private val activePeerConnections: mutable.ArrayBuffer[PeerConnection] = mutable.ArrayBuffer.empty
 
@@ -130,20 +131,20 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 		/** Returns the single canonical [[PeerConnection]] for `peerId`, creating one and registering it in [[peerConnections]] and [[activePeerConnections]] if absent. */
 		def getOrCreate(peerId: ParticipantId): PeerConnection = {
 			assert(sequencer.isInSequence)
-			peerConnections.get(peerId) match {
-				case Some(existing) => existing
-				case None =>
-					val created = createPeerConnection(peerId)
-					peerConnections.put(peerId, created)
-					activePeerConnections.addOne(created)
-					created
+			val existing = peerConnections.get(peerId)
+			if existing != null then existing
+			else {
+				val created = createPeerConnection(peerId)
+				peerConnections.put(peerId, created)
+				activePeerConnections.addOne(created)
+				created
 			}
 		}
 
 		/** Removes `peerId` -> `expectedConn` from [[peerConnections]] and [[activePeerConnections]] when still mapped to that instance. */
 		def remove(peerId: ParticipantId, expectedConn: PeerConnection): Unit = {
 			assert(sequencer.isInSequence)
-			if peerConnections.get(peerId).contains(expectedConn) then {
+			if peerConnections.get(peerId) eq expectedConn then {
 				peerConnections.remove(peerId)
 				val idx = activePeerConnections.indexOf(expectedConn)
 				if idx >= 0 then {
@@ -157,42 +158,134 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 		/** Fails an in-progress outbound connect attempt if still unmatched and unattached, removing `conn` from routing tables before trapping pending promises so synchronous `Captor.trapSync` retries register a fresh tracked connection instead of being evicted or orphaned. */
 		def failOutboundConnectAttempt(peerId: ParticipantId, conn: PeerConnection, connectAttemptId: Int, cause: Throwable): Unit = {
 			assert(sequencer.isInSequence)
-			if !conn.isConnected && conn.activeConnectAttemptId == connectAttemptId then {
-				conn.isConnecting = false
+			if conn.tryClearFailedConnectAttempt(connectAttemptId) then {
 				remove(peerId, conn)
 				conn.failAllPending(cause)
 			}
 		}
 
-		/** Scans [[activePeerConnections]] on [[sequencer]] to fail outbound RPCs whose [[PendingRpc.deadlineTick]] has arrived at `now`.\
-		 * Performs zero allocations when no RPC has expired, removes expired entries synchronously before posting each [[PendingRpc.trapSync]] onto its own [[sequencer.run]] turn, and relies on [[ConsensusParticipantSdm.maxInFlightAppendsPerPeer]] (default `2`) keeping total in-flight RPCs small across typical clusters. */
+		/** Scans [[activePeerConnections]] on [[sequencer]] to fail outbound RPCs whose [[PendingRpc.deadlineTick]] has arrived at `now`. */
 		def expireTimedOutRpcs(now: Long): Unit = {
 			assert(sequencer.isInSequence)
 			// ConsensusParticipantSdm.maxInFlightAppendsPerPeer (default 2) keeps total in-flight RPCs small even at ~50 peers,
 			// so scanning activePeerConnections by index directly avoids secondary timeout-queue bookkeeping and allocations on hot RPC paths.
-			var expired: mutable.ArrayBuffer[(PeerConnection, PendingRpc[?])] | Null = null
 			var connIndex = 0
 			val connCount = activePeerConnections.length
 			while connIndex < connCount do {
-				val conn = activePeerConnections(connIndex)
-				conn.pendingRequests.foreachValue { pending =>
-					if (now - pending.deadlineTick) >= 0L then {
-						// Collect lazily outside the inner map scan so conn.pendingRequests is never mutated during iteration.
-						if expired eq null then expired = new mutable.ArrayBuffer[(PeerConnection, PendingRpc[?])]()
-						expired.nn.addOne((conn, pending))
-					}
-				}
+				activePeerConnections(connIndex).expireTimedOutPending(now)
 				connIndex += 1
+			}
+		}
+
+		/** Fails all pending RPCs across registered peers, collects open socket handles into `socketsToClose`, and clears peer routing state for shutdown. */
+		def detachAllForShutdown(socketsToClose: mutable.ArrayBuffer[Closeable]): Unit = {
+			val connectionsSnapshot = activePeerConnections.toArray
+			var index = 0
+			while index < connectionsSnapshot.length do {
+				connectionsSnapshot(index).detachAndFailAllPendingForShutdown().foreach(socketsToClose.addOne)
+				index += 1
+			}
+			peerConnections.clear()
+			activePeerConnections.clear()
+			activeElectoratePeers = Set.empty
+			memorizedProbableParticipants = ListSet.empty
+		}
+	}
+
+	/** Canonical, [[sequencer]]-confined per-peer connection state owning correlation-ID progression, pending RPC tracking, FIFO outbound batch staging, and socket generation lifecycle.
+	 * Simultaneous-connect tie-breaking swaps the underlying transport handles on this single instance rather than allocating separate connection objects.
+	 * @param peerId the remote participant's identifier.
+	 * @param transportRuntime runtime owning off-sequencer executors and async channel closure.
+	 * @param watchdog coarse watchdog monitoring steady-state transport read/write timeouts.
+	 * @param envelopeMeasurer sequencer-confined envelope byte-length measurer for inline-vs-stream batch placement.
+	 * @param encodedRecordCache sequencer-confined per-record encoding cache shared across peers.
+	 * @param isBridgeClosed predicate returning `true` once the owning bridge has begun shutting down.
+	 * @param currentParticipantInboundPort accessor returning the currently bound [[ParticipantInboundPort]] or `null` when unbound.
+	 * @param onChannelFault callback invoked on [[sequencer]] to remove this peer from routing and probable-participant memory on channel fault.
+	 * @param startOutboundConnect callback invoked on [[sequencer]] to initiate an outbound TCP connection attempt. */
+	private[nio2] final class PeerConnection(
+		val peerId: ParticipantId,
+		transportRuntime: TransportRuntime[ClusterWireMessage],
+		watchdog: ConnectionWatchdog,
+		envelopeMeasurer: EnvelopeMeasurer[thisPeerConnectionCdm.type],
+		encodedRecordCache: EncodedRecordCache,
+		isBridgeClosed: () => Boolean,
+		currentParticipantInboundPort: () => ParticipantInboundPort | Null,
+		onChannelFault: (ParticipantId, PeerConnection) => Unit,
+		startOutboundConnect: (ParticipantId, PeerConnection, Int) => Unit
+	) {
+		/** Currently attached transport generation, or `null` when disconnected or awaiting connection completion. */
+		private var activeTransport: PeerTransport | Null = null
+		/** `true` while an outbound connection attempt is in progress for this peer. */
+		private var isConnecting: Boolean = false
+		/** Monotonic identifier distinguishing outbound connect attempts so stale async connect completions/failures are ignored. */
+		private var activeConnectAttemptId: Int = 0
+		/** Incremented on every [[attach]] or [[closeSilently]] so delayed async callbacks from superseded sockets are ignored. */
+		private var connectionGeneration: Int = 0
+
+		/** Returns `true` when a [[PeerTransport]] is currently bound to this peer connection. */
+		inline def isConnected: Boolean = activeTransport != null
+
+		/** Records that an outbound TCP connect attempt is now in progress. */
+		def markConnectAttemptStarted(): Unit = isConnecting = true
+
+		/** Clears the outbound connect-attempt flag without altering pending requests or transport attachment. */
+		def markConnectAttemptStopped(): Unit = isConnecting = false
+
+		/** Clears the outbound connect-attempt flag after losing a simultaneous-connect tie-breaker and drains queued requests onto the surviving transport. */
+		def onOutboundConnectLostTieBreaker(): Unit = {
+			isConnecting = false
+			drainOutboundBacklog()
+		}
+
+		/** Clears [[isConnecting]] and returns `true` only when disconnected and still on `connectAttemptId`. */
+		def tryClearFailedConnectAttempt(connectAttemptId: Int): Boolean = {
+			if !isConnected && activeConnectAttemptId == connectAttemptId then {
+				isConnecting = false
+				true
+			} else {
+				false
+			}
+		}
+
+		/** In-flight outbound [[PendingRpc]] promises awaiting wire replies or coarse watchdog expiration, keyed by their circular 16-bit [[CorrelationId]]. */
+		private val pendingRequests: ShortSequenceRingMap[PendingRpc[?]] =
+			new ShortSequenceRingMap[PendingRpc[?]](initialNextKey = CorrelationId.Initial.next.toShort)
+		/** FIFO queue of outbound RPC slots waiting for connection establishment, async batch encoding, or head-of-line draining. */
+		private val outboundBacklog: mutable.ArrayDeque[OutboundSlot] = mutable.ArrayDeque.empty
+
+		/** Allocates the next circular 16-bit [[CorrelationId]], constructs and registers the corresponding [[PendingRpc]] in [[pendingRequests]], and fails any uncompleted earlier RPC evicted when the 32,768-entry sequence window is exhausted. */
+		def registerNextPending[R](deadlineTick: Long, timeoutDuration: MilliDuration): PendingRpc[R] = {
+			val corrId = CorrelationId(pendingRequests.nextKey)
+			val pendingRpc = new PendingRpc[R](corrId, deadlineTick, timeoutDuration)
+			pendingRequests.putNext(pendingRpc).foreach { stale =>
+				// Replacing stale in pendingRequests disarms its coarse timeout checked by expireTimedOutPending.
+				stale.asInstanceOf[sequencer.Captor[Any]].trapSync(
+					new TimeoutException(s"CorrelationId ${stale.correlationId} lapsed upon circular sequence window exhaustion")
+				)
+			}
+			pendingRpc
+		}
+
+		/** Fails any in-flight [[PendingRpc]] whose [[PendingRpc.deadlineTick]] has arrived at `now`.\
+		 * Performs zero allocations when no RPC has expired, removes expired entries synchronously before posting each [[PendingRpc.trapSync]] onto its own [[sequencer.run]] turn, and relies on [[ConsensusParticipantSdm.maxInFlightAppendsPerPeer]] (default `2`) keeping per-peer in-flight RPCs small. */
+		def expireTimedOutPending(now: Long): Unit = {
+			var expired: mutable.ArrayBuffer[PendingRpc[?]] | Null = null
+			pendingRequests.foreachValue { pending =>
+				if (now - pending.deadlineTick) >= 0L then {
+					// Collect lazily outside the inner map scan so pendingRequests is never mutated during iteration.
+					if expired eq null then expired = new mutable.ArrayBuffer[PendingRpc[?]]()
+					expired.nn.addOne(pending)
+				}
 			}
 			if expired ne null then {
 				val toExpire = expired.nn
 				var index = 0
 				while index < toExpire.length do {
-					val (conn, pending) = toExpire(index)
-					// Remove synchronously on the tick turn so PeerConnection.drainOutboundBacklog skips timed-out slots immediately,
-					// subsequent ticks cannot double-expire this RPC, and late replies in PeerConnection.startReceiving cannot race with the timeout.
-					conn.pendingRequests.remove(pending.correlationId.toShort)
-					val peerId = conn.peerId
+					val pending = toExpire(index)
+					// Remove synchronously on the tick turn so drainOutboundBacklog skips timed-out slots immediately,
+					// subsequent ticks cannot double-expire this RPC, and late replies in startReceiving cannot race with the timeout.
+					pendingRequests.remove(pending.correlationId.toShort)
 					val corrId = pending.correlationId
 					val timeoutMillis = pending.timeoutMillis
 					// Captor.trapSync invokes subscribers synchronously (DoerCorePart.scala), whereas StandardSchedulingDp's fixed-delay wrapper
@@ -209,75 +302,8 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 			}
 		}
 
-		/** Fails all pending RPCs across registered peers, collects open socket handles into `socketsToClose`, and clears peer routing state for shutdown. */
-		def detachAllForShutdown(socketsToClose: mutable.ArrayBuffer[Closeable]): Unit = {
-			for conn <- peerConnections.values.toArray do {
-				conn.detachAndFailAllPendingForShutdown().foreach(socketsToClose.addOne)
-			}
-			peerConnections.clear()
-			activePeerConnections.clear()
-			activeElectoratePeers = Set.empty
-			memorizedProbableParticipants = ListSet.empty
-		}
-	}
-
-	/** Canonical, [[sequencer]]-confined per-peer connection state owning correlation-ID progression, pending RPC tracking, FIFO outbound batch staging, and socket generation lifecycle.
-	 * Simultaneous-connect tie-breaking swaps the underlying transport handles on this single instance rather than allocating separate connection objects.
-	 * @param peerId the remote participant's identifier.
-	 * @param origin whether this connection was initially created as outbound-initiated or inbound-accepted.
-	 * @param transportRuntime runtime owning off-sequencer executors and async channel closure.
-	 * @param watchdog coarse watchdog monitoring steady-state transport read/write timeouts.
-	 * @param envelopeMeasurer sequencer-confined envelope byte-length measurer for inline-vs-stream batch placement.
-	 * @param encodedRecordCache sequencer-confined per-record encoding cache shared across peers.
-	 * @param isBridgeClosed predicate returning `true` once the owning bridge has begun shutting down.
-	 * @param currentParticipantInboundPort accessor returning the currently bound [[ParticipantInboundPort]] or `null` when unbound.
-	 * @param onChannelFault callback invoked on [[sequencer]] to remove this peer from routing and probable-participant memory on channel fault.
-	 * @param startOutboundConnect callback invoked on [[sequencer]] to initiate an outbound TCP connection attempt. */
-	private[nio2] final class PeerConnection(
-		val peerId: ParticipantId,
-		var origin: ChannelOrigin,
-		transportRuntime: TransportRuntime[ClusterWireMessage],
-		watchdog: ConnectionWatchdog,
-		envelopeMeasurer: EnvelopeMeasurer[thisPeerConnectionCdm.type],
-		encodedRecordCache: EncodedRecordCache,
-		isBridgeClosed: () => Boolean,
-		currentParticipantInboundPort: () => ParticipantInboundPort | Null,
-		onChannelFault: (ParticipantId, PeerConnection) => Unit,
-		startOutboundConnect: (ParticipantId, PeerConnection, Int) => Unit
-	) {
-		/** Currently attached transport generation, or `null` when disconnected or awaiting connection completion. */
-		private var activeTransport: PeerTransport | Null = null
-		/** `true` while an outbound connection attempt is in progress for this peer. */
-		var isConnecting: Boolean = false
-		/** Monotonic identifier distinguishing outbound connect attempts so stale async connect completions/failures are ignored. */
-		var activeConnectAttemptId: Int = 0
-		/** Incremented on every [[attach]] or [[closeSilently]] so delayed async callbacks from superseded sockets are ignored. */
-		var connectionGeneration: Int = 0
-
-		/** Returns `true` when an [[PeerTransport]] is currently bound to this peer connection. */
-		inline def isConnected: Boolean = activeTransport != null
-
-		/** In-flight outbound [[PendingRpc]] promises awaiting wire replies or coarse watchdog expiration, keyed by their circular 16-bit [[CorrelationId]]. */
-		val pendingRequests: ShortSequenceRingMap[PendingRpc[?]] =
-			new ShortSequenceRingMap[PendingRpc[?]](initialNextKey = CorrelationId.Initial.next.toShort)
-		/** FIFO queue of outbound RPC slots waiting for connection establishment, async batch encoding, or head-of-line draining. */
-		val outboundBacklog: mutable.ArrayDeque[OutboundSlot] = mutable.ArrayDeque.empty
-
-		/** Allocates the next circular 16-bit [[CorrelationId]], constructs and registers the corresponding [[PendingRpc]] in [[pendingRequests]], and fails any uncompleted earlier RPC evicted when the 32,768-entry sequence window is exhausted. */
-		def registerNextPending[R](deadlineTick: Long, timeoutDuration: MilliDuration): PendingRpc[R] = {
-			val corrId = CorrelationId(pendingRequests.nextKey)
-			val pendingRpc = new PendingRpc[R](corrId, deadlineTick, timeoutDuration)
-			pendingRequests.putNext(pendingRpc).foreach { stale =>
-				// Replacing stale in pendingRequests disarms its coarse timeout checked by expireTimedOutRpcs.
-				stale.asInstanceOf[sequencer.Captor[Any]].trapSync(
-					new TimeoutException(s"CorrelationId ${stale.correlationId} lapsed upon circular sequence window exhaustion")
-				)
-			}
-			pendingRpc
-		}
-
 		/** Removes `corrId` from [[pendingRequests]] (disarming its coarse watchdog timeout) and traps its promise with `exc`. */
-		def failPendingRequest(corrId: CorrelationId, exc: Throwable): Unit = {
+		private def failPendingRequest(corrId: CorrelationId, exc: Throwable): Unit = {
 			pendingRequests.remove(corrId.toShort).foreach { pending =>
 				pending.asInstanceOf[sequencer.Captor[Any]].trapSync(exc)
 			}
@@ -334,7 +360,6 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 					}
 				}
 			}
-			origin = newOrigin
 			connectionGeneration += 1
 			val transport = new PeerTransport(
 				generation = connectionGeneration,
@@ -676,7 +701,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 		 *  - Transmits pre-built control messages (non-batch or [[RecordBatchEncodingStrategy.Unstaged]] batches queued behind earlier slots).\
 		 *  - Re-encodes pre-staged batches whose [[EncodedRecordBatch.governingVersion]] no longer matches a newer transport's [[PeerTransport.agreedVersion]], or places and transmits matching batches.\
 		 *  - Synchronously encodes [[RecordBatchEncodingStrategy.StagedOnSequencer]] slots once connected, or initiates [[startAsyncEncoding]] and pauses draining at the first head slot still awaiting asynchronous encoding so later fast RPCs cannot overtake it. */
-		def drainOutboundBacklog(): Unit = {
+		private def drainOutboundBacklog(): Unit = {
 			var waitingForAsyncHead = false
 			// Re-check `activeTransport != null` on every iteration because `failPendingRequest` (`Captor.trapSync`) or `transmitRequestNow` may synchronously trigger callbacks that detach or close the transport.
 			while outboundBacklog.nonEmpty && !waitingForAsyncHead && activeTransport != null do {
@@ -1035,7 +1060,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 		}
 
 		/** Detaches the active transport, removes it from watchdog tracking, offloads socket closure onto [[TransportRuntime.blockingIoExecutor]], and advances [[connectionGeneration]] without touching pending requests. */
-		def closeSilently(): Unit = {
+		private def closeSilently(): Unit = {
 			val oldTransport = activeTransport
 			activeTransport = null
 			isConnecting = false

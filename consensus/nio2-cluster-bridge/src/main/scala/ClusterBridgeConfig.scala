@@ -39,7 +39,6 @@ enum RecordBatchEncodingStrategy {
  * (`HowAreYou`, `RequestBallot`, `AppendRecords`, `PermitQuiescence`); enforced via [[watchdogTickInterval]] and must be positive.
  * @param snapshotRpcTimeout maximum duration to await completion of streaming state machine snapshot installations \
  * (`InstallSnapshot`); enforced via [[watchdogTickInterval]] and must be positive.
- * @param clientRpcTimeout maximum duration to await completion of client command and electorate mutations.
  * @param receiverTimeout maximum duration to await inbound network frames before timing out.
  * @param writeTimeout maximum duration to await completion of stalled outbound socket write operations under the coarse watchdog before failing the connection.
  * @param watchdogTickInterval coarse periodic watchdog tick period used by [[readren.sequencer.SchedulingExtension]] to advance [[readren.nexus.cluster.channel.CoarseClock]] and enforce outbound peer RPC timeouts ([[fastRpcTimeout]], [[snapshotRpcTimeout]]) alongside stalled handshakes, reads, and writes using a `ceil(timeoutMs / tickMs) + 1` tick threshold without per-operation kernel or sequencer timers.
@@ -49,8 +48,8 @@ enum RecordBatchEncodingStrategy {
  * @param unreachableFollowersRetryDelay backoff delay before retrying replication to unreachable cluster peers.
  * @param retirementDriveRetryDelay backoff delay between subsequent retirement drive attempts.
  * @param replicationLoopRetryDelay delay before retrying failed replication loops on active leaders.
- * @param recordBatchEncodingSelector function selecting the [[RecordBatchEncodingStrategy]] for outbound [[ClusterWireProtocol.AppendRecords]] and [[ClusterWireProtocol.InstallSnapshot]] batches; empty batches are always normalized to [[RecordBatchEncodingStrategy.Unstaged]].
- * @param stagedBatchInlineThreshold threshold determining whether the batch field of a staged [[ClusterWireProtocol.AppendRecords]] or [[ClusterWireProtocol.InstallSnapshot]] message is wired inline (within the control package) or out-of-line (in the trailing stream) when encoded using [[RecordBatchEncodingStrategy.StagedOnSequencer]] or [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] (batches using [[RecordBatchEncodingStrategy.Unstaged]] are always wired inline). Measured in circular buffers needed in the transmitter ring to hold the entire control package (the whole message except any streamed snapshot byte source of `InstallSnapshot`). A staged batch is wired inline if that control package fits within this many transmitter ring buffers and also within both the local transmitter ring and the remote receiver ring. Values exceeding [[maxRingLengthForTransmission]] are clamped to [[maxRingLengthForTransmission]]. Default is twice the default [[minRingLengthOnIdle]].
+ * @param recordBatchEncodingSelector function selecting the [[RecordBatchEncodingStrategy]] for outbound [[ClusterWireSchema.AppendRecords]] and [[ClusterWireSchema.InstallSnapshot]] batches; empty batches are always normalized to [[RecordBatchEncodingStrategy.Unstaged]].
+ * @param stagedBatchInlineThreshold threshold determining whether the batch field of a staged [[ClusterWireSchema.AppendRecords]] or [[ClusterWireSchema.InstallSnapshot]] message is wired inline (within the control package) or out-of-line (in the trailing stream) when encoded using [[RecordBatchEncodingStrategy.StagedOnSequencer]] or [[RecordBatchEncodingStrategy.StagedOnCodecExecutor]] (batches using [[RecordBatchEncodingStrategy.Unstaged]] are always wired inline). Measured in circular buffers needed in the transmitter ring to hold the entire control package (the whole message except any streamed snapshot byte source of `InstallSnapshot`). A staged batch is wired inline if that control package fits within this many transmitter ring buffers and also within both the local transmitter ring and the remote receiver ring. Values exceeding [[maxRingLengthForTransmission]] are clamped to [[maxRingLengthForTransmission]]. Default is twice the default [[minRingLengthOnIdle]].
  * @param batchCodecParallelism number of worker threads in the bridge's off-sequencer record-batch codec executor.
  * @param inboundStagingAllocator [[ByteSink.Allocator]] provisioned to [[Receiver]] instances for staging inbound out-of-line byte streams.
  * @param encodedRecordCacheMaxBytes maximum aggregate skeleton bytes retained in the per-record encoding cache (`0L` disables per-record caching).
@@ -67,7 +66,6 @@ final case class ClusterBridgeConfig(
 	connectTimeout: MilliDuration = 5000L,
 	fastRpcTimeout: MilliDuration = 2000L,
 	snapshotRpcTimeout: MilliDuration = 30000L,
-	clientRpcTimeout: MilliDuration = 5000L,
 	receiverTimeout: MilliDuration = 60000L,
 	writeTimeout: MilliDuration = 5000L,
 	watchdogTickInterval: MilliDuration = 250L,
@@ -100,17 +98,15 @@ final case class ClusterBridgeConfig(
 	require(channelGroupThreadCount >= 1, s"channelGroupThreadCount must be at least 1, got $channelGroupThreadCount")
 	require(maxInFlightClientRequestsPerConnection >= 1, s"maxInFlightClientRequestsPerConnection must be at least 1, got $maxInFlightClientRequestsPerConnection")
 
-	/** Maximum control package payload bytes that the local [[PipelinedTransmitter]] can serialize into its circular buffer ring. */
-	val localTransmitterControlCapacity: Int = maxRingLengthForTransmission * sizeOfBuffersInRing
-
 	/** Maximum single-frame control package payload bytes guaranteed to fit in the local [[Receiver]]'s circular buffer ring, delegated to [[Receiver.maxSingleFramePackagePayloadBytes]]. */
 	val localReceiverControlCapacity: Int = Receiver.maxSingleFramePackagePayloadBytes(maxRingLengthForReception, sizeOfBuffersInRing)
 
-	/** Effective number of transmitter circular buffers permitted for a single inline control package (`min(stagedBatchInlineThreshold, maxRingLengthForTransmission)`). */
-	val effectiveStagedBatchInlineThreshold: RingLength = RingLength.min(stagedBatchInlineThreshold, maxRingLengthForTransmission)
-
-	/** Local transmitter control-package byte ceiling imposed by [[effectiveStagedBatchInlineThreshold]]. */
-	val localInlineTransmitterControlCapacity: Int = effectiveStagedBatchInlineThreshold * sizeOfBuffersInRing
+	/** Local transmitter control-package byte ceiling imposed by the minimum of [[stagedBatchInlineThreshold]] and [[maxRingLengthForTransmission]]. */
+	private val localInlineTransmitterControlCapacity: Int = {
+		// Effective number of transmitter circular buffers permitted for a single inline control package (`min(stagedBatchInlineThreshold, maxRingLengthForTransmission)`).
+		val effectiveStagedBatchInlineThreshold: RingLength = RingLength.min(stagedBatchInlineThreshold, maxRingLengthForTransmission)
+		effectiveStagedBatchInlineThreshold * sizeOfBuffersInRing
+	}
 
 	/** Computes the maximum byte size of a pre-encoded batch that may be inlined into a control package sent to a peer advertising `remoteMaxInboundControlPackageBytes`, subtracting `envelopeBytes` for the enclosing message's non-batch fields and framing slack.
 	 * @param remoteMaxInboundControlPackageBytes the receiver control package byte capacity advertised by the remote peer during handshake.

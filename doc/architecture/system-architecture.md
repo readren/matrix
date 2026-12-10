@@ -3,7 +3,7 @@ type: "Concept"
 title: "Multi-Raft System Architecture"
 description: "Architectural design, scalability analysis, and trade-offs of the distributed Multi-Raft application framework with co-located persistence and control/data plane separation."
 tags: [ "user-guide", "consensus", "nexus" ]
-timestamp: "2026-10-29T20:20:00Z"
+timestamp: "2026-12-07T21:25:00Z"
 ---
 
 # Multi-Raft System Architecture
@@ -179,7 +179,6 @@ The framework ties together distinct foundation modules to achieve deterministic
 
 - **Single-Threaded Execution (`sequencer/core`):** Every consensus participant and shard state machine executes strictly within a dedicated single-threaded sequencer ([`Doer`](sequencer-core.md)) using causal promises for ordered mutations
   ([CausalFence and the Decoupled Mutation Contract](adr-causal-fence-state-synchronization.md)). This eliminates thread synchronization, locks, and actor re-entrancy bugs on the hot path.
-- **Actor Runtime (`nexus/core`):** Shard coordinators and service delegates are managed as lightweight actants structured via the [Component Definition Module Pattern](adr-component-definition-module-pattern.md) with explicit supervision
-  and lifecycle hooks.
+- **Actor Runtime (`nexus/core`):** Shard coordinators and service delegates are managed as lightweight actants structured via the [Service and Component Definition Module (SDM/CDM) Patterns](adr-component-definition-module-pattern.md) with explicit supervision and lifecycle hooks.
 - **Cluster Transport (`nexus/cluster`):** Inter-node communication, channel serialization, and asynchronous connection lifecycles are handled through non-blocking NIO channels without polling.
 - **Consensus Engine (`consensus`):** Individual shard replicas and the global control group execute the reactive protocol defined in the [Lazy Raft Consensus Protocol Specification](lazy-multi-raft-consensus.md).

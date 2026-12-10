@@ -66,6 +66,11 @@ class VirtualClock(val ticksPerMilli: Int, env: ConsensusEnvironment) {
 		token
 	}
 
+	/** Removes all pending wake-up timers registered by `nodeId`. */
+	private[env] def cancelWakeUpsFor(nodeId: NodeId): Unit = {
+		pendingWakeUpsMap.filterInPlace((_, w) => w.nodeId != nodeId)
+	}
+
 	/** Returns all active wake-up timers across the cluster, ordered by `scheduledTime`. */
 	def pendingWakeUps: Seq[PendingWakeUp] = pendingWakeUpsMap.values.toSeq.sortBy(_.scheduledTime)
 

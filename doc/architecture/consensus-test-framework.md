@@ -3,7 +3,7 @@ type: "Concept"
 title: "Consensus Simulation & Test Framework"
 description: "Architecture, three-tier boundary, modular subsystems, two-tier discrete step dispatching, adversarial channel selection, decoupled virtual clocks, and deterministic replay journal of the consensus test framework."
 tags: [ "user-guide", "consensus", "testing" ]
-timestamp: "2026-10-31T20:00:00Z"
+timestamp: "2026-12-05T19:30:00Z"
 ---
 
 # Consensus Simulation & Test Framework
@@ -62,6 +62,7 @@ The simulation infrastructure is decomposed into dedicated, single-responsibilit
 - **`AdversarialPacketPicker`**: Implements the adversarial channel selection strategy, combining continuous log-uniform node affinity drift across shifted exponential epochs with semantic RPC head-packet weighting to maximize race
   condition coverage while strictly preserving point-to-point FIFO delivery.
 - **`ConsensusEnvironment`**: Serves as the composition facade coordinating all subsystems (`network`, `clock`, `storage`, `nodes`, `controlPlane`, `journal`, `oracle`) while exposing top-level convenience delegates for test suites.
+- **`ConsensusEnvironmentClients`**: Provides Tier 2 deterministic simulation adapters (`EnvClusterCommandClientSdm` and `EnvClusterAdminClientSdm`) that wire the production cluster-aware client SDMs (`ClusterCommandClientSdm` and `ClusterAdminClientSdm`) onto `StepDoer` and virtual-step wake-up timers (`StepWakeUpScheduler`) over `ConsensusEnvironment`'s client command and electorate-change gateways, tracking concurrent and retried attempts independently while upholding `requestId` preservation across retries.
 
 ## 4. Two-Tier Discrete Step Dispatcher (Hierarchical Process Stepper)
 

@@ -6,7 +6,7 @@ status: "TODO"
 progress_percentage: 0
 target_modules: ["nexus/core", "consensus"]
 prerequisites: ["single-group-consensus-engine"]
-timestamp: "2026-10-31T15:45:00Z"
+timestamp: "2026-12-07T21:25:00Z"
 ---
 
 # Milestone C: Actor Runtime Supervised Hosting (`consensus` &harr; `nexus/core`)
@@ -67,6 +67,6 @@ timestamp: "2026-10-31T15:45:00Z"
 ## 6. References
 
 - [Multi-Raft System Architecture: Runtime Integration](../../architecture/system-architecture.md#6-runtime-integration--component-relationships)
-- [Component Definition Module Pattern](../../architecture/adr-component-definition-module-pattern.md)
+- [Service and Component Definition Module (SDM/CDM) Patterns](../../architecture/adr-component-definition-module-pattern.md)
 - [ActantCore Source Code](file:///C:/Projects/tools/matrix/nexus/core/src/main/scala/core/ActantCore.scala)
 - [Nexus Source Code](file:///C:/Projects/tools/matrix/nexus/core/src/main/scala/core/Nexus.scala)
