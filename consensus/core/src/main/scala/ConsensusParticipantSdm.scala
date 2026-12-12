@@ -7,13 +7,10 @@ import readren.common.Trace.Context
 import readren.sequencer.*
 
 import java.util
-import java.util.Comparator
 import scala.collection.immutable.ListSet
 import scala.collection.mutable
-import scala.collection.mutable.ArrayBuffer
 import scala.math.Ordering.Implicits.infixOrderingOps
 import scala.reflect.ClassTag
-import scala.runtime.IntRef
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
@@ -403,10 +400,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[ParticipantId]): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
 				Trace.init(() => s"$boundParticipantId: requestElectorateChange-$requestId") {
 					checkWithin()
-					currentRole.requestElectorateChange(requestId, desiredParticipants).recover {
-						case _: GracefullyReleased => Maybe(ElectorateChangeResponse.Stopped())
-						case _ => Maybe.empty
-					}
+					handleElectorateChangeRequest(requestId, desiredParticipants)
 				}
 			}
 
@@ -415,6 +409,37 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					checkWithin()
 					currentRole.onQuiescencePermitted(grantorId, indexOfGrantedSec)
 				}
+		}
+
+		/** Dispatches an administrative electorate-change request to the active role and recovers [[GracefullyReleased]] according to the role settled after workspace release.\
+		 * Exists because [[StatefulRole.handleExit]] releases `primaryStateFence` with [[GracefullyReleased]] whenever exiting into any non-[[StatefulRole]]—including [[Retiring]] as well as [[Quiesced]]. Unconditionally mapping [[GracefullyReleased]] to `Stopped` would drop [[Retiring.probableNewElectorateMembers]] routing hints during concurrent exclusions and break re-inclusion into [[Starting]].
+		 * @param requestId unique administrative identifier of the electorate reconfiguration request.
+		 * @param desiredParticipants complete desired participant set for the target electorate.
+		 * @return a [[sequencer.Capture]] completing with the role-accurate [[ElectorateChangeResponse]]. */
+		private def handleElectorateChangeRequest(
+			requestId: ElectorateChangeRequestId,
+			desiredParticipants: Set[ParticipantId]
+		)(using Trace.Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
+			val dispatchedRole = currentRole
+			val recoverRoleTransition: Throwable => Maybe[sequencer.Capture[ElectorateChangeResponse[ParticipantId]]] = {
+				case _: GracefullyReleased =>
+					// become() sets currentRole before StatefulRole.handleExit() enqueues withWorkspaceReleased(), so currentRole already reflects the post-exit role when GracefullyReleased arrives.
+					currentRole match {
+						case retiring: Retiring =>
+							// Return Excluded with successor electorate hints rather than Stopped so clients learn the live cluster and never confuse a retiring node with a quiesced one.
+							Maybe(sequencer.Keeper(ElectorateChangeResponse.Excluded(retiring.probableNewElectorateMembers)))
+						case _: Quiesced =>
+							Maybe(sequencer.Keeper(ElectorateChangeResponse.Stopped()))
+						case nextRole if nextRole ne dispatchedRole =>
+							// Handle concurrent re-inclusion (StatefulRole -> Retiring -> Starting/fresh StatefulRole) while the old fence's release was queued behind persistence.
+							Maybe(handleElectorateChangeRequest(requestId, desiredParticipants))
+						case _ =>
+							// Defensive guard against infinite recursion if GracefullyReleased ever arose without replacing dispatchedRole.
+							Maybe.empty
+					}
+				case _ => Maybe.empty
+			}
+			dispatchedRole.requestElectorateChange(requestId, desiredParticipants).recoverWith(recoverRoleTransition)
 		}
 
 		{ // Constructor
@@ -545,7 +570,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @param maybePrimaryState the current causally anchored [[PrimaryState]], which must be defined for [[StatefulRole]]s and empty for stateless roles. */
 			def syncLocalStateInfo(maybePrimaryState: Maybe[PrimaryState])(using Trace.Context): StateInfo
 
-			/** Convenience method for stateless callers or fallback paths where no [[PrimaryState]] is held. */
+			/** Convenience method for stateful callers. */
 			inline final def syncStatefulStateInfo(primaryState: PrimaryState)(using Trace.Context): StateInfo = syncLocalStateInfo(Maybe(primaryState))
 
 			/** Convenience method for stateless callers or fallback paths where no [[PrimaryState]] is held. */
@@ -567,6 +592,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			/** @return `true` if this [[Role]] is a ghost [[Leader]] */
 			def isGhost: Boolean = false
 
+			/** @return `true` if this [[Role]] is a vanishing ghost [[Leader]] (excluded under an empty target electorate). */
+			def isVanishingGhostLeader: Boolean = false
+
 			final def onQuiescencePermitted(grantorId: ParticipantId, indexOfGrantedSec: RecordIndex)(using Trace.Context): Unit = {
 				if indexOfGrantedSec > indexOfSecUpToWhichIHavePermissionToQuiesce then {
 					quiescenceGrantor = Maybe(grantorId)
@@ -581,11 +609,6 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		/** Partial implementation of the [[Role]]s that accesses the [[PrimaryState]] of the bound participant.
 		 * @param primaryStateFence the [[CausalFence]] that must be used to ensure causal ordering of the state updates. It must be propagated to subsequent [[StatefulRole]] instances. */
 		private abstract class StatefulRole(val primaryStateFence: CausalFence[PrimaryState, sequencer.type]) extends Role { thisStatefulRole =>
-
-			private type TermRef = IntRef
-			/** The default argument for the [[updateTermIfLessThan]] method's second parameter.\
-			 * It is private and defined in the same class as the [[primaryStateFence]] to ensure that the contained [[Term]] variable reflects the expected value provided it is read within the synchronous part of a synchronously subscribed consumer to the [[sequencer.Capture]] returned by [[updateTermIfLessThan]]. See the game-changing-invariant in [[Doer.CausalFence]]. */
-			protected final val defaultPreviousTermRef: TermRef = new TermRef(0)
 
 			override def handleExit()(using Trace.Context): Unit = {
 				if !currentRole.isInstanceOf[StatefulRole] then {
@@ -697,10 +720,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 
 			override def onRequestBallot(inquirerId: ParticipantId, inquirerInfo: StateInfo)(using Trace.Context): sequencer.Capture[Ballot] = {
-				val term0Ref = new TermRef(0)
 				for {
 					// if the term is stale, update it persistently before interacting with other participants so that they see this participant with its updated and persisted state.
-					primaryState1 <- updateTermIfLessThan(inquirerInfo.currentTerm, term0Ref) // Note that this may change the role.
+					primaryState1 <- updateTermIfLessThan(inquirerInfo.currentTerm) // Note that this may change the role.
 					myBallot <- {
 						if currentRole ne thisStatefulRole then currentRole.onRequestBallot(inquirerId, inquirerInfo)
 						else {
@@ -708,7 +730,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							if absorbHigherCommitIndex(primaryState1, inquirerInfo) then currentStateInfo = syncStatefulStateInfo(primaryState1)
 							val electorate1 = deriveElectorateFrom(primaryState1)
 							if !electorate1.isBoundIncluded then {
-								retireDueToExclusion(primaryState1, electorate1)
+								if !thisStatefulRole.isGhost then retireDueToExclusion(primaryState1, electorate1)
 								if currentRole ne thisStatefulRole then currentRole.onRequestBallot(inquirerId, inquirerInfo)
 								else yieldsBlankBallot(primaryState1.currentTerm)
 							} else if inquirerInfo.currentTerm < primaryState1.currentTerm then {
@@ -792,9 +814,14 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				val handler = new primaryStateFence.Updater[PrimaryState] with FusionReport with sequencer.MonoTransformer[PrimaryState, sequencer.Capture[AppendResult]] {
 					override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
 						val currentTerm = primaryState0.currentTerm
-						// If the appending is not allowed (either the inquirer term is stale, the current role isn't stateful, or this participant is and will continue leading); then do not mutate the primary state.
-						if inquirerTerm < currentTerm || (currentRole ne thisStatefulRole) || (currentRole.rank == ER_LEADING && inquirerTerm == currentTerm) then Maybe.empty
-						// Else (if inquirerTerm >= currentTerm && currentRole.isInstanceOf[StatefulRole] && (currentRole.rank != ER_LEADING || inquirerTerm > currentTerm)), do the appending.
+						// This participant proceeds to evaluate `PrimaryState` for mutation and update `FusionReport` only when `currentRole eq thisStatefulRole` (so the operational role has not changed before crossing `primaryStateFence`) and one of the following conditions holds:
+						// 1. `inquirerTerm > currentTerm`: the inquirer holds a strictly higher term, so this participant must adopt `inquirerTerm`, step down if it is currently leading (`ER_LEADING`), and evaluate the incoming records against the local log.
+						// 2. `inquirerTerm == currentTerm && currentRole.rank != ER_LEADING`: the inquirer belongs to the current term and this participant is not leading, so this participant can safely fuse the incoming records into its local log and follow the inquirer.
+						// 3. `inquirerTerm < currentTerm && currentRole.rank != ER_LEADING && leaderCommit > commitIndex && prevRecordIndex + batch.length <= leaderCommit`: the inquirer's term is stale, this participant is not leading, `leaderCommit` exceeds the local `commitIndex`, and every record in `batch` is already committed in that stale term, so this participant can append those missing committed records and subsequently advance `commitIndex` in `handleAppendOutcome` (for example, to learn of its exclusion from a lower-term ghost leader after raising `currentTerm` during an aborted election). This complements the non-standard `commitIndex` absorption mechanism (in `absorbHigherCommitIndex` and the non-fused path of `handleAppendOutcome`), which advances `commitIndex` without mutating the log only when the local log already holds matching records up to `leaderCommit`. Every record in `batch` must be committed (`prevRecordIndex + batch.length <= leaderCommit`, with no trailing uncommitted records) because committed records cannot conflict with higher-term history under Raft's Leader Completeness invariant, whereas trailing uncommitted records from a stale term could conflict with and truncate higher-term uncommitted entries during log fusion.
+						if (currentRole ne thisStatefulRole)
+							|| (currentRole.rank == ER_LEADING && inquirerTerm <= currentTerm)
+							|| (inquirerTerm < currentTerm && (leaderCommit <= commitIndex || prevRecordIndex + batch.length > leaderCommit))
+						then Maybe.empty
 						else primaryState0.tryFusingRecords(inquirerTerm, prevRecordIndex, prevRecordTerm, batch, commitIndex, this)
 					}
 
@@ -830,8 +857,14 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
 						val currentTerm = primaryState0.currentTerm
 						val currentRole = thisConsensusParticipant.currentRole
-						// If the appending is not allowed (either the inquirer term is stale, the role changed, or this participant is and will continue leading); then do not mutate the primary state.
-						if inquirerTerm < currentTerm || (currentRole ne thisStatefulRole) || (currentRole.rank == ER_LEADING && inquirerTerm == currentTerm) then Maybe.empty
+						// This participant proceeds to evaluate `PrimaryState` for mutation and update `FusionReport` only when `currentRole eq thisStatefulRole` (so the operational role has not changed before crossing `primaryStateFence`) and one of the following conditions holds:
+						// 1. `inquirerTerm > currentTerm`: the inquirer holds a strictly higher term, so this participant must adopt `inquirerTerm`, step down if it is currently leading (`ER_LEADING`), and evaluate the incoming snapshot and `batch` against the local log.
+						// 2. `inquirerTerm == currentTerm && currentRole.rank != ER_LEADING`: the inquirer belongs to the current term and this participant is not leading, so this participant can safely evaluate and install the incoming snapshot (or fuse `batch` if the local log already covers `snapshot`) and follow the inquirer.
+						// 3. `inquirerTerm < currentTerm && currentRole.rank != ER_LEADING && leaderCommit > commitIndex && snapshot.lastIncludedRecordIndex + batch.length <= leaderCommit`: the inquirer's term is stale, this participant is not leading, `leaderCommit` exceeds the local `commitIndex`, and both `snapshot` and every trailing record in `batch` are already committed in that stale term, so this participant can ingest that missing committed state and subsequently advance `commitIndex` in `handleAppendOutcome` (for example, to learn of its exclusion from a lower-term ghost leader after raising `currentTerm` during an aborted election). This complements the non-standard `commitIndex` absorption mechanism (in `absorbHigherCommitIndex` and the non-fused path of `handleAppendOutcome`), which advances `commitIndex` without mutating the log only when the local log already holds matching records up to `leaderCommit`. Requiring both `snapshot` and every record in `batch` to be committed (`snapshot.lastIncludedRecordIndex + batch.length <= leaderCommit`, with no trailing uncommitted records) is necessary because committed state cannot conflict with higher-term history under Raft's Leader Completeness invariant, whereas trailing uncommitted records from a stale term could conflict with and overwrite or truncate higher-term uncommitted entries during log replacement or fusion.
+						if (currentRole ne thisStatefulRole)
+							|| (currentRole.rank == ER_LEADING && inquirerTerm <= currentTerm)
+							|| (inquirerTerm < currentTerm && (leaderCommit <= commitIndex || snapshot.lastIncludedRecordIndex + batch.length > leaderCommit))
+						then Maybe.empty
 						// If the received snapshot is older than what we already have in the local log, then fusion the batch records only.
 						else if snapshot.lastIncludedRecordIndex < commitIndex || (
 							snapshot.lastIncludedRecordIndex < primaryState0.firstEmptyRecordIndex
@@ -852,7 +885,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							isFused = true
 							isBatchConsumed = true
 							if inquirerTerm > currentTerm then isTermUpdated = true
-							Maybe(primaryState0.withLogReplaced(inquirerTerm, snapshot, batch))
+							Maybe(primaryState0.withLogReplaced(currentTerm.max(inquirerTerm), snapshot, batch))
 						}
 					}
 
@@ -915,17 +948,23 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					// Derive the active electorate from the updated primary state and commitIndex.
 					val electorate1 = deriveElectorateFrom(primaryState1)
 					// Update the currentRole:
-					// If this participant belongs to the active electorate, then become a Follower or Isolated, depending on whether the inquirer belongs to the active electorate or not.
+					// If this participant belongs to the active electorate, update its role according to whether the inquirer belongs to the current term or is a stale-term peer providing missing committed records.
 					if electorate1.isBoundIncluded then {
-						// Become follower of the inquirer if it belongs to the active electorate.
-						if electorate1.peers.contains(inquirerId) then become(Follower(primaryState1.currentTerm, inquirerId, primaryStateFence))
-						// Become isolated if the inquirer is not in the active electorate and this participant is joining or leading.
-						else {
-							val cro = currentRole.ordinal
-							if cro == JOINING || cro == LEADER || cro == ABDICATING then become(Isolated(primaryStateFence))
+						// Current-term (or newly adopted higher-term) replication: follow the inquirer if it belongs to the active electorate, or isolate if it does not and this participant is joining, leading, or abdicating.
+						if inquirerTerm == primaryState1.currentTerm then {
+							// Become follower of the inquirer if it belongs to the active electorate.
+							if electorate1.peers.contains(inquirerId) then become(Follower(primaryState1.currentTerm, inquirerId, primaryStateFence))
+							// Become isolated if the inquirer is not in the active electorate and this participant is joining, leading, or abdicating.
+							else {
+								val cro = currentRole.ordinal
+								if cro == JOINING || cro == LEADER || cro == ABDICATING then become(Isolated(primaryStateFence))
+								// Keep the current role otherwise (ISOLATED or FOLLOWER).
+								// Note that, if the inquirer is excluded and the current role is follower of an excluded participant, the role is not changed to isolated here because it might be following a ghost leader.
+							}
 						}
-						// Keep the current role otherwise.
-						// Note that, if the inquirer is excluded and the current role is follower of an excluded participant, the role is not changed to isolated here because it might be following a ghost leader.
+						// Stale-term committed-prefix fusion (`inquirerTerm < primaryState1.currentTerm`): never follow the stale-term inquirer, but promote a JOINING participant to Isolated now that its membership in the active electorate is established.
+						else if currentRole.ordinal == JOINING then become(Isolated(primaryStateFence))
+						// No-op otherwise (`inquirerTerm < primaryState1.currentTerm` and non-JOINING): ISOLATED is already election-eligible, FOLLOWER must keep its current followee, autonomous ABDICATING completes its own transition via handleEnter, and LEADER / non-autonomous ABDICATING cannot reach this branch.
 					}
 					// If this participant is excluded then retire.
 					else currentRole match {
@@ -942,7 +981,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				}
 				// If the snapshot was not updated nor a record was fused, then:
 				else {
-					if fusionReport.isTermUpdated then thisStatefulRole.onTermUpdated(primaryState1, Maybe(inquirerId))
+					// Apply the role transition for an adopted higher term immediately (stepping down a superseded leader or switching a follower's followee) before either deferring behind a running commands-applier or evaluating out-of-band commit absorption.
+					if fusionReport.isTermUpdated then thisStatefulRole.handleTermUpdated(primaryState1, Maybe(inquirerId))
 					// If the received snapshot is useful but not installed because the commands-applier is running, then wait it to finish and then restart. // TODO Is it necessary to signal the commands-applier to stop because whatever it is doing will be discarded?
 					if fusionReport.haveToWaitCommandApplier then {
 						decoupledCommandsApplierCompletion.transformWith(new sequencer.MonoTransformer[Unit, sequencer.Capture[AppendResult]] {
@@ -961,14 +1001,45 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					}
 					// Else, surely either the inquirer's term is stale, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
 					else {
+						// None of the incoming records were adopted into `Workspace`; discard unconsumed command payloads now unless an earlier attempt already took ownership.
 						if !isBatchAlreadyConsumed && !fusionReport.isBatchConsumed then discardCommandRecordsQuietly(batch)
-						// This point is reached if either the inquirer's term is stale, earlier records are needed, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
-						val successOrIndexForNextAttempt: RecordIndex =
-							if primaryState1.firstEmptyRecordIndex < prevRecordIndex then primaryState1.firstEmptyRecordIndex // This happens when no snapshot was received and earlier records are needed. Tell the leader to start from the local log's first empty index.
-							else if prevRecordIndex + batch.length < primaryState1.logBufferOffset - 1L then primaryState1.firstEmptyRecordIndex // This happens when the batch fully predates the local latest snapshot. Suggesting firstEmptyRecordIndex helps the inquirer to jump to a verifiable point.
-							else if prevRecordIndex > 0L then prevRecordIndex // This happens when the terms do not match.
-							else 1L // This happens when the terms do not match at the first record of the log.
-						sequencer.Keeper(AppendResult_Rejected(primaryState1.currentTerm, successOrIndexForNextAttempt, currentRole.ordinal))
+						// Out-of-band commit absorption: even when the append is rejected (e.g., stale inquirer term or active leader role), Raft's Log Matching Property guarantees our prefix up to `leaderCommit` matches the sender's whenever our local term at `leaderCommit` equals `termAtLeaderCommit`. Advancing `commitIndex` here lets a newly elected higher-term leader or lagging node absorb prior-term commitments (such as an excluding configuration change) without waiting for a new-term quorum under Raft §5.4.2.
+						if leaderCommit > commitIndex
+							&& primaryState1.firstEmptyRecordIndex > leaderCommit
+							&& primaryState1.getRecordTermAt(leaderCommit) == termAtLeaderCommit
+						then {
+							val previousCommitIndex = commitIndex
+							commitIndex = leaderCommit
+							notifyListeners(_.onCommitIndexChanged(previousCommitIndex, leaderCommit, currentRole.ordinal, primaryState1.currentTerm))
+							currentRole match {
+								// Reconcile the leader's active electorate (transitioning to a ghost or vanishing ghost leader if excluded), apply committed commands, and drive remaining replication/retirement pipelines.
+								case leader: Leader => leader.onCommitIndexAbsorbed(primaryState1)
+								case _ =>
+									val electorate1 = deriveElectorateFrom(primaryState1)
+									if !electorate1.isBoundIncluded then {
+										// Transition to `Retiring` before building the rejection below so the response truthfully advertises `RETIRING` and `excludingElectorateIndex + 1`.
+										currentRole match {
+											case stateful: StatefulRole => stateful.retireDueToExclusion(primaryState1, electorate1)
+											case _ => ()
+										}
+									} else if decoupledCommandsApplierCompletion.isCompleted && currentRole.isInstanceOf[StatefulRole] then {
+										startApplyingCommittedCommands(primaryState1, mustInstallSnapshot = false)
+									}
+							}
+						}
+						currentRole match {
+							// Report `RETIRING` with `excludingElectorateIndex + 1` so the sender knows this peer already committed its exclusion and needs no further records.
+							case retiring: Retiring =>
+								sequencer.Keeper(AppendResult_Rejected(retiring.finalTerm, retiring.excludingElectorateIndex + 1, retiring.ordinal))
+							case _ =>
+								// This point is reached if either the inquirer's term is stale, earlier records are needed, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
+								val successOrIndexForNextAttempt: RecordIndex =
+									if primaryState1.firstEmptyRecordIndex < prevRecordIndex then primaryState1.firstEmptyRecordIndex // This happens when no snapshot was received and earlier records are needed. Tell the leader to start from the local log's first empty index.
+									else if prevRecordIndex + batch.length < primaryState1.logBufferOffset - 1L then primaryState1.firstEmptyRecordIndex // This happens when the batch fully predates the local latest snapshot. Suggesting firstEmptyRecordIndex helps the inquirer to jump to a verifiable point.
+									else if prevRecordIndex > 0L then prevRecordIndex // This happens when the terms do not match.
+									else 1L // This happens when the terms do not match at the first record of the log.
+								sequencer.Keeper(AppendResult_Rejected(primaryState1.currentTerm, successOrIndexForNextAttempt, currentRole.ordinal))
+						}
 					}
 				}
 			}
@@ -1421,21 +1492,21 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			/** Queues an updater of the [[PrimaryState.currentTerm]] that does the following:
 			 * - updates the [[PrimaryState.currentTerm]] if the provided [[Term]] is higher than it at the moment the updater is executed.
 			 * - if the role is sensible to term updates, the [[currentRole]] is changed.
-			 * @param seenTerm the [[Term]] to update the [[PrimaryState]] with, provided it is higher than the [[PrimaryState.currentTerm]] when the queued updater is executed.
-			 * @param previousTermRef the [[Term]] value in this reference object is overwritten with the [[PrimaryState.currentTerm]] corresponding to the [[PrimaryState]] before the causally anchored advance is performed.
-			 * @note About the safety of reusing the same [[TermRef]] instance for different calls: The value is guaranteed to reflect the expected value provided it is read within the synchronous part of a synchronously subscribed consumer to the [[sequencer.Capture]] returned by [[updateTermIfLessThan]]. See the game-changing-invariant in [[Doer.CausalFence]]. */
-			final protected def updateTermIfLessThan(seenTerm: Term, previousTermRef: TermRef = defaultPreviousTermRef)(using Trace.Context): sequencer.Capture[PrimaryState] =
+			 * @param seenTerm the [[Term]] to update the [[PrimaryState]] with, provided it is higher than the [[PrimaryState.currentTerm]] when the queued updater is executed. */
+			final protected def updateTermIfLessThan(seenTerm: Term)(using Trace.Context): sequencer.Capture[PrimaryState] =
 				Trace.step("updateTermIfLessThan") {
 					val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
+						private var previousTerm: Term = PRE_INIT
+
 						override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
-							previousTermRef.elem = primaryState0.currentTerm
-							if currentRole.isInstanceOf[StatefulRole] && seenTerm > primaryState0.currentTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
+							previousTerm = primaryState0.currentTerm
+							if currentRole.isInstanceOf[StatefulRole] && !currentRole.isVanishingGhostLeader && seenTerm > primaryState0.currentTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
 							else Maybe.empty
 						}
 
 						override def onSuccess(primaryState1: PrimaryState): Unit = {
-							if primaryState1.currentTerm > previousTermRef.elem then currentRole match {
-								case stateful: StatefulRole => stateful.onTermUpdated(primaryState1, Maybe.empty)
+							if primaryState1.currentTerm > previousTerm then currentRole match {
+								case stateful: StatefulRole => stateful.handleTermUpdated(primaryState1, Maybe.empty)
 								case _ =>
 							}
 						}
@@ -1445,11 +1516,11 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					primaryStateFence.advanceIfWith(handler).andThen(handler)
 				}
 
-			/** Called by [[updateTermIfLessThan]] and [[onInstallSnapshot]] when the [[PrimaryState.currentTerm]] is updated because a higher term was observed.\
+			/** Called by [[updateTermIfLessThan]] and [[handleAppendOutcome]] when the [[PrimaryState.currentTerm]] is updated because a higher term was observed.\
 			 * The implementation should not mutate the [[PrimaryState]]
 			 * @param primaryState the current [[PrimaryState]]
 			 * @param maybeLeaderId the identifier of the leader, if known. */
-			def onTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = ()
+			def handleTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = ()
 
 			/** Becomes [[Retiring]] after completing the pending work of the [[currentRole]].
 			 * Only the [[Leader]] role may have pending work as of this writting. See [[Leader.retireDueToExclusion]] */
@@ -1800,9 +1871,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					primaryState <- primaryStateFence.causalAnchor()
 					response <- {
 						if currentRole ne thisJoining then currentRole.onRequestBallot(inquirerId, inquirerInfo)
-						else {
-							yieldsBlankBallot(primaryState.currentTerm)
-						}
+						else yieldsBlankBallot(primaryState.currentTerm)
 					}
 				} yield response
 			}
@@ -1994,7 +2063,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				} yield response
 			}
 
-			override def onTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = {
+			override def handleTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = {
 				become(maybeLeaderId.fold(Isolated(primaryStateFence))(Follower(primaryState.currentTerm, _, primaryStateFence)))
 			}
 		}
@@ -2018,7 +2087,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		 * @param wsf the [[CausalFence]] that must be used to ensure causal ordering of the state updates. It must be propagated to subsequent [[StatefulRole]] instances.
 		 * TODO replace the `initialPrimaryState` parameter with what is obtained from it. Storing an instance of [[PrimaryState]] is error prone.
 		 */
-		private final class Leader(var leadedTerm: Term, initialPrimaryState: PrimaryState, initialElectorate: Electorate, wsf: CausalFence[PrimaryState, sequencer.type]) extends StatefulRole(wsf) { thisLeader =>
+		private final class Leader(val leadedTerm: Term, initialPrimaryState: PrimaryState, initialElectorate: Electorate, wsf: CausalFence[PrimaryState, sequencer.type]) extends StatefulRole(wsf) { thisLeader =>
 			/** The outcome of the [[sequencer.Capture]] returned by a call to [[ClusterBridge.appendRecords]]. */
 			private type AppendResponse = (Int, AppendResult)
 
@@ -2155,7 +2224,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 								for {
 									isSecReplicated <- replicateSec(initialPrimaryState, indexOfLatestElectorateChange)
 									response <- {
-										if isSecReplicated then sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.SuccessfullyChanged)
+										if isSecReplicated then sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.SuccessfullyChanged(indexOfLatestElectorateChange))
 										else sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.RequestTrackingLostAfterSecondPhaseStarted(probableTargetsForElectorateChange()))
 									}
 								} yield {
@@ -2201,6 +2270,14 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 
 			override def isGhost: Boolean = indexOfSecThatExcludedMe > 0
+
+			override def isVanishingGhostLeader: Boolean = isGhost && latestDerivedElectorate.get.members.isEmpty
+
+			/** Reconciles leader state after advancing [[commitIndex]] out-of-band via verified commit metadata. */
+			def onCommitIndexAbsorbed(primaryState: PrimaryState)(using Trace.Context): Unit = {
+				updateCommitIndex(primaryState)
+				if currentRole eq thisLeader then driveReplicationPipelines(primaryState)
+			}
 
 			/** Updates the derived state that is stored in the [[Role]] instance and depends on the current [[Electorate]]. Only the [[Leader]] role has such state as this writing.
 			 *  This implementation does two different things:
@@ -2397,9 +2474,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 			private def continueWithSecondPhase(jec: JointElectorateChange[ParticipantId], jecIndex: RecordIndex)(using Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
 				for {
-					isSecReplicatedToMajority <- appendALocalSecAndReplicateIt(jec, jecIndex)
+					committedSecIndex <- appendALocalSecAndReplicateIt(jec, jecIndex)
 					response <- {
-						if isSecReplicatedToMajority then sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.SuccessfullyChanged)
+						if committedSecIndex > 0L then sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.SuccessfullyChanged(committedSecIndex))
 						else sequencer.Keeper[ElectorateChangeResponse[ParticipantId]](ElectorateChangeResponse.RequestTrackingLostAfterSecondPhaseStarted(probableTargetsForElectorateChange()))
 					}
 				} yield response
@@ -2469,7 +2546,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 										case sec1: SoleElectorate =>
 											if desiredParticipants == sec1.stableParticipants then {
 												inProgressElectorateChange = Maybe.empty
-												sequencer.Keeper(ElectorateChangeResponse.AlreadyChanged)
+												sequencer.Keeper(ElectorateChangeResponse.AlreadyChanged(sec1.changeIndex))
 											}
 											// Do not start an electorate transition if this participant is excluded from both, the current, and the new electorate.
 											else if !sec1.isBoundIncluded && !desiredParticipants.contains(boundParticipantId) then {
@@ -2512,8 +2589,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			/** Starts the second phase of an electorate change.
 			 * Appends a [[SoleElectorateChange]] instance in the local log, stores it, and then attempts to replicate it to the participants in both, old and new electorate as if its electorate was the corresponding [[JointElectorateChange]].
 			 * @param correspondingJointElectorateChange the [[JointElectorateChange]] that initiated the first phase of the electorate change.
-			 * @return  a [[sequencer.Capture]] that yields true when the SEC is commited or false when demoted. */
-			private def appendALocalSecAndReplicateIt(correspondingJointElectorateChange: JointElectorateChange[ParticipantId], jecIndex: RecordIndex)(using Context): sequencer.Capture[Boolean] = {
+			 * @return a [[sequencer.Capture]] yielding the committed [[RecordIndex]] (`> 0L`) of the [[SoleElectorateChange]] on success, or `0L` when demoted or superseded before commitment. */
+			private def appendALocalSecAndReplicateIt(correspondingJointElectorateChange: JointElectorateChange[ParticipantId], jecIndex: RecordIndex)(using Context): sequencer.Capture[RecordIndex] = {
 				Trace.step(() => s"appendALocalSecAndReplicateIt(jecIndex=$jecIndex)") {
 					for {
 						primaryState1 <- primaryStateFence.advanceIf { primaryState0 =>
@@ -2528,15 +2605,15 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							}
 						}
 
-						isSecondPhaseChangeReplicatedToMajority <- {
+						committedSecIndex <- {
 							// TODO add a coupleIndex field in SoleElectorateChange and use it in the next if condition instead of the requestId (whose uniqueness depends on the user).
-							if primaryState1.latestElectorateChange.get.requestId == correspondingJointElectorateChange.requestId then {
+							if (currentRole eq thisLeader) && primaryState1.latestElectorateChange.exists(_.requestId == correspondingJointElectorateChange.requestId) then {
 								val secIndex = primaryState1.indexOfLatestElectorateChange
 								Trace.trace(s"Starting replication of SEC at $secIndex. The corresponding JEC is $correspondingJointElectorateChange at $jecIndex")
-								replicateSec(primaryState1, secIndex)
-							} else sequencer.Capture_true
+								replicateSec(primaryState1, secIndex).map(isCommitted => if isCommitted then secIndex else 0L)
+							} else sequencer.Keeper(0L)
 						}
-					} yield isSecondPhaseChangeReplicatedToMajority
+					} yield committedSecIndex
 				}
 			}
 
@@ -2693,9 +2770,18 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					private var maybeAppendResult: Maybe[AppendResult] = Maybe.empty
 
 					override def onSuccess(appendResult: AppendResult): Unit = {
-						if (currentRole eq thisLeader) && (abdicateAndUpdateTermIfLessThan(appendResult.term) eq thisLeader) then {
-							maybeAppendResult = Maybe(appendResult)
-							primaryStateFence.causalAnchor(thisAppendResultObserver)
+						if (currentRole eq thisLeader) then {
+							val seenTerm = appendResult.term
+							// Vanishing ghost leaders ignore higher terms in outbound append replies so an aborted election on a lagging peer cannot prematurely abort shutdown; they yield only to an authoritative inbound append/snapshot from a higher-term leader.
+							if thisLeader.leadedTerm >= seenTerm || thisLeader.isVanishingGhostLeader then {
+								maybeAppendResult = Maybe(appendResult)
+								// Anchor onto `primaryStateFence` so response handling and any out-of-band commit absorption run against a causally consistent `PrimaryState`.
+								primaryStateFence.causalAnchor(thisAppendResultObserver)
+							} else {
+								// A strictly higher term supersedes a non-vanishing leader immediately; abdicate and persist `seenTerm`.
+								Trace.trace(s"About to abdicate due to a higher term seen.")
+								become(Abdicating(thisLeader.leadedTerm, seenTerm, primaryStateFence))
+							}
 						}
 					}
 
@@ -2706,12 +2792,18 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						}
 					}
 
+					/** Reconciles the replication pipeline and leader state inside a causally consistent [[PrimaryState]] window once [[sequencer.CausalFence.causalAnchor]] on [[StatefulRole.primaryStateFence]] resolves after an append RPC completes or fails.
+					 * @param primaryState1 the anchored [[PrimaryState]] snapshot valid for the duration of this synchronous callback.
+					 * @param originId the [[sequencer.CausalFence]] origin identifier associated with this causal anchor completion. */
 					override def onSuccess(primaryState1: PrimaryState, originId: OriginId): Unit = {
+						// Re-verify role and tracker liveness because leadership may have ended or the learner pipeline may have been decommissioned while awaiting the RPC or fence anchor.
 						if (currentRole eq thisLeader) && !learnerProgress.isDecommissioned then {
 							val electorate1 = deriveElectorateFrom(primaryState1)
+							// A peer may become excluded between RPC dispatch and response processing (e.g., when a joint-to-sole transition commits), so evaluate exclusion against the current electorate.
 							val isExcludedFromTarget = isRetiree || !electorate1.stableParticipants.contains(learnerId)
 							val appendOutcome = handleAppendResponse(learnerId, learnerProgress, maybeAppendResult, appendSerial, primaryState0.currentTerm, toIndex, requestLeaderCommit, isExcludedFromTarget)
 
+							// Any reachable outcome (positive code) clears accumulated unreachability counters and cancels any pending retry wake-up.
 							if appendOutcome > 0 then {
 								learnerProgress.unreachableAttempts = 0
 								learnerProgress.unreachableAttemptsUnderEmptyElectorate = 0
@@ -2721,9 +2813,11 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 							// TODO change the order of the `appendOutcome` comparisons from more to less probable to match.
 							if appendOutcome == AO_NEEDS_EARLIER_RECORDS then {
+								// Rewind and immediately resend from the peer's reported log boundary without waiting for a retry timer.
 								driveReplicationPipeline(primaryState1, learnerId, learnerProgress, isRetiree)
 							} else if appendOutcome == AO_IS_UNREACHABLE then {
 								learnerProgress.unreachableAttempts += 1
+								// Only a vanishing ghost leader (excluded under an empty target electorate) may abandon unreachable retirees after exhausting retries; active-electorate leaders must keep retrying.
 								val canAbandonRetiree = isRetiree && thisLeader.isGhost && electorate1.members.isEmpty
 								if canAbandonRetiree then learnerProgress.unreachableAttemptsUnderEmptyElectorate += 1
 								if canAbandonRetiree && learnerProgress.unreachableAttemptsUnderEmptyElectorate >= retiringParticipantMaxRetriesUnderEmptyElectorate then {
@@ -2736,6 +2830,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 									learnerProgress.unreachableRetryWakeUpToken.foreach(_.cancel())
 									val token = requestWakeUp(WakeUpReason.UnreachableFollowersRetry, learnerProgress.unreachableAttempts, () => {
 										learnerProgress.unreachableRetryWakeUpToken = Maybe.empty
+										// Re-anchor onto `primaryStateFence` when the retry timer fires so the pipeline evaluates fresh state.
 										for primaryState2 <- primaryStateFence.causalAnchor() do {
 											if (currentRole eq thisLeader) && !learnerProgress.isDecommissioned then {
 												driveReplicationPipeline(primaryState2, learnerId, learnerProgress, isRetiree)
@@ -2746,16 +2841,40 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 								}
 							} else if appendOutcome == AO_SUCCESS then {
 								val previousCommitIndex = commitIndex
+								// Retiree pipelines are bounded by `excludingSecIndex` and do not contribute to quorum commitment; only active-electorate acknowledgments advance `commitIndex`.
 								if !isRetiree then updateCommitIndex(primaryState1)
 								if currentRole eq thisLeader then {
+									// If `commitIndex` advanced, broadcast across all pipelines so caught-up idle peers learn the new watermark; otherwise continue pushing only to this learner.
 									if commitIndex > previousCommitIndex then driveReplicationPipelines(primaryState1)
 									else driveReplicationPipeline(primaryState1, learnerId, learnerProgress, isRetiree)
 								}
 							} else if appendOutcome == AO_IS_RETIRING || appendOutcome == AO_IS_QUIESCED then {
+								// The excluded peer has committed its exclusion (or already quiesced), so stop driving its retirement pipeline.
 								retiringLearnersById.remove(learnerId)
 								learnerProgress.decommission()
+								val previousCommitIndex = commitIndex
+								if appendOutcome == AO_IS_RETIRING then {
+									// Out-of-band leader commit absorption: if this higher-term leader has not yet committed the `SoleElectorateChange` that already retired the peer, verify that record in the local log and advance `commitIndex`.
+									maybeAppendResult.foreach {
+										case rejected: AppendResult_Rejected if rejected.term <= primaryState1.currentTerm =>
+											val retireeExcludingElectorateIndex = rejected.firstEmptyRecordIndex - 1
+											if retireeExcludingElectorateIndex > commitIndex && retireeExcludingElectorateIndex < primaryState1.firstEmptyRecordIndex then {
+												primaryState1.getRecordAt(retireeExcludingElectorateIndex) match {
+													case sec: SoleElectorateChange[ParticipantId] @unchecked if !sec.newParticipants.contains(learnerId) =>
+														commitIndex = retireeExcludingElectorateIndex
+														notifyListeners(_.onCommitIndexChanged(previousCommitIndex, retireeExcludingElectorateIndex, LEADER, primaryState1.currentTerm))
+													case _ => ()
+												}
+											}
+										case _ => ()
+									}
+								}
 								// Evaluate updateCommitIndex to potentially trigger a ghost leader abdication.
 								updateCommitIndex(primaryState1)
+								// Drive all remaining pipelines if `commitIndex` advanced (e.g., via out-of-band absorption) so peers and ghost abdication converge.
+								if (currentRole eq thisLeader) && commitIndex > previousCommitIndex then {
+									driveReplicationPipelines(primaryState1)
+								}
 							}
 						}
 					}
@@ -3019,38 +3138,10 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				}
 			}
 
-			def abdicateAndUpdateTermIfLessThan(seenTerm: Term)(using Context): Role = {
-				if thisLeader.leadedTerm >= seenTerm then thisLeader
-				else if thisLeader.isGhost && latestDerivedElectorate.get.members.isEmpty then {
-					Trace.trace(s"Ghost leader promoting term from ${thisLeader.leadedTerm} to $seenTerm to finalize shutdown.")
-					thisLeader.leadedTerm = seenTerm
-					val handler = new primaryStateFence.Updater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
-						override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
-							if primaryState0.currentTerm < seenTerm then Maybe(primaryState0.withTermUpdated(seenTerm))
-							else Maybe.empty
-						}
-
-						override def onSuccess(primaryState1: PrimaryState): Unit = ()
-
-						override def onError(e: Throwable): Unit = Trace.error("Failed to promote term in ghost leader:", e)
-					}
-					primaryStateFence.advanceIfWith(handler).triggerSync(handler)
-					thisLeader
-				} else {
-					Trace.trace(s"About to abdicate due to a higher term seen.")
-					become(Abdicating(thisLeader.leadedTerm, seenTerm, primaryStateFence))
-				}
-			}
-
-			override def onTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = {
-				Trace.step("Leader.onTermUpdated") {
-					if thisLeader.isGhost && latestDerivedElectorate.get.members.isEmpty && maybeLeaderId.isEmpty then {
-						Trace.trace(s"Ghost leader promoting term from ${thisLeader.leadedTerm} to ${primaryState.currentTerm} without abdicating.")
-						thisLeader.leadedTerm = primaryState.currentTerm
-					} else {
-						Trace.trace(s"About to abdicate due to term update.")
-						become(maybeLeaderId.fold(Isolated(primaryStateFence))(Follower(primaryState.currentTerm, _, primaryStateFence)))
-					}
+			override def handleTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = {
+				Trace.step("Leader.handleTermUpdated") {
+					Trace.trace(s"About to abdicate due to term update.")
+					become(maybeLeaderId.fold(Isolated(primaryStateFence))(Follower(primaryState.currentTerm, _, primaryStateFence)))
 				}
 			}
 		}

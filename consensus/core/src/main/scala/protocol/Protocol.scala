@@ -79,18 +79,19 @@ def ElectionRank_nameOf(rank: ElectionRank): String = {
 }
 
 /** Outcome of an electorate change request.
- * Parameterless cases are compiled as static singleton values, eliminating allocation overhead across consensus transitions.
  * @param isTerminal true if the response represents a terminal outcome (completed or already matching) that satisfies the requester; false otherwise.
  * @param suggestedParticipants candidate participants to attempt contacting next upon non-terminal rejection or redirection, exposed covariantly as an [[Iterable]] while backed by an insertion-ordered, deduplicated [[ListSet]] on each concrete variant ordered from most to least probable next appropriate target.\
  * This set is provided on a best-effort, advisory basis and reflects the participant's local, potentially historical consensus state.\
  * It does not guarantee that the suggested participants are currently reachable or still members of the active electorate if cluster reconfiguration occurred while the responder was partitioned or isolated.\
  * Callers should fall back to broader discovery or alternative target pools if contacting the suggested participants fails. */
 enum ElectorateChangeResponse[+P](val isTerminal: Boolean, val suggestedParticipants: Iterable[P]) {
-	/** The requested electorate change was successfully replicated to a majority (not necessarily committed). Only participants with the [[LEADER]] role answer this. */
-	case SuccessfullyChanged extends ElectorateChangeResponse[Nothing](true, ListSet.empty)
+	/** The requested electorate change was successfully committed by a majority. Only participants with the [[LEADER]] role answer this.
+	 * @param electorateIndex the committed [[RecordIndex]] of the [[SoleElectorateChange]] record that established the target electorate. */
+	case SuccessfullyChanged(electorateIndex: RecordIndex) extends ElectorateChangeResponse[Nothing](true, ListSet.empty)
 
-	/** The participant is leading and already has the requested electorate committed. */
-	case AlreadyChanged extends ElectorateChangeResponse[Nothing](true, ListSet.empty)
+	/** The participant is leading and already has the requested electorate committed.
+	 * @param electorateIndex the committed [[RecordIndex]] of the [[SoleElectorateChange]] record corresponding to the already active electorate. */
+	case AlreadyChanged(electorateIndex: RecordIndex) extends ElectorateChangeResponse[Nothing](true, ListSet.empty)
 
 	/** The participant is leading but excluded (leading as a ghost). A ghost leader cannot initiate configuration changes. */
 	case WaitGhostLeaderIsDemoted[P](suggested: ListSet[P] = ListSet.empty) extends ElectorateChangeResponse[P](false, suggested)

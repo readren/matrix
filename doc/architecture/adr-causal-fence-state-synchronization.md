@@ -107,7 +107,7 @@ this queue using a strictly sequential, allocation-free FIFO dispatch mechanism:
 
 ### Centralized Leader Command Application and Follower Parity
 
-To uphold linearizability under concurrent client command pipelining ($W > 1$) while avoiding per-command promise allocations, state machine command execution in the leader role adheres to the Follower Parity principle:
+To uphold linearizability under concurrent client command pipelining ( $W > 1$) while avoiding per-command promise allocations, state machine command execution in the leader role adheres to the Follower Parity principle:
 
 1. **Unified Sequential Application Loop:** Rather than spawning decentralized, competing catch-up loops per in-flight command, state machine execution is strictly serialized within a single sequential applier loop. This loop processes
    committed entries strictly in log order from the last applied index up to the current commit watermark.

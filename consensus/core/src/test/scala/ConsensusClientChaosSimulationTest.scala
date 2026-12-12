@@ -3,6 +3,7 @@ package readren.consensus
 import env.*
 import protocol.*
 
+import ClusterAdminClientSdm.ElectorateChangeOutcome
 import munit.FunSuite
 import readren.common.{Maybe, ScribeConfig}
 import readren.consensus.ConsensusParticipantSdm.*
@@ -312,7 +313,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 		): Unit = {
 			disarmAndHeal()
 			clearBufferedIsolation()
-			var outcome: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var outcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			adminSdm.sequencer.run {
 				env.controlPlane.onReconfigurationProposed(Set.empty)
 				adminClient.requestElectorateChange(requestId, Set.empty).triggerHardy() { tr =>
@@ -328,7 +329,11 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			)(outcome.isDefined && env.oracle.areAllNodesQuiesced)
 
 			outcome match {
-				case Some(Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged)) =>
+				case Some(Success(ElectorateChangeOutcome.Changed(electorateIndex))) =>
+					assert(electorateIndex > 0L, s"Expected positive electorateIndex, got $electorateIndex")
+					env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
+				case Some(Success(ElectorateChangeOutcome.AlreadyChanged(electorateIndex))) =>
+					assert(electorateIndex > 0L, s"Expected positive electorateIndex, got $electorateIndex")
 					env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
 				case other =>
 					fail(s"Unexpected decommission outcome: $other")
@@ -513,14 +518,18 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			env.controlPlane.startDynamicNode(3)
 			env.controlPlane.startDynamicNode(4)
 			val expandedSet = Set(NodeId("p-0"), NodeId("p-1"), NodeId("p-2"), NodeId("p-3"), NodeId("p-4"))
-			var expandOutcome: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var expandOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			adminSdm.sequencer.run {
 				env.controlPlane.onReconfigurationProposed(expandedSet)
 				adminClient.requestElectorateChange("expand-5", expandedSet).triggerHardy()(tr => expandOutcome = Some(tr))
 			}
 			stepWithCommands(expandOutcome.isDefined)
 			expandOutcome match {
-				case Some(Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged)) =>
+				case Some(Success(ElectorateChangeOutcome.Changed(idx))) =>
+					assert(idx > 0L)
+					env.controlPlane.onReconfigurationTerminal(expandedSet, isSuccessful = true)
+				case Some(Success(ElectorateChangeOutcome.AlreadyChanged(idx))) =>
+					assert(idx > 0L)
 					env.controlPlane.onReconfigurationTerminal(expandedSet, isSuccessful = true)
 				case other =>
 					fail(s"Expansion to 5 nodes failed: $other")
@@ -532,14 +541,18 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			)
 			val subsetWithoutLeader = expandedSet.filterNot(_ == leaderToExclude).take(3)
 			assertEquals(subsetWithoutLeader.size, 3)
-			var shiftOutcome: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var shiftOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			adminSdm.sequencer.run {
 				env.controlPlane.onReconfigurationProposed(subsetWithoutLeader)
 				adminClient.requestElectorateChange("shift-exclude-leader", subsetWithoutLeader).triggerHardy()(tr => shiftOutcome = Some(tr))
 			}
 			stepWithCommands(shiftOutcome.isDefined)
 			shiftOutcome match {
-				case Some(Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged)) =>
+				case Some(Success(ElectorateChangeOutcome.Changed(idx))) =>
+					assert(idx > 0L)
+					env.controlPlane.onReconfigurationTerminal(subsetWithoutLeader, isSuccessful = true)
+				case Some(Success(ElectorateChangeOutcome.AlreadyChanged(idx))) =>
+					assert(idx > 0L)
 					env.controlPlane.onReconfigurationTerminal(subsetWithoutLeader, isSuccessful = true)
 				case other =>
 					fail(s"Leader-excluding shift to $subsetWithoutLeader failed: $other")
@@ -612,7 +625,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			val adminClient3 = new adminSdm3.ClusterAdminClient(leaderFirstSeeds)
 			val allAdmins = Seq(adminSdm1, adminSdm2, adminSdm3)
 
-			var outcome1: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var outcome1: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			adminSdm1.sequencer.run {
 				env.controlPlane.onReconfigurationProposed(targetElectorate)
 				adminClient1.requestElectorateChange("req-shared", targetElectorate).triggerHardy()(tr => outcome1 = Some(tr))
@@ -622,8 +635,8 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			assert(outcome1.isEmpty, "req-shared completed prematurely despite target quorum being buffered")
 
 			// Submit conflicting request (different requestId) and matching request (same requestId & targets) concurrently
-			var outcome2: Option[Try[ElectorateChangeResponse[NodeId]]] = None
-			var outcome3: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var outcome2: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			var outcome3: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			adminSdm3.sequencer.run {
 				adminClient3.requestElectorateChange("req-conflict", Set(NodeId("p-0"), NodeId("p-1"))).triggerHardy()(tr => outcome3 = Some(tr))
 			}
@@ -631,16 +644,16 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 				adminClient2.requestElectorateChange("req-shared", targetElectorate).triggerHardy()(tr => outcome2 = Some(tr))
 			}
 
-			// Conflicting caller must resolve promptly with AnotherChangeInProgress while shared request remains pending
-			driver.runUntil(maxSteps = 2000, adminClients = allAdmins, failureContext = "conflicting admin request did not return AnotherChangeInProgress") {
+			// Conflicting caller must resolve promptly with ConflictingChangeInProgress while shared request remains pending
+			driver.runUntil(maxSteps = 2000, adminClients = allAdmins, failureContext = "conflicting admin request did not return ConflictingChangeInProgress") {
 				outcome3.isDefined
 			}
 			outcome3 match {
-				case Some(Success(ElectorateChangeResponse.AnotherChangeInProgress(inProgId, inProgTargets, _))) =>
+				case Some(Success(ElectorateChangeOutcome.ConflictingChangeInProgress(inProgId, inProgTargets))) =>
 					assertEquals(inProgId, "req-shared")
 					assertEquals(inProgTargets, targetElectorate)
 				case other =>
-					fail(s"Expected AnotherChangeInProgress for conflicting request, got: $other")
+					fail(s"Expected ConflictingChangeInProgress for conflicting request, got: $other")
 			}
 			assert(outcome1.isEmpty, "req-shared should still be in progress before unbuffering")
 			assert(outcome2.isEmpty, "matching caller must not fail promptly; it must wait and reconcile")
@@ -651,11 +664,13 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 				outcome1.isDefined && outcome2.isDefined
 			}
 			outcome1 match {
-				case Some(Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged)) => ()
+				case Some(Success(ElectorateChangeOutcome.Changed(idx))) => assert(idx > 0L)
+				case Some(Success(ElectorateChangeOutcome.AlreadyChanged(idx))) => assert(idx > 0L)
 				case other => fail(s"Unexpected primary caller outcome: $other")
 			}
 			outcome2 match {
-				case Some(Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged)) => ()
+				case Some(Success(ElectorateChangeOutcome.Changed(idx))) => assert(idx > 0L)
+				case Some(Success(ElectorateChangeOutcome.AlreadyChanged(idx))) => assert(idx > 0L)
 				case other => fail(s"Unexpected matching retry caller outcome: $other")
 			}
 			env.controlPlane.onReconfigurationTerminal(targetElectorate, isSuccessful = true)
@@ -700,7 +715,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			driver.severAllChannelsFullDrop()
 
 			val cmdResults = mutable.ArrayBuffer.empty[Try[commandSdm.Processed]]
-			var adminResult: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var adminResult: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			commandSdm.sequencer.run {
 				for serial <- 2 to 5 do {
 					commandClient.submit(TestClientCommand(serial, "close-c")).triggerHardy()(tr => cmdResults.addOne(tr))
@@ -731,7 +746,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			}
 
 			var postCloseCmd: Option[Try[commandSdm.Processed]] = None
-			var postCloseAdmin: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var postCloseAdmin: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			commandSdm.sequencer.run {
 				commandClient.submit(TestClientCommand(6, "close-c")).triggerHardy()(tr => postCloseCmd = Some(tr))
 			}
@@ -746,7 +761,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			val cleanupAdminSdm = new EnvClusterAdminClientSdm(env, tag = "admin-cleanup", requestDeadlineSteps = 10000)
 			val cleanupAdminClient = new cleanupAdminSdm.ClusterAdminClient(seeds)
 			driver.disarmAndHeal()
-			var settleOutcome: Option[Try[ElectorateChangeResponse[NodeId]]] = None
+			var settleOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
 			cleanupAdminSdm.sequencer.run {
 				env.controlPlane.onReconfigurationProposed(Set(NodeId("p-0"), NodeId("p-1")))
 				cleanupAdminClient.requestElectorateChange("blocked-reconfig", Set(NodeId("p-0"), NodeId("p-1"))).triggerHardy()(tr => settleOutcome = Some(tr))
@@ -754,7 +769,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 			driver.runUntil(maxSteps = 15000, adminClients = Seq(cleanupAdminSdm), failureContext = s"interrupted blocked-reconfig did not settle (settleOutcome=$settleOutcome)")(settleOutcome.isDefined)
 			assert(
 				settleOutcome.exists {
-					case Success(ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged) => true
+					case Success(ElectorateChangeOutcome.Changed(_) | ElectorateChangeOutcome.AlreadyChanged(_)) => true
 					case _ => false
 				},
 				s"Unexpected settle outcome for blocked-reconfig: $settleOutcome"
@@ -848,7 +863,12 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 							env.controlPlane.onReconfigurationProposed(targetIds)
 							adminClient.requestElectorateChange(s"rotate-${mc.seed}", targetIds).triggerCallbacks()(
 								res => res match {
-									case ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged =>
+									case ElectorateChangeOutcome.Changed(idx) =>
+										assert(idx > 0L)
+										env.controlPlane.onReconfigurationTerminal(targetIds, isSuccessful = true)
+										adminReconfigDone = true
+									case ElectorateChangeOutcome.AlreadyChanged(idx) =>
+										assert(idx > 0L)
 										env.controlPlane.onReconfigurationTerminal(targetIds, isSuccessful = true)
 										adminReconfigDone = true
 									case other =>
@@ -873,6 +893,201 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 				driver.decommissionAndVerify(adminSdm, adminClient, commandSdms = Seq(commandSdm), requestId = s"decommission-${mc.seed}")
 				adminClient.close()
 			}
+		}
+	}
+
+	test("stale ClusterAdminClient against a disjointly migrated cluster receives AllKnownParticipantsStopped instead of false success") {
+		withTraceQuietOnSuccess {
+			val env = new ConsensusEnvironment(
+				clusterSize = 6,
+				initialSeedParticipants = Some(Set(0, 1, 2)),
+				logCompactionThreshold = 5,
+				maxInFlightAppendsPerPeer = 2
+			)
+			// Keep retired p-0, p-1, p-2 reachable in QUIESCED so they answer ElectorateChangeResponse.Stopped rather than failing as down.
+			for i <- 0 to 2 do env.node(i).dismantleOnQuiesced = false
+			env.startAllNodes()
+
+			val driver = new ChaosSimulationDriver(
+				env = env,
+				seed = 909192L,
+				requestFailurePercentage = 0,
+				responseFailurePercentage = 0,
+				enablePartitions = false
+			)
+			val commandSdm = new EnvClusterCommandClientSdm(env, tag = "cmd-stale-check")
+			val freshAdminSdm = new EnvClusterAdminClientSdm(env, tag = "admin-fresh", requestDeadlineSteps = 12000)
+			val staleAdminSdm = new EnvClusterAdminClientSdm(env, tag = "admin-stale", requestDeadlineSteps = 12000)
+
+			val oldSeeds = ListSet(NodeId("p-0"), NodeId("p-1"), NodeId("p-2"))
+			// Complete initial bootstrap election & Initial-Electorate SEC before proposing a disjoint migration.
+			val warmupCmdClient = new commandSdm.ClusterCommandClient(oldSeeds)
+			var warmupDone = false
+			commandSdm.sequencer.run {
+				warmupCmdClient.submit(TestClientCommand(0, "warmup-disjoint")).triggerHardy() { tr =>
+					assert(tr.isSuccess, s"Warmup failed: $tr")
+					warmupDone = true
+				}
+			}
+			driver.runUntil(maxSteps = 5000, commandClients = Seq(commandSdm))(warmupDone)
+			warmupCmdClient.close()
+
+			val freshAdminClient = new freshAdminSdm.ClusterAdminClient(oldSeeds)
+			val staleAdminClient = new staleAdminSdm.ClusterAdminClient(oldSeeds)
+
+			env.controlPlane.startDynamicNode(3)
+			env.controlPlane.startDynamicNode(4)
+			env.controlPlane.startDynamicNode(5)
+			val newElectorate = Set(NodeId("p-3"), NodeId("p-4"), NodeId("p-5"))
+
+			var migrateOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			freshAdminSdm.sequencer.run {
+				env.controlPlane.onReconfigurationProposed(newElectorate)
+				freshAdminClient.requestElectorateChange("migrate-disjoint", newElectorate).triggerHardy()(tr => migrateOutcome = Some(tr))
+			}
+			driver.runUntil(maxSteps = 15000, adminClients = Seq(freshAdminSdm, staleAdminSdm), failureContext = s"disjoint migration stalled: $migrateOutcome") {
+				migrateOutcome.isDefined && (0 to 2).forall(i => env.node(i).participant != null && env.node(i).participant.getRoleOrdinal <= RETIRING)
+			}
+			migrateOutcome match {
+				case Some(Success(ElectorateChangeOutcome.Changed(idx))) =>
+					assert(idx > 0L)
+					env.controlPlane.onReconfigurationTerminal(newElectorate, isSuccessful = true)
+				case other =>
+					fail(s"Unexpected migration outcome: $other")
+			}
+
+			// Elect a leader on {p-3, p-4, p-5} via a normal client command, which authorizes quiescence for retired {p-0, p-1, p-2}.
+			val newCmdClient = new commandSdm.ClusterCommandClient(ListSet.from(newElectorate))
+			var cmdDone: Option[Try[commandSdm.Processed]] = None
+			commandSdm.sequencer.run {
+				newCmdClient.submit(TestClientCommand(1, "post-stale-check")).triggerHardy()(tr => cmdDone = Some(tr))
+			}
+			driver.runUntil(
+				maxSteps = 15000,
+				commandClients = Seq(commandSdm),
+				adminClients = Seq(freshAdminSdm, staleAdminSdm),
+				failureContext = s"post-migration leader election / retiree quiescence stalled (cmdDone=$cmdDone)"
+			) {
+				cmdDone.isDefined && (0 to 2).forall(i => env.node(i).participant != null && env.node(i).participant.getRoleOrdinal == QUIESCED)
+			}
+			assert(cmdDone.exists(_.isSuccess), s"Expected live migrated cluster to commit commands, got $cmdDone")
+			newCmdClient.close()
+
+			// Stale client seeded only with {p-0, p-1, p-2} probes them and must receive AllKnownParticipantsStopped (never false success).
+			var staleOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			staleAdminSdm.sequencer.run {
+				staleAdminClient.requestElectorateChange("stale-empty-or-reconfig", Set.empty).triggerHardy()(tr => staleOutcome = Some(tr))
+			}
+			driver.runUntil(maxSteps = 5000, adminClients = Seq(freshAdminSdm, staleAdminSdm), failureContext = s"stale client did not settle: $staleOutcome") {
+				staleOutcome.isDefined
+			}
+			assertEquals(
+				staleOutcome,
+				Some(Success(ElectorateChangeOutcome.AllKnownParticipantsStopped(oldSeeds)))
+			)
+
+			staleAdminClient.close()
+			driver.decommissionAndVerify(freshAdminSdm, freshAdminClient, commandSdms = Seq(commandSdm), extraAdminSdms = Seq(staleAdminSdm))
+			freshAdminClient.close()
+		}
+	}
+
+	test("disjoint migration with dismantled obsolete seeds recovers via AllKnownParticipantsStopped during empty-electorate shutdown") {
+		withTraceQuietOnSuccess {
+			val env = new ConsensusEnvironment(
+				clusterSize = 6,
+				initialSeedParticipants = Some(Set(0, 1, 2)),
+				logCompactionThreshold = 5,
+				maxInFlightAppendsPerPeer = 2,
+				initialRetiringParticipantMaxRetries = 25
+			)
+			// p-0..p-2 dismantle on quiescence (simulating terminated seed nodes); p-3..p-5 stay reachable in QUIESCED to answer Stopped.
+			for i <- 3 to 5 do env.node(i).dismantleOnQuiesced = false
+			env.startAllNodes()
+
+			val driver = new ChaosSimulationDriver(
+				env = env,
+				seed = 818283L,
+				requestFailurePercentage = 0,
+				responseFailurePercentage = 0,
+				enablePartitions = false
+			)
+			val commandSdm = new EnvClusterCommandClientSdm(env, tag = "cmd-dismantled-warmup")
+			val adminSdm = new EnvClusterAdminClientSdm(env, tag = "admin-dismantled-seeds", requestDeadlineSteps = 12000)
+			val oldSeeds = ListSet(NodeId("p-0"), NodeId("p-1"), NodeId("p-2"))
+			val warmupCmdClient = new commandSdm.ClusterCommandClient(oldSeeds)
+			var warmupDone = false
+			commandSdm.sequencer.run {
+				warmupCmdClient.submit(TestClientCommand(0, "warmup-dismantled")).triggerHardy() { tr =>
+					assert(tr.isSuccess, s"Warmup failed: $tr")
+					warmupDone = true
+				}
+			}
+			driver.runUntil(maxSteps = 5000, commandClients = Seq(commandSdm))(warmupDone)
+			warmupCmdClient.close()
+
+			val adminClient = new adminSdm.ClusterAdminClient(oldSeeds)
+
+			env.controlPlane.startDynamicNode(3)
+			env.controlPlane.startDynamicNode(4)
+			env.controlPlane.startDynamicNode(5)
+			val newElectorate = Set(NodeId("p-3"), NodeId("p-4"), NodeId("p-5"))
+
+			var migrateOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			adminSdm.sequencer.run {
+				env.controlPlane.onReconfigurationProposed(newElectorate)
+				adminClient.requestElectorateChange("migrate-prune", newElectorate).triggerHardy()(tr => migrateOutcome = Some(tr))
+			}
+			driver.runUntil(maxSteps = 15000, adminClients = Seq(adminSdm), failureContext = s"migration did not finish: $migrateOutcome") {
+				migrateOutcome.isDefined && (0 to 2).forall(i => env.node(i).isDown || (env.node(i).participant != null && env.node(i).participant.getRoleOrdinal <= RETIRING))
+			}
+			assert(migrateOutcome.exists { case Success(ElectorateChangeOutcome.Changed(idx)) => idx > 0L; case _ => false }, s"Unexpected migration outcome: $migrateOutcome")
+			env.controlPlane.onReconfigurationTerminal(newElectorate, isSuccessful = true)
+
+			// Drive a command on {p-3, p-4, p-5} so a new leader elects, authorizes p-0..p-2 to quiesce, and dismantles those obsolete seeds before shutdown.
+			val postMigrateCmdClient = new commandSdm.ClusterCommandClient(ListSet.from(newElectorate))
+			var postMigrateCmdDone = false
+			commandSdm.sequencer.run {
+				postMigrateCmdClient.submit(TestClientCommand(1, "elect-new-leader")).triggerHardy() { tr =>
+					assert(tr.isSuccess, s"Post-migrate command failed: $tr")
+					postMigrateCmdDone = true
+				}
+			}
+			driver.runUntil(maxSteps = 15000, commandClients = Seq(commandSdm), adminClients = Seq(adminSdm), failureContext = s"old seeds did not dismantle (postMigrateCmdDone=$postMigrateCmdDone)") {
+				postMigrateCmdDone && (0 to 2).forall(i => env.node(i).isDown)
+			}
+			postMigrateCmdClient.close()
+
+			// Decommission {p-3, p-4, p-5} to Set.empty, then re-issue Set.empty (emulating lost-reply recovery after all active nodes quiesced while old seeds are dismantled).
+			var shutdownOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			adminSdm.sequencer.run {
+				env.controlPlane.onReconfigurationProposed(Set.empty)
+				adminClient.requestElectorateChange("shutdown-initial", Set.empty).triggerHardy()(tr => shutdownOutcome = Some(tr))
+			}
+			driver.runUntil(maxSteps = 20000, adminClients = Seq(adminSdm), failureContext = s"shutdown did not quiesce: $shutdownOutcome") {
+				shutdownOutcome.isDefined && env.oracle.areAllNodesQuiesced
+			}
+			assert(shutdownOutcome.exists { case Success(ElectorateChangeOutcome.Changed(idx)) => idx > 0L; case _ => false }, s"Unexpected shutdown outcome: $shutdownOutcome")
+			env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
+
+			var retryOutcome: Option[Try[ElectorateChangeOutcome[NodeId]]] = None
+			adminSdm.sequencer.run {
+				adminClient.requestElectorateChange("shutdown-lost-reply-recheck", Set.empty).triggerHardy()(tr => retryOutcome = Some(tr))
+			}
+			driver.runUntil(maxSteps = 4000, adminClients = Seq(adminSdm), failureContext = s"lost-reply recheck did not settle: $retryOutcome") {
+				retryOutcome.isDefined
+			}
+			retryOutcome match {
+				case Some(Success(ElectorateChangeOutcome.AllKnownParticipantsStopped(stopped))) =>
+					assertEquals(stopped.toSet, newElectorate)
+				case other =>
+					fail(s"Expected AllKnownParticipantsStopped($newElectorate), got $other")
+			}
+
+			env.oracle.checkLogMatching()
+			env.runAllNodesUntilIdle()
+			env.oracle.checkNoResourceLeaks()
+			adminClient.close()
 		}
 	}
 }

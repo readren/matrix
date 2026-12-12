@@ -375,7 +375,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 	}
 
 	test("SubmitElectorateChangeReply response round-trip serialization") {
-		val applied = SubmitElectorateChangeReply(CorrelationId(306.toShort), ElectorateChangeResponse.SuccessfullyChanged)
+		val applied = SubmitElectorateChangeReply(CorrelationId(306.toShort), ElectorateChangeResponse.SuccessfullyChanged(1L))
 		assertEquals(roundTripMessage(applied), applied)
 
 		val excluded = SubmitElectorateChangeReply(CorrelationId(307.toShort), ElectorateChangeResponse.Excluded(ListSet("node-4")))
@@ -554,7 +554,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 			clientProtocol.SubmitClientCommandReply(CorrelationId(5.toShort), TestSdm.Processed(12L, "res-split"))
 		)
 
-		val ecReplyBytes = encodeBridge(bridgeProtocol.SubmitElectorateChangeReply(CorrelationId(6.toShort), ElectorateChangeResponse.SuccessfullyChanged))
+		val ecReplyBytes = encodeBridge(bridgeProtocol.SubmitElectorateChangeReply(CorrelationId(6.toShort), ElectorateChangeResponse.SuccessfullyChanged(1L)))
 		intercept[Deserializer.InvalidDiscriminatorException] {
 			decodeWith(ecReplyBytes, clientProtocol.commandClientResponseDeserializer)
 		}

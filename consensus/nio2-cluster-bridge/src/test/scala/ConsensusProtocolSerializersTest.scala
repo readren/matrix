@@ -355,8 +355,8 @@ class ConsensusProtocolSerializersTest extends ScalaCheckSuite {
 
 	test("ElectorateChangeResponse round-trip serialization for all enum cases") {
 		val cases: List[ElectorateChangeResponse[String]] = List(
-			ElectorateChangeResponse.SuccessfullyChanged,
-			ElectorateChangeResponse.AlreadyChanged,
+			ElectorateChangeResponse.SuccessfullyChanged(42L),
+			ElectorateChangeResponse.AlreadyChanged(17L),
 			ElectorateChangeResponse.WaitGhostLeaderIsDemoted(ListSet("n1", "n2")),
 			ElectorateChangeResponse.AnotherChangeInProgress("in-prog-1", Set("n2", "n3"), ListSet("n1")),
 			ElectorateChangeResponse.AskTheLeader(ListSet("leader1", "peer2")),

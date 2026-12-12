@@ -86,7 +86,7 @@ graph TD
 
 This section catalogs architectural enhancements, specialized adapters, and convenience features that provide concrete performance, ergonomics, or determinism advantages under advanced deployment topologies, but are deferred until concrete consumer components require them:
 
-- **Consensus Snapshot Concurrency Governor & Elastic Transport Streaming Pool**: Relocated alongside Optimization `O8` (`Pooled ByteSink.Allocator`) into the [Transport Optimization & Cleanup Backlog](backlog-transport-optimizations.md) so multi-shard concurrency governance ($K$ concurrent transfers) and node-wide direct/heap buffer pooling are designed together once Multi-Raft sharding (`M-D`) establishes shard concurrency bounds.
+- **Consensus Snapshot Concurrency Governor & Elastic Transport Streaming Pool**: Relocated alongside Optimization `O8` (`Pooled ByteSink.Allocator`) into the [Transport Optimization & Cleanup Backlog](backlog-transport-optimizations.md) so multi-shard concurrency governance ( $K$ concurrent transfers) and node-wide direct/heap buffer pooling are designed together once Multi-Raft sharding (`M-D`) establishes shard concurrency bounds.
 
 ---
 

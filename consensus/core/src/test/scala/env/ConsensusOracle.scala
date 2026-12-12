@@ -112,16 +112,24 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 					otherRec match {
 						case None => ()
 						case otherNodeCommittedRecord: Record =>
+							val recordIndex = recordIndexBase0 + 1L
 							if recordIndexBase0 < thisNodeCommitted.size then {
 								thisNodeCommitted(recordIndexBase0) match {
 									case None => ()
 									case leaderCommittedRecord: Record =>
 										if leaderCommittedRecord != otherNodeCommittedRecord then {
-											throw new AssertionError(s"Node $otherId has a committed record at index ${recordIndexBase0 + 1} that differs from the record of current leader ${node.myId}, breaking Leader Completeness: $otherId -> $otherNodeCommittedRecord; ${node.myId} -> $leaderCommittedRecord")
+											throw new AssertionError(s"Node $otherId has a committed record at index $recordIndex that differs from the record of current leader ${node.myId}, breaking Leader Completeness: $otherId -> $otherNodeCommittedRecord; ${node.myId} -> $leaderCommittedRecord")
 										}
 								}
 							} else if otherNodeCommittedRecord.term <= at then {
-								throw new AssertionError(s"Node $otherId has more committed records with term <= $at than current leader ${node.myId}, breaking Leader Completeness.")
+								if recordIndex >= mem.firstEmptyRecordIndex then {
+									throw new AssertionError(s"Node $otherId has committed record at index $recordIndex (term ${otherNodeCommittedRecord.term} <= $at) missing from leader ${node.myId}'s log (firstEmptyRecordIndex=${mem.firstEmptyRecordIndex}), breaking Leader Completeness.")
+								} else if recordIndex >= thisNodeLogBufferOffset then {
+									val leaderLogRecord = mem.getRecordAt(recordIndex)
+									if leaderLogRecord != otherNodeCommittedRecord then {
+										throw new AssertionError(s"Node $otherId has committed record at index $recordIndex that differs from leader ${node.myId}'s log record, breaking Leader Completeness: $otherId -> $otherNodeCommittedRecord; ${node.myId} -> $leaderLogRecord")
+									}
+								}
 							}
 					}
 				}

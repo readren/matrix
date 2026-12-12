@@ -3,7 +3,7 @@ type: "Concept"
 title: "Consensus Simulation & Test Framework"
 description: "Architecture, three-tier boundary, modular subsystems, two-tier discrete step dispatching, adversarial channel selection, decoupled virtual clocks, and deterministic replay journal of the consensus test framework."
 tags: [ "user-guide", "consensus", "testing" ]
-timestamp: "2026-12-05T19:30:00Z"
+timestamp: "2026-12-11T18:48:00Z"
 ---
 
 # Consensus Simulation & Test Framework
@@ -62,7 +62,7 @@ The simulation infrastructure is decomposed into dedicated, single-responsibilit
 - **`AdversarialPacketPicker`**: Implements the adversarial channel selection strategy, combining continuous log-uniform node affinity drift across shifted exponential epochs with semantic RPC head-packet weighting to maximize race
   condition coverage while strictly preserving point-to-point FIFO delivery.
 - **`ConsensusEnvironment`**: Serves as the composition facade coordinating all subsystems (`network`, `clock`, `storage`, `nodes`, `controlPlane`, `journal`, `oracle`) while exposing top-level convenience delegates for test suites.
-- **`ConsensusEnvironmentClients`**: Provides Tier 2 deterministic simulation adapters (`EnvClusterCommandClientSdm` and `EnvClusterAdminClientSdm`) that wire the production cluster-aware client SDMs (`ClusterCommandClientSdm` and `ClusterAdminClientSdm`) onto `StepDoer` and virtual-step wake-up timers (`StepWakeUpScheduler`) over `ConsensusEnvironment`'s client command and electorate-change gateways, tracking concurrent and retried attempts independently while upholding `requestId` preservation across retries.
+- **`ConsensusEnvironmentClients`**: Provides Tier 2 deterministic simulation adapters (`EnvClusterCommandClientSdm` and `EnvClusterAdminClientSdm`) that wire the production cluster-aware client SDMs (`ClusterCommandClientSdm` and `ClusterAdminClientSdm`) onto `StepDoer` and virtual-step wake-up timers (`StepWakeUpScheduler`) over `ConsensusEnvironment`'s client command and electorate-change gateways, driving both targeted chaos suites and large-scale property-based simulation while tracking concurrent and retried attempts independently, upholding `requestId` preservation across retries, and exposing non-intrusive submission deadline-progress and backoff-round telemetry at the adapter boundary for partition governance without breaking production client SDM encapsulation.
 
 ## 4. Two-Tier Discrete Step Dispatcher (Hierarchical Process Stepper)
 
@@ -89,9 +89,9 @@ If only one domain contains active entities, that domain is chosen unconditional
 
 Once a domain is selected, the dispatcher selects uniformly among all active entities within that domain:
 
-- **Compute Domain Execution**: The dispatcher selects uniformly among all active nodes ($P (n_i) = \frac{1}{|ActiveNodes|}$). The selected node executes one discrete "CPU cycle":
+- **Compute Domain Execution**: The dispatcher selects uniformly among all active nodes ( $P (n_i) = \frac{1}{|ActiveNodes|}$). The selected node executes one discrete "CPU cycle":
   - **Sequencer Progress**: If the node has a runnable task enqueued in its single-threaded sequencer, it executes exactly one runnable.
-  - **Local Clock Progression**: Any active retry timer registered by this node decrements its remaining tick counter by a normalized cycle quantum ($\delta_{\text{node}}$).
+  - **Local Clock Progression**: Any active retry timer registered by this node decrements its remaining tick counter by a normalized cycle quantum ( $\delta_{\text{node}}$).
   - **Timer Maturity**: If an active timer's remaining tick counter reaches zero, its registered callback is enqueued into the node's sequencer queue for subsequent execution.
 - **Network Domain Execution**: The dispatcher selects among all non-empty directional channels using an adversarial channel selection strategy (`AdversarialPacketPicker`) that samples channels proportionally based on continuous log-uniform
   node affinity drift and semantic head-packet weights. The selected channel consumes strictly its head packet, enforcing the per-channel FIFO invariant:
@@ -119,20 +119,20 @@ The strategy combines two orthogonal mechanisms into a single composite channel 
    with $L_{\min} = 20$, $\bar{L} = 60$, and $L_{\max} = 200$ steps. At the boundary of each epoch, every node $n \in Nodes$ independently samples a continuous multiplier $X_n \sim \text{Uniform} (-3.0, 1.0)$
    yielding $A_n = 2^{X_n} \in [0.125, 2.0]$. This unconstrained distribution allows zero, one, or multiple stragglers and accelerated nodes to emerge naturally per epoch with up to $16\times$ speed disparity between peers.
 2. **Semantic Head-Packet Weighting**: Evaluates the head packet of each directional channel against known consensus vulnerability boundaries:
-    - **Quiescence Barrier Suppression ($0.05\times$)**: Delays `PermitQuiescence` to extend the `RETIRING` role tenure, allowing client commands and election ballots to strike the retiree before departure.
+    - **Quiescence Barrier Suppression ( $0.05\times$)**: Delays `PermitQuiescence` to extend the `RETIRING` role tenure, allowing client commands and election ballots to strike the retiree before departure.
     - **Learner Catch-up Throttling ($0.10\times$)**: Throttles `AppendRecords` to nodes in `RETIRING` or `JOINING`, widening replication lag and reliably provoking log compaction lapping and `InstallSnapshot` fallbacks.
-    - **Current-Term Barrier Stalling ($0.20\times$)**: Delays acknowledgment of the leader's current-term entry to test Raft §5.4.2 transitive commitment barriers under active client write traffic.
-    - **Joint Quorum Skew ($0.25\times$)**: Delays append acknowledgments from $C_{\text{new}}$ during uncommitted joint consensus to stress asymmetric dual-quorum progress.
-    - **Pre-Vote Discovery Baiting ($2.00\times$)**: Prioritizes `StateInfo` responses from non-leading nodes to bait uncoordinated participants into launching doomed candidate campaigns.
-    - **Snapshot Delivery Acceleration ($2.00\times$)**: Accelerates snapshot ingestion once lapping occurs to verify state machine adoption.
-    - **Election Contention ($3.00\times$)**: Accelerates `RequestBallot` delivery before incumbent leaders can assert tenure.
-    - **Baseline Normal Traffic ($1.00\times$)**: Serves as the normalized reference flow.
+    - **Current-Term Barrier Stalling ( $0.20\times$)**: Delays acknowledgment of the leader's current-term entry to test Raft §5.4.2 transitive commitment barriers under active client write traffic.
+    - **Joint Quorum Skew ( $0.25\times$)**: Delays append acknowledgments from $C_{\text{new}}$ during uncommitted joint consensus to stress asymmetric dual-quorum progress.
+    - **Pre-Vote Discovery Baiting ( $2.00\times$)**: Prioritizes `StateInfo` responses from non-leading nodes to bait uncoordinated participants into launching doomed candidate campaigns.
+    - **Snapshot Delivery Acceleration ( $2.00\times$)**: Accelerates snapshot ingestion once lapping occurs to verify state machine adoption.
+    - **Election Contention ( $3.00\times$)**: Accelerates `RequestBallot` delivery before incumbent leaders can assert tenure.
+    - **Baseline Normal Traffic ( $1.00\times$)**: Serves as the normalized reference flow.
 
 ### Composite Weight Formulation & Invariants
 
 For each active non-empty channel $c_{i \to j}$, the composite sampling weight is formulated as:
 $$\text{Weight} (c_{i \to j}) = \max \left (1.0, \; 100.0 \times S (P, j) \times A_i \times A_j \right)$$
-The dispatcher samples among active channels proportionally to their composite weights ($\frac{\text{Weight} (c)}{\sum \text{Weight}}$).
+The dispatcher samples among active channels proportionally to their composite weights ( $\frac{\text{Weight} (c)}{\sum \text{Weight}}$).
 
 - **Strict Channel FIFO Invariant**: The picker arbitrates exclusively among *channels*, never individual packets within a queue. Dispatched channels consume strictly their head packet via `deliverNext(from, to)`, ensuring zero out-of-order
   delivery on point-to-point connections.
@@ -163,7 +163,7 @@ timers. Timers mature independently during node CPU cycles and enqueue their cal
 
 ### $O (1)$ Quiescence Fast-Forwarding
 
-When all directional network channels are empty and no node possesses pending sequencer tasks, but active timers remain registered across the cluster, the system is quiescent and waiting for timeout expiration.
+When all directional network channels are empty, no node possesses pending sequencer tasks, and Tier 2 client adapter sequencers have drained all runnable tasks, but active node timers remain registered across the cluster, the system is quiescent and waiting for timeout expiration. Guarding fast-forwarding solely on runnable client sequencer tasks—rather than on in-flight client attempts or scheduled client backoff steps—prevents premature clock skips before client callbacks are dispatched while keeping client step polling decoupled when nodes are partitioned or offline.
 
 Rather than stepping idle compute cycles, the simulation harness evaluates the global timer state:
 
@@ -189,10 +189,7 @@ The framework supports dynamic cluster reconfiguration and rigorous safety verif
   reconfiguration proposals incorporate offline nodes, the administrative control plane bootstraps them dynamically (`startDynamicNode`) and broadcasts updated peer views to surviving participants.
 - **Terminal Quiescence Irreversibility**: Quiescence is terminal and irreversible (`isDown = true`, `_participant = null`). Quiesced nodes are never automatically restarted; their release events notify `controlPlane.onNodeQuiesced` to
   update surviving peer views.
-- **Graceful Teardown Fault Injection & Two-Tier Disarm Safeguard**: During cluster graceful shutdown via an empty electorate proposal, network partition faults remain active across two distinct governance tiers. In the pre-commit proposal
-  phase, partitions are disarmed only if external client coordination attempts exceed half of the configured budget, preventing client-level election starvation. In the post-commit retirement phase, partitions continue to cycle and sever
-  channels during log catch-up and quiescence authorization until internal protocol retries reach half of the leader's retry quota, ensuring exhaustive fault testing of the two-phase retirement protocol while guaranteeing that remaining
-  attempts execute in a healed network to prevent false-positive peer abandonment.
+- **Graceful Teardown Fault Injection & Two-Tier Disarm Safeguard**: During cluster graceful shutdown via an empty electorate proposal, network partition faults remain active across two distinct governance tiers. In the pre-commit proposal phase, partitions are disarmed once the active shutdown submission elapses past half of its end-to-end request deadline budget (or reaches half of its conflict-retry budget when contending with an overlapping in-progress reconfiguration), preventing client-level election starvation without coupling partition control to internal client retry counters. In the post-commit retirement phase, partitions continue to cycle and sever channels during log catch-up and quiescence authorization until internal protocol retries reach half of the leader's retry quota, ensuring exhaustive fault testing of the two-phase retirement protocol while guaranteeing that remaining attempts execute in a healed network to prevent false-positive peer abandonment.
 - **Continuous Per-Step Invariant Verification**: Core consensus invariants—including Leader Uniqueness (at most one leader per term), State Machine Safety (identical committed log entries produce identical state machine states), and Log
   Matching (identical index and term imply identical prefix history)—are asserted after every single discrete simulation step. When an invariant is violated, the simulation halts immediately at the exact causal step that caused the
   divergence.

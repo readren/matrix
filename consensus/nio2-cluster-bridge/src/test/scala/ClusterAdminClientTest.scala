@@ -1,6 +1,7 @@
 package readren.consensus
 package nio2
 
+import ClusterAdminClientSdm.ElectorateChangeOutcome
 import munit.FunSuite
 import readren.common.{BlockingIoExecutor, Maybe}
 import readren.consensus.protocol.*
@@ -164,8 +165,9 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			val follower = new ScriptedAdminParticipantServer("node-follower", serverGroup, { (_, _, _) =>
 				Maybe.some(ElectorateChangeResponse.AskTheLeader(ListSet("node-leader", "node-follower")))
 			})
-			val leader = new ScriptedAdminParticipantServer("node-leader", serverGroup, { (_, _, _) =>
-				Maybe.some(ElectorateChangeResponse.SuccessfullyChanged)
+			val leader = new ScriptedAdminParticipantServer("node-leader", serverGroup, { (reqId, _, _) =>
+				if reqId == "req-1" then Maybe.some(ElectorateChangeResponse.SuccessfullyChanged(3L))
+				else Maybe.some(ElectorateChangeResponse.SuccessfullyChanged(5L))
 			})
 			val addresses = Map("node-follower" -> follower.address, "node-leader" -> leader.address).withDefaultValue(closedLoopbackAddress())
 			val sequencer = provider.provide("admin-client-redirect")
@@ -173,21 +175,21 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			val client = new clientSdm.ClusterAdminClient(ListSet("node-follower"))
 
 			try {
-				val firstPromise = Promise[ElectorateChangeResponse[String]]()
+				val firstPromise = Promise[ElectorateChangeOutcome[String]]()
 				clientSdm.sequencer.run {
 					client.requestElectorateChange("req-1", Set("node-leader", "node-new")).andThen(firstPromise.success, firstPromise.failure)
 				}
-				assertEquals(Await.result(firstPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(firstPromise.future, 5.seconds), ElectorateChangeOutcome.Changed(3L))
 				assertEquals(readLeaderHint(clientSdm.sequencer)(client.currentLeaderHint), Maybe.some("node-leader"))
 				assertEquals(follower.receivedRequests.size(), 1)
 				assertEquals(leader.receivedRequests.size(), 1)
 
 				// Second request excludes node-leader -> sticky hint hits node-leader directly, then clears upon commit.
-				val secondPromise = Promise[ElectorateChangeResponse[String]]()
+				val secondPromise = Promise[ElectorateChangeOutcome[String]]()
 				clientSdm.sequencer.run {
 					client.requestElectorateChange("req-2", Set("node-new", "node-other")).andThen(secondPromise.success, secondPromise.failure)
 				}
-				assertEquals(Await.result(secondPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(secondPromise.future, 5.seconds), ElectorateChangeOutcome.Changed(5L))
 				assertEquals(readLeaderHint(clientSdm.sequencer)(client.currentLeaderHint), Maybe.empty)
 				assertEquals(follower.receivedRequests.size(), 1)
 				assertEquals(leader.receivedRequests.size(), 2)
@@ -216,7 +218,7 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 				} else if reqId == "req-conflict" then {
 					Maybe.some(ElectorateChangeResponse.AnotherChangeInProgress("req-active", Set("node-1", "node-new-leader"), ListSet("node-new-leader")))
 				} else {
-					Maybe.some(ElectorateChangeResponse.AlreadyChanged)
+					Maybe.some(ElectorateChangeResponse.AlreadyChanged(7L))
 				}
 			})
 
@@ -237,20 +239,20 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			val client = new clientSdm.ClusterAdminClient(ListSet("node-1"))
 
 			try {
-				val reconcilePromise = Promise[ElectorateChangeResponse[String]]()
+				val reconcilePromise = Promise[ElectorateChangeOutcome[String]]()
 				clientSdm.sequencer.run {
 					client.requestElectorateChange("req-reconcile", Set("node-new-leader", "node-observer")).andThen(reconcilePromise.success, reconcilePromise.failure)
 				}
-				assertEquals(Await.result(reconcilePromise.future, 5.seconds), ElectorateChangeResponse.AlreadyChanged)
+				assertEquals(Await.result(reconcilePromise.future, 5.seconds), ElectorateChangeOutcome.AlreadyChanged(7L))
 				assertEquals(readLeaderHint(clientSdm.sequencer)(client.currentLeaderHint), Maybe.some("node-new-leader"))
 
-				val conflictPromise = Promise[ElectorateChangeResponse[String]]()
+				val conflictPromise = Promise[ElectorateChangeOutcome[String]]()
 				clientSdm.sequencer.run {
 					client.requestElectorateChange("req-conflict", Set("node-1", "node-observer")).andThen(conflictPromise.success, conflictPromise.failure)
 				}
 				assertEquals(
 					Await.result(conflictPromise.future, 5.seconds),
-					ElectorateChangeResponse.AnotherChangeInProgress("req-active", Set("node-1", "node-new-leader"), ListSet("node-new-leader"))
+					ElectorateChangeOutcome.ConflictingChangeInProgress("req-active", Set("node-1", "node-new-leader"))
 				)
 			} finally {
 				client.close()
@@ -299,7 +301,7 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 	testWithSchedulingProvider("ClusterAdminClient executes contactAddressOf off sequencer") { provider =>
 		withChannelGroup { serverGroup =>
 			val server = new ScriptedAdminParticipantServer("node-single", serverGroup, { (_, _, _) =>
-				Maybe.some(ElectorateChangeResponse.SuccessfullyChanged)
+				Maybe.some(ElectorateChangeResponse.SuccessfullyChanged(1L))
 			})
 			val sequencer = provider.provide("admin-client-isolation")
 			val calledOnSequencer = new AtomicBoolean(false)
@@ -315,11 +317,11 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			val client = new clientSdm.ClusterAdminClient(ListSet("node-single"))
 
 			try {
-				val resultPromise = Promise[ElectorateChangeResponse[String]]()
+				val resultPromise = Promise[ElectorateChangeOutcome[String]]()
 				clientSdm.sequencer.run {
 					client.requestElectorateChange("req-iso", Set("node-single")).andThen(resultPromise.success, resultPromise.failure)
 				}
-				assertEquals(Await.result(resultPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(resultPromise.future, 5.seconds), ElectorateChangeOutcome.Changed(1L))
 				assert(addressResolvedLatch.await(2, TimeUnit.SECONDS))
 				assert(!calledOnSequencer.get(), "contactAddressOf must never execute inline on sequencer")
 			} finally {
@@ -367,6 +369,75 @@ class ClusterAdminClientTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			} finally {
 				client.close()
 				silentServer.close()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("ClusterAdminClient settles promptly with AllKnownParticipantsStopped when all loopback peers reply Stopped") { provider =>
+		withChannelGroup { serverGroup =>
+			val server1 = new ScriptedAdminParticipantServer("node-1", serverGroup, { (_, _, _) =>
+				Maybe.some(ElectorateChangeResponse.Stopped(ListSet.empty))
+			})
+			val server2 = new ScriptedAdminParticipantServer("node-2", serverGroup, { (_, _, _) =>
+				Maybe.some(ElectorateChangeResponse.Stopped(ListSet.empty))
+			})
+			val addresses = Map("node-1" -> server1.address, "node-2" -> server2.address).withDefaultValue(closedLoopbackAddress())
+			val sequencer = provider.provide("admin-client-all-stopped")
+			val config = Nio2ClusterAdminClientSdm.Config(
+				transportConfig = ClusterBridgeConfig(connectTimeout = 500L),
+				requestTimeout = 8000L
+			)
+			val clientSdm = new TestAdminClientSdm(sequencer, addresses, config)
+			val client = new clientSdm.ClusterAdminClient(ListSet("node-1", "node-2"))
+
+			try {
+				val outcomePromise = Promise[ElectorateChangeOutcome[String]]()
+				clientSdm.sequencer.run {
+					client.requestElectorateChange("req-stopped", Set.empty).andThen(outcomePromise.success, outcomePromise.failure)
+				}
+				val outcome = Await.result(outcomePromise.future, 3.seconds)
+				assertEquals(outcome, ElectorateChangeOutcome.AllKnownParticipantsStopped(ListSet("node-1", "node-2")))
+				assertEquals(server1.receivedRequests.size(), 1)
+				assertEquals(server2.receivedRequests.size(), 1)
+			} finally {
+				client.close()
+				server1.close()
+				server2.close()
+			}
+		}
+	}
+
+	testWithSchedulingProvider("ClusterAdminClient does not emit AllKnownParticipantsStopped when Stopped is mixed with connection refusal") { provider =>
+		withChannelGroup { serverGroup =>
+			val stoppedServer = new ScriptedAdminParticipantServer("node-1", serverGroup, { (_, _, _) =>
+				Maybe.some(ElectorateChangeResponse.Stopped(ListSet.empty))
+			})
+			val deadAddress = closedLoopbackAddress()
+			val addresses = Map("node-1" -> stoppedServer.address, "node-2" -> deadAddress).withDefaultValue(deadAddress)
+			val sequencer = provider.provide("admin-client-mixed-stopped-error")
+			val config = Nio2ClusterAdminClientSdm.Config(
+				transportConfig = ClusterBridgeConfig(connectTimeout = 80L, watchdogTickInterval = 20L),
+				requestTimeout = 500L,
+				initialRetryDelay = 15L,
+				maxRetryDelay = 40L
+			)
+			val clientSdm = new TestAdminClientSdm(sequencer, addresses, config)
+			val client = new clientSdm.ClusterAdminClient(ListSet("node-1", "node-2"))
+
+			try {
+				val failurePromise = Promise[Throwable]()
+				clientSdm.sequencer.run {
+					client.requestElectorateChange("req-mixed", Set.empty).andThen(
+						res => failurePromise.failure(new AssertionError(s"Expected TimeoutException, got $res")),
+						err => failurePromise.success(err)
+					)
+				}
+				val failure = Await.result(failurePromise.future, 5.seconds)
+				assert(failure.isInstanceOf[TimeoutException], s"Expected TimeoutException, got $failure")
+				assert(stoppedServer.receivedRequests.size() >= 2, s"Expected retries across rounds, got ${stoppedServer.receivedRequests.size()}")
+			} finally {
+				client.close()
+				stoppedServer.close()
 			}
 		}
 	}

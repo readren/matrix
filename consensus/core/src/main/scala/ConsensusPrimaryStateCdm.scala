@@ -349,7 +349,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 				} else {
 					if compareIndex <= commitIndex then compareIndex = commitIndex + 1
 					// If the local log has records with lower terms than the inquirer's term that are not in the batch, truncate them.
-					if compareIndex < workspace.firstEmptyRecordIndex && workspace.getRecordAt(compareIndex).term < term then {
+					if term >= workspace.getCurrentTerm && compareIndex < workspace.firstEmptyRecordIndex && workspace.getRecordAt(compareIndex).term < term then {
 						isMutated = true
 						workspace.truncateSuffix(compareIndex)
 					}
@@ -395,7 +395,6 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		def withLogReplaced(term: Term, snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record])(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			workspace.resetLog(snapshot, tailRecords)
 			if term > workspace.getCurrentTerm then workspace.setTermAndVote(term, Maybe.empty)
-			else workspace.setCurrentTerm(term)
 			saveWorkspace()
 		}
 

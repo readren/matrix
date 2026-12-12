@@ -51,11 +51,6 @@ class SimulatedControlPlane(env: ConsensusEnvironment) {
 		_inFlightTarget = None
 	}
 
-	/** Records the authoritative exclusion of a participant from the presumed active electorate. */
-	def onParticipantExcluded(participantId: NodeId): Unit = {
-		_presumedActiveParticipants -= participantId
-	}
-
 	/** Administratively informs `targetNode` of the updated set of probable consensus participants.
 	 *
 	 * Directly enqueues a sequential task on `targetNode`'s [[StepDoer]] to update its

@@ -70,16 +70,16 @@ The `SchedulingExtension` and `ScheduledFluxExtension` traits extend `Doer` with
       `pollEmptyDoerWithEarliestElapsedSchedule`). Concurrent updates to schedules programmed after a worker thread has popped a doer are subject to standard race conditions (i.e. they do not preempt a popped doer's dispatched runnables).
 * **Timer Timing Precision & Rounding Proof**:
   To ensure that a scheduled task is never executed earlier than expected (i.e. actual execution delay is $\ge$ requested delay), matrix uses a strict combination of rounding up during scheduling and rounding down during polling:
-    * **Design Goal**: The actual execution time $T_{\text{actual}}$ must satisfy $T_{\text{actual}} \ge T_{\text{expected}}$ where $T_{\text{expected}} = T_{\text{start}} + D$ ($T_{\text{start}}$ is the request time, $D$ is the delay). The
+    * **Design Goal**: The actual execution time $T_{\text{actual}}$ must satisfy $T_{\text{actual}} \ge T_{\text{expected}}$ where $T_{\text{expected}} = T_{\text{start}} + D$ ( $T_{\text{start}}$ is the request time, $D$ is the delay). The
       overshoot error $T_{\text{actual}} - T_{\text{expected}}$ should be as small as possible but never negative.
-    * **Scheduling Rounding**: Target time is scheduled using `currentTimeRoundedUp` ($\lceil T \rceil$):
+    * **Scheduling Rounding**: Target time is scheduled using `currentTimeRoundedUp` ( $\lceil T \rceil$):
       $$T_{\text{scheduled}} = \lceil T_{\text{start}} \rceil + D$$
-    * **Polling & Sleeping Rounding**: Worker threads check for expiration and sleep duration using `currentTimeRoundedDown` ($\lfloor T \rfloor$):
+    * **Polling & Sleeping Rounding**: Worker threads check for expiration and sleep duration using `currentTimeRoundedDown` ( $\lfloor T \rfloor$):
       $$\lfloor T_{\text{actual}} \rfloor \ge T_{\text{scheduled}} \iff T_{\text{actual}} \ge T_{\text{scheduled}}$$
     * **Mathematical Proof**:
       Since $T_{\text{actual}} \ge T_{\text{scheduled}}$, substituting the formula yields:
       $$T_{\text{actual}} \ge \lceil T_{\text{start}} \rceil + D$$
-      Since the ceiling of any real number is greater than or equal to the number itself ($\lceil T \rceil \ge T$), we have:
+      Since the ceiling of any real number is greater than or equal to the number itself ( $\lceil T \rceil \ge T$), we have:
       $$T_{\text{actual}} \ge T_{\text{start}} + D = T_{\text{expected}}$$
       $$T_{\text{actual}} - T_{\text{expected}} \ge 0 \quad (\text{Never negative})$$
       Moreover, the maximum overshoot is bounded by the ceiling rounding error:
@@ -103,7 +103,7 @@ When configuring execution environments, select the `DoerProvider` implementatio
 * **CooperativeContainedPollingSchedulerDp (Contained Polling)**:
     * **Workload**: Like `Local`, it is suited for general-use cooperative scheduling. Unlike `Local`, it is optimal when timers are frequently canceled and memory must be reclaimed immediately.
     * **Pros**: Like `Local` (and unlike `Sharded`, `Flat`, and `Hierarchical`), it partitions priority heaps thread-locally per worker to eliminate global lock contention. Like `Local`, it avoids cross-thread queue synchronization by
-      scheduling directly on the worker thread currently executing the doer. Unlike `Local`, it reclaims memory from canceled schedules immediately ($O (1)$ cleanup) when canceled on the worker executing the parent doer.
+      scheduling directly on the worker thread currently executing the doer. Unlike `Local`, it reclaims memory from canceled schedules immediately ( $O (1)$ cleanup) when canceled on the worker executing the parent doer.
     * **Cons**: Like `Local`, worker queues are populated dynamically, which can lead to queue-load drift across workers. Like `Local`, scheduling from non-worker threads requires delegating the operation through the doer's execution queue.
     * **Comparison**: Like `Local`, it partitions scheduling heaps per worker thread and uses identical internal delegation for scheduling from non-worker threads. Unlike `Local`, cancellation immediately removes the schedule from the
       priority queue if called from the worker thread that owns it.

@@ -13,7 +13,7 @@ import scribe.message.LoggableMessage
 import scribe.modify.LogModifier
 import scribe.output.TextOutput
 import scribe.throwable.TraceLoggableMessage
-import scribe.{LogRecord, Priority}
+import scribe.{Level, LogRecord, Priority}
 
 import java.util.Comparator
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
@@ -489,7 +489,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 					// trigger all those duties in their respective node's sequencer
 					for electorateChangeReplies <- sendsElectorateChangeRequests(nodesIds, electorateChangeRequest, nodesIncludedIn(newConfigMask)) do {
-						scribe.info(s"Net: the electorate change request #$electorateChangeRequest sent to each node completed with: ${electorateChangeReplies.mkString("[", ", ", "]")}.")
+						scribe.debug(s"Net: the electorate change request #$electorateChangeRequest sent to each node completed with: ${electorateChangeReplies.mkString("[", ", ", "]")}.")
 					}
 				}
 			}
@@ -518,7 +518,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		/** Sends an electorate change request to each [[Node]] of this [[Net]].
 		 * @return a [[Capture]] of the responses of the [[Node]]s */
 		private def sendsElectorateChangeRequests(targetNodes: Seq[Id], electorateChangeRequest: String, includedParticipants: ListSet[Id]): netSequencer.Capture[ListMap[Id, ElectorateChangeResponse[Id]]] = {
-			scribe.info(s"Net: About to request (#$electorateChangeRequest) a electorate change to $includedParticipants")
+			scribe.debug(s"Net: About to request (#$electorateChangeRequest) a electorate change to $includedParticipants")
 
 			def loop(previousResponses: ListMap[Id, ElectorateChangeResponse[Id]], alreadyTriedNodes: List[Id]): netSequencer.Capture[ListMap[Id, ElectorateChangeResponse[Id]]] = {
 				val remainingTargetNodes = ArrayBuffer.from[Id](targetNodes.filter(n => !alreadyTriedNodes.contains(n)))
@@ -539,7 +539,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 						} else {
 							val previousResponse = previousResponses.last._2
 							previousResponse match {
-								case ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged =>
+								case _: ElectorateChangeResponse.SuccessfullyChanged | _: ElectorateChangeResponse.AlreadyChanged =>
 									Maybe.empty
 								case _: ElectorateChangeResponse.WaitGhostLeaderIsDemoted[_] =>
 									Maybe.empty
@@ -704,7 +704,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 								deadline: RequestDeadline
 							): net.netSequencer.Capture[ResponseToClient] = {
 								val receiverNode = net.getNode(participantId)
-								scribe.info(s"Client: Sent command:${command.serial}, attemptFlag:$attemptFlag, to:${receiverNode.myId}")
+								scribe.debug(s"Client: Sent command:${command.serial}, attemptFlag:$attemptFlag, to:${receiverNode.myId}")
 								net.onBeforeClientCommandSent()
 
 								net.netSequencer
@@ -715,20 +715,20 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 									})
 									.map {
 										case receiverNode.Processed(idx, content) =>
-											scribe.info(s"Client: command `${command.serial}` was processed by ${receiverNode.myId} which replied with `$content`.")
+											scribe.debug(s"Client: command `${command.serial}` was processed by ${receiverNode.myId} which replied with `$content`.")
 											Processed(idx, content)
 										case receiverNode.RedirectTo(otherParticipants) =>
-											scribe.info(s"Client: the follower ${receiverNode.myId} redirected the command `${command.serial}` to the leader ${otherParticipants.headOption.getOrElse("<none>")}.")
+											scribe.debug(s"Client: the follower ${receiverNode.myId} redirected the command `${command.serial}` to the leader ${otherParticipants.headOption.getOrElse("<none>")}.")
 											RedirectTo(otherParticipants)
 										case receiverNode.Unable(nextAttemptFlag, otherParticipants) =>
-											scribe.info(s"Client: the participant ${receiverNode.myId} is unable to process the command `${command.serial}`, nextAttemptFlag=$nextAttemptFlag, otherParticipants=$otherParticipants")
+											scribe.debug(s"Client: the participant ${receiverNode.myId} is unable to process the command `${command.serial}`, nextAttemptFlag=$nextAttemptFlag, otherParticipants=$otherParticipants")
 											Unable(nextAttemptFlag, otherParticipants)
 									}
 							}
 
 							override def scheduleBackoff(wakeUpsDone: Int, deadline: RequestDeadline, callback: () => Unit): WakeUpToken = {
 								if wakeUpsDone >= maxRetries then currentTick = deadline.toRaw
-								else scribe.info(s"Client: The command was tried with all the participants. Retrying all again. Attempts done so far: ${wakeUpsDone + 1}.")
+								else scribe.debug(s"Client: The command was tried with all the participants. Retrying all again. Attempts done so far: ${wakeUpsDone + 1}.")
 								var cancelled = false
 								net.netSequencer.run {
 									if !cancelled && !isClosed() then callback()
@@ -915,10 +915,10 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		def startIfNotRunning(): sequencer.Capture[Unit] = {
 			sequencer.Capture_apply { () =>
 				if isDown || participant.getRoleOrdinal == QUIESCED then {
-					scribe.info(s"node-$myId: about to create the consensus participant service")
+					scribe.debug(s"node-$myId: about to create the consensus participant service")
 					val maybeSeeds = if initialParticipants.contains(myId) then Maybe(initialParticipants) else Maybe.empty
 					_participant = ConsensusParticipant(clusterBridge, storage, machine, maybeSeeds, List(initialNotificationListener, notificationScribe))
-				} else scribe.info(s"node-$myId: service creation skipped because it is already running with role ${participant.getRoleOrdinal}.")
+				} else scribe.debug(s"node-$myId: service creation skipped because it is already running with role ${participant.getRoleOrdinal}.")
 			}
 		}
 
@@ -1054,7 +1054,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 			override def onActiveElectorateChanged(change: ElectorateChange[ParticipantId], changeIndex: RecordIndex, roleOrdinal: RoleOrdinal): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"cluster-$boundParticipantId: onElectorateChanged($change, index=$changeIndex, ${RoleOrdinal_nameOf(roleOrdinal)}) called.")
+				scribe.debug(s"cluster-$boundParticipantId: onElectorateChanged($change, index=$changeIndex, ${RoleOrdinal_nameOf(roleOrdinal)}) called.")
 				if roleOrdinal == LEADER then net.onActiveElectorateChanged(change, changeIndex)
 			}
 
@@ -1115,7 +1115,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			override def getOtherProbableParticipants: ListSet[ParticipantId] = ListSet.from(net.nodesIds) - myId
 
 			override def onQuiesced(motive: Try[String]): Unit = {
-				scribe.info(s"cluster-$myId: `notifyQuiesced` was called with motive=$motive")
+				scribe.debug(s"cluster-$myId: `notifyQuiesced` was called with motive=$motive")
 				net.onNodeQuiesced(thisNode)
 			}
 
@@ -1311,7 +1311,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 			override def release(): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
-				scribe.info(s"workspace-$myId: was released")
+				scribe.debug(s"workspace-$myId: was released")
 				val remaining = logBuffer.toArray
 				logBuffer.clear()
 				discardEvicted(remaining, Array.empty[Record])
@@ -1359,69 +1359,69 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		object notificationScribe extends NotificationListener {
 			override def onStarting(previous: RoleOrdinal): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: is starting.")
+				scribe.debug(s"scribe-$myId: is starting.")
 			}
 
 			override def onStarted(previous: RoleOrdinal, term: Term, initialElectorateChange: ElectorateChange[ParticipantId], isSeed: Boolean): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: completed the start-up with: previousRole=$previous, term=$term, initialElectorateChange=$initialElectorateChange, isSeed=$isSeed")
+				scribe.debug(s"scribe-$myId: completed the start-up with: previousRole=$previous, term=$term, initialElectorateChange=$initialElectorateChange, isSeed=$isSeed")
 			}
 
 			override def onBecameQuiesced(previous: RoleOrdinal, term: Term, motive: Try[String]): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became quiesced from ${RoleOrdinal_nameOf(previous)} during term $term because $motive.")
+				scribe.debug(s"scribe-$myId: became quiesced from ${RoleOrdinal_nameOf(previous)} during term $term because $motive.")
 			}
 
 			override def onJoining(previous: RoleOrdinal): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: is catching-up to join.")
+				scribe.debug(s"scribe-$myId: is catching-up to join.")
 			}
 
 			override def onBecameIsolated(previous: RoleOrdinal, term: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became isolated from ${RoleOrdinal_nameOf(previous)} during term $term.")
+				scribe.debug(s"scribe-$myId: became isolated from ${RoleOrdinal_nameOf(previous)} during term $term.")
 			}
 
 			override def onBecameCandidate(previous: RoleOrdinal, term: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became candidate from ${RoleOrdinal_nameOf(previous)} during term $term.")
+				scribe.debug(s"scribe-$myId: became candidate from ${RoleOrdinal_nameOf(previous)} during term $term.")
 			}
 
 			override def onBecameFollower(previous: RoleOrdinal, term: Term, leaderId: ParticipantId): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became follower of $leaderId from ${RoleOrdinal_nameOf(previous)} during term $term")
+				scribe.debug(s"scribe-$myId: became follower of $leaderId from ${RoleOrdinal_nameOf(previous)} during term $term")
 			}
 
 			override def onBecameLeader(previous: RoleOrdinal, term: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became leader of term $term from ${RoleOrdinal_nameOf(previous)}")
+				scribe.debug(s"scribe-$myId: became leader of term $term from ${RoleOrdinal_nameOf(previous)}")
 			}
 
 			override def onAbdicating(term: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: is handing off the leadership. The term $term is over.")
+				scribe.debug(s"scribe-$myId: is handing off the leadership. The term $term is over.")
 			}
 
 			override def onRetiring(previous: RoleOrdinal, term: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: became retiree from ${RoleOrdinal_nameOf(previous)} at @$term.")
+				scribe.debug(s"scribe-$myId: became retiree from ${RoleOrdinal_nameOf(previous)} at @$term.")
 			}
 
 			override def onRoleLeft(left: RoleOrdinal, term: Term): Unit = ()
 
 			override def onCommitIndexChanged(previous: RecordIndex, current: RecordIndex, as: RoleOrdinal, at: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: commitIndex changed from $previous to $current as ${RoleOrdinal_nameOf(as)} @$at}")
+				scribe.debug(s"scribe-$myId: commitIndex changed from $previous to $current as ${RoleOrdinal_nameOf(as)} @$at}")
 			}
 
 			override def onCommandApplied(appliedCommandIndex: RecordIndex, appliedCommandTerm: Term): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: the command at index $appliedCommandIndex and term $appliedCommandTerm was applied to the state machine.")
+				scribe.debug(s"scribe-$myId: the command at index $appliedCommandIndex and term $appliedCommandTerm was applied to the state machine.")
 			}
 
 			override def onActiveElectorateChanged(currentRole: RoleOrdinal, currentTerm: Term, electorateChangeIndex: RecordIndex, electorateChange: ElectorateChange[ParticipantId]): Unit = {
 				sequencer.checkWithin()
-				scribe.info(s"scribe-$myId: the active electorate has changed: currentBehavior=$currentRole, currentTerm=$currentTerm, changeIndex=$electorateChangeIndex, electorateChange=$electorateChange")
+				scribe.debug(s"scribe-$myId: the active electorate has changed: currentBehavior=$currentRole, currentTerm=$currentTerm, changeIndex=$electorateChangeIndex, electorateChange=$electorateChange")
 			}
 		}
 	}
@@ -1643,6 +1643,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 					if as == LEADER then {
 						// Check that records committed in the past by other nodes are present in the leader's log.
+						val thisNodeMemory = node.storage.memory
 						for nodeIndex <- 0 until clusterSize do {
 							val otherNode = net.getNode(nodeIndex)
 							if otherNode ne node then {
@@ -1651,18 +1652,26 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 									otherNodeCommittedRecord match {
 										case None => ()
 										case otherNodeCommittedRecord: Record =>
+											val recordIndex = recordIndexBase0 + 1L
 											if recordIndexBase0 < thisNodeCommittedRecordsMemory.size then {
 												thisNodeCommittedRecordsMemory(recordIndexBase0) match {
 													case None => ()
 													case leaderCommittedRecord: Record =>
 														if leaderCommittedRecord != otherNodeCommittedRecord then {
-															promise.tryFailure(new AssertionError(s"Node ${otherNode.myId} has a committed record at index ${recordIndexBase0 + 1} that differs from the record of the current leader ${node.myId}, which breaks the \"Leader completeness\" invariant. The committed records of each are: ${otherNode.myId} -> $otherNodeCommittedRecordsMemory; ${node.myId} -> $thisNodeCommittedRecordsMemory"))
+															promise.tryFailure(new AssertionError(s"Node ${otherNode.myId} has a committed record at index $recordIndex that differs from the record of the current leader ${node.myId}, which breaks the \"Leader completeness\" invariant. The committed records of each are: ${otherNode.myId} -> $otherNodeCommittedRecordsMemory; ${node.myId} -> $thisNodeCommittedRecordsMemory"))
 														}
 												}
 											}
-											// If a peer has committed records with higher index than this node commitIndex, then this node was deposed and the missing records must have a higher term.
+											// If a peer has committed records with higher index than this node commitIndex, they must either have a higher term (this node was deposed) or already exist identically in this leader's durable log.
 											else if otherNodeCommittedRecord.term <= at then {
-												promise.tryFailure(new AssertionError(s"Node ${otherNode.myId} has more committed records with term <= the term (term $at) leaded by the current leader ${node.myId},  which breaks the \"Leader completeness\" invariant. The committed records of each are: ${otherNode.myId} -> $otherNodeCommittedRecordsMemory; ${node.myId} -> $thisNodeCommittedRecordsMemory"))
+												if recordIndex >= thisNodeMemory.firstEmptyRecordIndex then {
+													promise.tryFailure(new AssertionError(s"Node ${otherNode.myId} has committed record at index $recordIndex (term ${otherNodeCommittedRecord.term} <= $at) missing from leader ${node.myId}'s log (firstEmptyRecordIndex=${thisNodeMemory.firstEmptyRecordIndex}), which breaks the \"Leader completeness\" invariant."))
+												} else if recordIndex >= thisNodeLogBufferOffset then {
+													val leaderLogRecord = thisNodeMemory.getRecordAt(recordIndex)
+													if leaderLogRecord != otherNodeCommittedRecord then {
+														promise.tryFailure(new AssertionError(s"Node ${otherNode.myId} has committed record at index $recordIndex that differs from leader ${node.myId}'s log record, which breaks the \"Leader completeness\" invariant: ${otherNode.myId} -> $otherNodeCommittedRecord; ${node.myId} -> $leaderLogRecord"))
+													}
+												}
 											}
 									}
 								}
@@ -1743,6 +1752,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 
 	// A property-based test that runs many simulations with varying cluster sizes, starting participants, and random seeds, but *without* injecting electorate changes.
 	test("All invariants must comply - without electorate changes noise".ignore) {
+		scribe.Logger.root.withMinimumLevel(Level.Info).replace()
 		inline val numberOfCommandsToSend = 10
 		PropF.forAllNoShrinkF(
 			Gen.choose(2, 7),
@@ -1770,6 +1780,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 	}
 
 	test("Previous failing cases") {
+		scribe.Logger.root.withMinimumLevel(Level.Info).replace()
 		type FailingCase = (
 			numberOfCommandsToSend: Int,
 			clusterSize: Int,
@@ -1888,6 +1899,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 	// A property-based test that runs many simulations with varying cluster sizes, starting participants, and random seeds.
 	test("All invariants must comply") {
 		// Thread.sleep(20000)
+		scribe.Logger.root.withMinimumLevel(Level.Info).replace()
 		inline val numberOfCommandsToSend = 30
 		PropF.forAllNoShrinkF(
 			Gen.choose(1, 3), // 1, 2, 3; 2, 4, 6; 3, 6, 9; 4, 8, 12; 5, 10, 15

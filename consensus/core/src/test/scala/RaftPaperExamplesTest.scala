@@ -289,8 +289,8 @@ class RaftPaperExamplesTest extends FunSuite {
 
 		// The electorate change completed successfully
 		env.electorateChangeStatus(ccHandle.requestId) match {
-			case ElectorateChangeStatus.Completed(resp) =>
-				assert(resp == ElectorateChangeResponse.SuccessfullyChanged)
+			case ElectorateChangeStatus.Completed(ElectorateChangeResponse.SuccessfullyChanged(electorateIndex)) =>
+				assert(electorateIndex > 0L, s"Expected positive electorateIndex, got $electorateIndex")
 			case other =>
 				fail(s"Expected SuccessfullyChanged, but got $other")
 		}

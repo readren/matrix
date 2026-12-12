@@ -10,9 +10,41 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.immutable.ListSet
 import scala.collection.mutable
 
+/** Companion housing the client-level [[ElectorateChangeOutcome]] ADT returned by [[ClusterAdminClientSdm.ClusterAdminClient.requestElectorateChange]]. */
+object ClusterAdminClientSdm {
+
+	/** Resolved cluster-level outcome of an administrative electorate reconfiguration submitted via [[ClusterAdminClientSdm.ClusterAdminClient.requestElectorateChange]].\
+	 * Transport, deadline, and client lifecycle failures remain on the [[readren.sequencer.Doer.Capture]] failure channel ([[java.util.concurrent.TimeoutException]] or [[java.nio.channels.ClosedChannelException]]). */
+	enum ElectorateChangeOutcome[+P] {
+		/** The requested electorate reconfiguration was durably replicated and committed by the cluster leader.
+		 * @param electorateIndex the committed [[RecordIndex]] of the [[protocol.SoleElectorateChange]] record that established the target electorate. */
+		case Changed(electorateIndex: RecordIndex) extends ElectorateChangeOutcome[Nothing]
+
+		/** The cluster leader already had the requested target electorate committed when the request was evaluated.
+		 * @param electorateIndex the committed [[RecordIndex]] of the [[protocol.SoleElectorateChange]] record corresponding to the already active electorate. */
+		case AlreadyChanged(electorateIndex: RecordIndex) extends ElectorateChangeOutcome[Nothing]
+
+		/** The cluster leader rejected the request because a different electorate reconfiguration is currently in progress (`inProgressRequestId != requestId` and `inProgressTargetParticipants != desiredParticipants`).
+		 * @param inProgressRequestId identifier of the conflicting reconfiguration currently executing on the leader.
+		 * @param inProgressTargetParticipants complete target participant set of the conflicting reconfiguration currently executing on the leader. */
+		case ConflictingChangeInProgress[P](
+			inProgressRequestId: ElectorateChangeRequestId,
+			inProgressTargetParticipants: Set[P]
+		) extends ElectorateChangeOutcome[P]
+
+		/** Every candidate participant contacted across a complete round explicitly replied [[protocol.ElectorateChangeResponse.Stopped]] with zero transport failures, zero timeouts, and zero non-`Stopped` responses.\
+		 * This outcome does not by itself prove that the requested target electorate was committed: callers with authoritative cluster inventory must compare [[stoppedParticipants]] against that inventory to distinguish a completed empty-electorate shutdown (for example after a lost reply) from a stale seed list targeting participants that were retired by an earlier disjoint migration.
+		 * @param stoppedParticipants non-empty, insertion-ordered set of participant identifiers that explicitly returned [[protocol.ElectorateChangeResponse.Stopped]] during the unanimous round. */
+		case AllKnownParticipantsStopped[P](
+			stoppedParticipants: ListSet[P]
+		) extends ElectorateChangeOutcome[P]
+	}
+}
+
 /** Transport-agnostic, clock-free service definition module providing a cluster-aware administrative client dedicated to dynamic electorate reconfiguration ([[ClusterAdminClient.requestElectorateChange]]).\
  * Depends strictly on [[ParticipantIdentityCdm]] (omitting application command and state-machine response types). All routing state transitions, sticky leader affinity, advisory participant discovery, candidate queue management, retry orchestration, and returned [[sequencer.Capture]] completions execute strictly on [[sequencer]], while network transport, deadline accounting, and retry backoff timing are delegated to [[AdminClientTransport]]. */
 trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
+	import ClusterAdminClientSdm.ElectorateChangeOutcome
 
 	/** Execution sequencer confining all electorate-change routing state transitions, retry scheduling callbacks, and returned [[sequencer.Capture]] completions. */
 	val sequencer: Doer
@@ -64,8 +96,8 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 	protected def newAdminClientTransport(isClosed: () => Boolean): AdminClientTransport
 
 	/** Cluster-aware, [[sequencer]]-confined client dedicated to cluster electorate reconfiguration requests.\
-	 * Maintains sticky leader affinity, follows advisory [[ElectorateChangeResponse.AskTheLeader]] redirections without mutating presumed membership on non-terminal hints, reconciles indeterminate `RequestTrackingLost*` responses and `WaitGhostLeaderIsDemoted` / `Excluded` / `Stopped` rotations across participants, retries non-conflicting `AnotherChangeInProgress` notifications via backoff, and returns conflicting `AnotherChangeInProgress` replies promptly to the caller.
-	 * @param seedParticipants non-empty initial set of known cluster participant identifiers used when no leader hint is cached or when advisory candidate lists are exhausted. */
+	 * Maintains sticky leader affinity, follows advisory [[ElectorateChangeResponse.AskTheLeader]] redirections without mutating presumed membership on non-terminal hints, prunes obsolete participants and fallback seeds strictly behind monotonic committed [[RecordIndex]] watermarks, reconciles indeterminate `RequestTrackingLost*` responses and `WaitGhostLeaderIsDemoted` / `Excluded` / `Stopped` rotations across participants, retries non-conflicting `AnotherChangeInProgress` notifications via backoff, settles promptly with [[ClusterAdminClientSdm.ElectorateChangeOutcome.AllKnownParticipantsStopped]] when a complete candidate round unanimously returns `Stopped`, and returns conflicting changes via [[ClusterAdminClientSdm.ElectorateChangeOutcome.ConflictingChangeInProgress]].
+	 * @param seedParticipants non-empty initial set of known cluster participant identifiers used when no leader hint is cached or when advisory candidate lists are exhausted, until superseded by a committed non-empty reconfiguration watermark. */
 	open class ClusterAdminClient(seedParticipants: ListSet[ParticipantId]) {
 		require(seedParticipants.nonEmpty, "seedParticipants must not be empty")
 
@@ -84,6 +116,12 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 		/** Known participant identifiers discovered from [[seedParticipants]], advisory responses, and completed reconfigurations. */
 		private var knownParticipants: ListSet[ParticipantId] = seedParticipants
 
+		/** Fallback participant pool seeded from [[seedParticipants]] and pruned alongside [[knownParticipants]] when a higher committed non-empty reconfiguration watermark is observed. */
+		private var fallbackParticipants: ListSet[ParticipantId] = seedParticipants
+
+		/** Highest committed [[RecordIndex]] observed on terminal [[ElectorateChangeResponse.SuccessfullyChanged]] or [[ElectorateChangeResponse.AlreadyChanged]] replies. */
+		private var highestObservedElectorateIndex: RecordIndex = 0L
+
 		/** All active, non-completed electorate-change requests tracked for orderly shutdown on [[close]]. */
 		private val activeRequests: mutable.ArrayBuffer[PendingElectorateChangeRequest] = mutable.ArrayBuffer.empty
 
@@ -93,15 +131,15 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 			leaderHint
 		}
 
-		/** Submits an electorate reconfiguration request to the consensus cluster, following redirects and reconciling non-terminal outcomes until a terminal outcome ([[ElectorateChangeResponse.SuccessfullyChanged]] or [[ElectorateChangeResponse.AlreadyChanged]]), a conflicting [[ElectorateChangeResponse.AnotherChangeInProgress]], or [[RequestDeadline]] expiration occurs.\
+		/** Submits an electorate reconfiguration request to the consensus cluster, following redirects and reconciling non-terminal outcomes until resolving with a [[ClusterAdminClientSdm.ElectorateChangeOutcome]] ([[ClusterAdminClientSdm.ElectorateChangeOutcome.Changed]], [[ClusterAdminClientSdm.ElectorateChangeOutcome.AlreadyChanged]], [[ClusterAdminClientSdm.ElectorateChangeOutcome.ConflictingChangeInProgress]], or [[ClusterAdminClientSdm.ElectorateChangeOutcome.AllKnownParticipantsStopped]]), or failing on [[RequestDeadline]] expiration or client closure.\
 		 * Must be invoked on [[sequencer]].
 		 * @param requestId unique identifier distinguishing this reconfiguration request.
 		 * @param desiredParticipants complete desired participant set for the target electorate.
-		 * @return a [[sequencer.Capture]] completing with the terminal or conflicting [[ElectorateChangeResponse]], or failing with [[java.util.concurrent.TimeoutException]] or [[java.nio.channels.ClosedChannelException]]. */
+		 * @return a [[sequencer.Capture]] completing with the resolved [[ClusterAdminClientSdm.ElectorateChangeOutcome]], or failing with [[java.util.concurrent.TimeoutException]] or [[java.nio.channels.ClosedChannelException]]. */
 		def requestElectorateChange(
 			requestId: ElectorateChangeRequestId,
 			desiredParticipants: Set[ParticipantId]
-		): sequencer.Capture[ElectorateChangeResponse[ParticipantId]] = {
+		): sequencer.Capture[ElectorateChangeOutcome[ParticipantId]] = {
 			assert(sequencer.isInSequence)
 			if isClosed then sequencer.Failed(new ClosedChannelException())
 			else {
@@ -165,10 +203,35 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 			knownParticipants = knownParticipants ++ participants
 		}
 
-		/** Prepends `participants` ahead of existing [[knownParticipants]] so subsequent rounds probe the newly committed electorate before retired peers. */
-		private def prependKnownParticipants(participants: Set[ParticipantId]): Unit = {
-			// Prepend desiredParticipants ahead of previously known peers so subsequent rounds probe members of the newly committed electorate before retired participants.
-			knownParticipants = ListSet.from(participants) ++ knownParticipants
+		/** Updates [[leaderHint]], [[knownParticipants]], and [[fallbackParticipants]] using the committed [[RecordIndex]] watermark carried by terminal replies.\
+		 * Only a strictly newer watermark may replace [[knownParticipants]] and [[fallbackParticipants]] (and never to an empty set), preventing delayed or reordered replies from an earlier configuration from erasing a newer settled electorate. */
+		private def recordCommittedElectorate(fromPeer: ParticipantId, electorateIndex: RecordIndex, desiredParticipants: Set[ParticipantId]): Unit = {
+			if electorateIndex > highestObservedElectorateIndex then {
+				highestObservedElectorateIndex = electorateIndex
+				// Retain fromPeer as leaderHint only if it remains in the newly committed electorate; a self-excluding leader steps down after commit.
+				if desiredParticipants.contains(fromPeer) then setLeaderHint(fromPeer)
+				else clearLeaderHintIf(fromPeer)
+				if desiredParticipants.nonEmpty then {
+					val committedSet = ListSet.from(desiredParticipants)
+					knownParticipants = committedSet
+					fallbackParticipants = committedSet
+				}
+			} else if electorateIndex == highestObservedElectorateIndex then {
+				// Equal watermark preserves any fresher advisory hints absorbed after an external migration while keeping leaderHint current.
+				if desiredParticipants.contains(fromPeer) then setLeaderHint(fromPeer)
+				else clearLeaderHintIf(fromPeer)
+			}
+			// Stale replies (electorateIndex < highestObservedElectorateIndex) must not alter leaderHint, knownParticipants, or fallbackParticipants.
+		}
+
+		/** Moves `peer` to the tail of [[knownParticipants]] (and [[fallbackParticipants]] if present) without removing it, preserving full candidate coverage across multi-round shutdowns. */
+		private def demoteKnownParticipant(peer: ParticipantId): Unit = {
+			if knownParticipants.size > 1 && knownParticipants.contains(peer) then {
+				knownParticipants = (knownParticipants - peer) + peer
+			}
+			if fallbackParticipants.size > 1 && fallbackParticipants.contains(peer) then {
+				fallbackParticipants = (fallbackParticipants - peer) + peer
+			}
 		}
 
 		/** Removes `peer` from [[knownParticipants]] while preserving at least one known participant for future discovery. */
@@ -185,7 +248,7 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 			val requestId: ElectorateChangeRequestId,
 			val desiredParticipants: Set[ParticipantId],
 			val deadline: RequestDeadline
-		) extends sequencer.Captor[ElectorateChangeResponse[ParticipantId]], sequencer.MonoObserver[ElectorateChangeResponse[ParticipantId]] {
+		) extends sequencer.Captor[ElectorateChangeOutcome[ParticipantId]], sequencer.MonoObserver[ElectorateChangeResponse[ParticipantId]] {
 			/** Participants already attempted during the current retry round to enforce per-round cycle suppression. */
 			private val roundAttempted: mutable.HashSet[ParticipantId] = mutable.HashSet.empty
 			/** Ordered queue of remaining candidate participant identifiers for the current retry round. */
@@ -198,6 +261,10 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 			private var backoffToken: Maybe[WakeUpToken] = Maybe.empty
 			/** Most recent transport failure observed while dispatching this request, included in timeout diagnostics. */
 			private var lastFailure: Throwable | Null = null
+			/** Whether every completed attempt in the current round has explicitly returned [[ElectorateChangeResponse.Stopped]]. */
+			private var allRoundRepliesStopped: Boolean = true
+			/** Lazily allocated buffer recording peers that returned [[ElectorateChangeResponse.Stopped]] while [[allRoundRepliesStopped]] holds. */
+			private var roundStoppedParticipants: mutable.ArrayBuffer[ParticipantId] | Null = null
 			/** Slot index of this request inside [[activeRequests]], or `-1` when not registered. */
 			var activeIndex: Int = -1
 			/** Whether this request has reached terminal completion, deadline expiration, or client shutdown. */
@@ -227,18 +294,34 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 				}
 			}
 
-			/** Populates [[candidateQueue]] and clears [[roundAttempted]] at the start of a retry round, prioritizing [[leaderHint]] followed by [[knownParticipants]], [[seedParticipants]], and finally [[desiredParticipants]] for post-reconfiguration recovery. */
+			/** Marks the current candidate round as not unanimously stopped and clears any collected [[roundStoppedParticipants]]. */
+			private def markRoundNotUnanimouslyStopped(): Unit = {
+				allRoundRepliesStopped = false
+				if roundStoppedParticipants ne null then roundStoppedParticipants.nn.clear()
+			}
+
+			/** Records an explicit [[ElectorateChangeResponse.Stopped]] reply from `fromPeer` when the current round remains unanimously stopped. */
+			private def recordStoppedReply(fromPeer: ParticipantId): Unit = {
+				if allRoundRepliesStopped then {
+					if roundStoppedParticipants eq null then roundStoppedParticipants = mutable.ArrayBuffer.empty
+					roundStoppedParticipants.nn.addOne(fromPeer)
+				}
+			}
+
+			/** Populates [[candidateQueue]], clears [[roundAttempted]], and resets round-unanimity tracking at the start of a retry round, prioritizing [[leaderHint]] followed by [[knownParticipants]], [[fallbackParticipants]], and finally [[desiredParticipants]] for post-reconfiguration recovery. */
 			private def seedCandidatesForRound(): Unit = {
 				roundAttempted.clear()
 				candidateQueue.clear()
+				allRoundRepliesStopped = true
+				if roundStoppedParticipants ne null then roundStoppedParticipants.nn.clear()
 				leaderHint.foreach { leader =>
 					candidateQueue.append(leader)
 				}
 				for peer <- knownParticipants do {
 					if !candidateQueue.contains(peer) then candidateQueue.append(peer)
 				}
-				for seed <- seedParticipants do {
-					if !candidateQueue.contains(seed) then candidateQueue.append(seed)
+				for fallback <- fallbackParticipants do {
+					if !candidateQueue.contains(fallback) then candidateQueue.append(fallback)
 				}
 				for desired <- desiredParticipants do {
 					if !candidateQueue.contains(desired) then candidateQueue.append(desired)
@@ -276,26 +359,44 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 				}
 			}
 
-			/** Dispatches this request to the next untried candidate in [[candidateQueue]], expires if its deadline is reached, or schedules a backoff wait once all candidates in the current round are exhausted. */
+			/** Removes and returns the next candidate in [[candidateQueue]] that has not yet been attempted in this round, or `null` if none remain. */
+			private def dequeueNextUntriedCandidate(): ParticipantId | Null = {
+				var nextTarget: ParticipantId | Null = null
+				while (nextTarget eq null) && candidateQueue.nonEmpty do {
+					val candidate = candidateQueue.removeHead()
+					if !roundAttempted.contains(candidate) then {
+						nextTarget = candidate
+					}
+				}
+				nextTarget
+			}
+
+			/** Dispatches this request to the next untried candidate in [[candidateQueue]], settles immediately with [[ClusterAdminClientSdm.ElectorateChangeOutcome.AllKnownParticipantsStopped]] when a complete round unanimously returned `Stopped`, expires if its deadline is reached before another dispatch or backoff, or schedules a backoff wait otherwise. */
 			private def dispatch(): Unit = {
 				if !isSettled && !isClosed then {
-					if transport.isDeadlineReached(deadline) then expire()
-					else {
-						var nextTarget: ParticipantId | Null = null
-						while (nextTarget eq null) && candidateQueue.nonEmpty do {
-							val candidate = candidateQueue.removeHead()
-							if !roundAttempted.contains(candidate) then {
-								nextTarget = candidate
-							}
+					var nextTarget = dequeueNextUntriedCandidate()
+					if (nextTarget eq null) && allRoundRepliesStopped then {
+						// Probe any candidates concurrently absorbed into knownParticipants or fallbackParticipants before declaring the round unanimously stopped.
+						for peer <- knownParticipants do {
+							if !roundAttempted.contains(peer) then candidateQueue.append(peer)
 						}
-						if nextTarget ne null then {
+						for peer <- fallbackParticipants do {
+							if !roundAttempted.contains(peer) && !candidateQueue.contains(peer) then candidateQueue.append(peer)
+						}
+						nextTarget = dequeueNextUntriedCandidate()
+					}
+					if nextTarget ne null then {
+						if transport.isDeadlineReached(deadline) then expire()
+						else {
 							val target = nextTarget.nn
 							roundAttempted.add(target)
 							currentTarget = target
 							transport.sendElectorateChange(target, requestId, desiredParticipants, deadline).triggerSync(this)
-						} else {
-							scheduleBackoff()
 						}
+					} else if allRoundRepliesStopped && (roundStoppedParticipants ne null) && roundStoppedParticipants.nn.nonEmpty then {
+						settle(ElectorateChangeOutcome.AllKnownParticipantsStopped(ListSet.from(roundStoppedParticipants.nn)))
+					} else {
+						scheduleBackoff()
 					}
 				}
 			}
@@ -333,22 +434,23 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 				}
 			}
 
-			/** Completes this request with `response` and cancels any active retry backoff.
-			 * @param response terminal or conflicting response delivered to the captor caller. */
-			private def settle(response: ElectorateChangeResponse[ParticipantId]): Unit = {
+			/** Completes this request with `outcome` and cancels any active retry backoff.
+			 * @param outcome resolved client-level outcome delivered to the captor caller. */
+			private def settle(outcome: ElectorateChangeOutcome[ParticipantId]): Unit = {
 				isSettled = true
 				cancelBackoff()
 				removeActiveRequest(this)
-				captureSync(response)
+				captureSync(outcome)
 			}
 
-			/** Updates routing state after receiving an excluded or stopped response from `fromPeer` and continues dispatch.
+			/** Updates routing state after receiving an [[ElectorateChangeResponse.Excluded]] or [[ElectorateChangeResponse.Stopped]] reply from `fromPeer`, evicting `fromPeer` only when non-empty successor hints are provided and otherwise demoting it so multi-round empty-electorate shutdowns retain full candidate coverage.
 			 * @param fromPeer participant reporting excluded or stopped status.
 			 * @param suggested advisory replacement participant hints. */
 			private def handleExcludedOrStopped(fromPeer: ParticipantId, suggested: Iterable[ParticipantId]): Unit = {
 				clearLeaderHintIf(fromPeer)
 				absorbParticipants(suggested)
-				removeParticipantIfNotLast(fromPeer)
+				if suggested.nonEmpty then removeParticipantIfNotLast(fromPeer)
+				else demoteKnownParticipant(fromPeer)
 				prependUntriedCandidates(suggested)
 				dispatch()
 			}
@@ -394,34 +496,42 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 					// Clear currentTarget before handling the response so a synchronous retry dispatch sets the next target without interference.
 					currentTarget = null
 					response match {
-						case ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged =>
-							// Retain fromPeer as leaderHint only if it remains in the new electorate; a self-excluding leader steps down after commit.
-							if desiredParticipants.contains(fromPeer) then setLeaderHint(fromPeer)
-							else clearLeaderHintIf(fromPeer)
-							prependKnownParticipants(desiredParticipants)
-							settle(response)
+						case ElectorateChangeResponse.SuccessfullyChanged(electorateIndex) =>
+							recordCommittedElectorate(fromPeer, electorateIndex, desiredParticipants)
+							settle(ElectorateChangeOutcome.Changed(electorateIndex))
+
+						case ElectorateChangeResponse.AlreadyChanged(electorateIndex) =>
+							recordCommittedElectorate(fromPeer, electorateIndex, desiredParticipants)
+							settle(ElectorateChangeOutcome.AlreadyChanged(electorateIndex))
 
 						case ElectorateChangeResponse.AnotherChangeInProgress(inProgressRequestId, inProgressTargetParticipants, _) =>
 							val suggested = response.suggestedParticipants
 							absorbParticipants(suggested)
 							// Retry via backoff when the in-progress reconfiguration matches this request's identity or target electorate; settle immediately on a genuinely conflicting change.
 							if inProgressRequestId == requestId || inProgressTargetParticipants == desiredParticipants then {
+								markRoundNotUnanimouslyStopped()
 								val iter = suggested.iterator
 								if iter.hasNext then setLeaderHint(iter.next())
 								scheduleBackoff()
 							} else {
 								setLeaderHint(fromPeer)
-								settle(response)
+								settle(ElectorateChangeOutcome.ConflictingChangeInProgress(inProgressRequestId, inProgressTargetParticipants))
 							}
 
 						case _: ElectorateChangeResponse.AskTheLeader[?] =>
+							markRoundNotUnanimouslyStopped()
 							val suggested = response.suggestedParticipants
 							absorbParticipants(suggested)
 							updateLeaderHintFromAdvisory(fromPeer, suggested)
 							prependUntriedCandidates(suggested)
 							dispatch()
 
-						case _: (ElectorateChangeResponse.Excluded[?] | ElectorateChangeResponse.Stopped[?]) =>
+						case _: ElectorateChangeResponse.Excluded[?] =>
+							markRoundNotUnanimouslyStopped()
+							handleExcludedOrStopped(fromPeer, response.suggestedParticipants)
+
+						case _: ElectorateChangeResponse.Stopped[?] =>
+							recordStoppedReply(fromPeer)
 							handleExcludedOrStopped(fromPeer, response.suggestedParticipants)
 
 						case _: (
@@ -432,6 +542,7 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 							ElectorateChangeResponse.RequestTrackingLostAfterFirstPhaseCommitted[?] |
 							ElectorateChangeResponse.RequestTrackingLostAfterSecondPhaseStarted[?]
 						) =>
+							markRoundNotUnanimouslyStopped()
 							handleNonTerminalHint(fromPeer, response.suggestedParticipants)
 					}
 				}
@@ -442,6 +553,7 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 				if !isSettled && !isClosed && (target ne null) then {
 					val failedPeer = target.nn
 					currentTarget = null
+					markRoundNotUnanimouslyStopped()
 					clearLeaderHintIf(failedPeer)
 					// Preserve an earlier non-timeout failure across subsequent timeout retries so final timeout diagnostics retain the underlying transport cause.
 					if !cause.isInstanceOf[TimeoutException] || (lastFailure eq null) then {

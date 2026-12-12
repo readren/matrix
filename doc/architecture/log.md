@@ -3,8 +3,24 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-09T20:25:00Z"
+timestamp: "2026-12-12T19:40:31Z"
 ---
+
+## [2026-12-12T19:40:31Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 1.III and 4.II to place canonical Raft higher-term supersession and non-mutual abdication under Canonical Raft Term Invariants, and to narrow the vanishing ghost leader handoff invariant to its selective abdication on authoritative inbound replication.
+
+## [2026-12-11T20:07:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 1.III to replace vanishing ghost-leader term promotion with strict Single-Leader-Per-Term invariants: vanishing ghost-leader term immutability and asymmetric higher-term handoff, stale-term committed-prefix ingestion on non-leading participants, and out-of-band leader commit absorption from verified commit-term metadata and `RETIRING` exclusions.
+
+## [2026-12-11T18:48:00Z]
+
+- Updated [consensus-test-framework.md](consensus-test-framework.md) Sections 3, 6, and 8 to specify Tier 2 client adapter usage and non-intrusive deadline-progress and backoff-round telemetry in `ConsensusEnvironmentClients`, the client-sequencer quiescence fast-forwarding guard invariant, and deadline-fraction plus conflict-retry pre-commit partition disarmament governance during graceful teardown.
+
+## [2026-12-10T19:39:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 5 and Section 8.V to specify the committed `RecordIndex` watermark carried by `SuccessfullyChanged` and `AlreadyChanged`, role-accurate `GracefullyReleased` recovery during administrative electorate-change entry (`Retiring`, `Quiesced`, and concurrent re-inclusion), `ClusterAdminClientSdm.ElectorateChangeOutcome`, monotonic watermark-guarded pruning of `knownParticipants` and fallback seeds, empty-hint peer demotion across multi-round shutdowns, and strict per-round unanimity for `AllKnownParticipantsStopped`.
 
 ## [2026-12-09T20:25:00Z]
 
@@ -210,7 +226,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 - **Updated** `byte-streaming-primitives.md`: Documented `FileByteSink` small-write block coalescing using a lazily allocated heap staging buffer (default 64 KiB, capped to `expectedSize`), zero-copy bypass for full-block and stream-completing writes, synchronous tail flushing on `seal()`, and hoisted single-flight completion handling.
 
 ## [2026-11-17T11:38:00Z]
-- **Updated** `byte-streaming-primitives.md`, `cluster-serialization.md`, and `cluster-serialization-guide.md`: Updated `BufferByteSink` in-memory tier specifications for small streams ($\le 64$ KiB) from direct memory allocation to heap `ByteBuffer` allocation and noted direct `ByteBuffer` wrapping support.
+- **Updated** `byte-streaming-primitives.md`, `cluster-serialization.md`, and `cluster-serialization-guide.md`: Updated `BufferByteSink` in-memory tier specifications for small streams ( $\le 64$ KiB) from direct memory allocation to heap `ByteBuffer` allocation and noted direct `ByteBuffer` wrapping support.
 
 ## [2026-11-17T10:13:00Z]
 - **Updated** `cluster-serialization.md`: Refined the Asynchronous Completion Loop Trampolining Invariant to attribute iterative completion trampolining specifically to `PipelinedTransmitter` and `Receiver`, and documented the non-trampolined trailing-stream contract of `Transmitter`.
@@ -271,7 +287,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 ## [2026-11-10T16:30:00Z]
 
 - Completed Automated Test Coverage Matrix Hardening (Gap D7) and resolved transport framing and circular storage boundary defects:
-  - Renamed `StreamingDefectsSuite.scala` to semantically honest `ClusterWireStreamingSuite.scala` in `consensus/nio2-cluster-bridge`, implementing a comprehensive test matrix (TC-01 through TC-15) covering property-based testing with minimal and near-minimal randomized capacities ($C_{buf} \in [10, 128]$ bytes, $C_{stream} \in [16, 256]$ bytes, $chunkSize \in [1, 64]$ bytes).
+  - Renamed `StreamingDefectsSuite.scala` to semantically honest `ClusterWireStreamingSuite.scala` in `consensus/nio2-cluster-bridge`, implementing a comprehensive test matrix (TC-01 through TC-15) covering property-based testing with minimal and near-minimal randomized capacities ( $C_{buf} \in [10, 128]$ bytes, $C_{stream} \in [16, 256]$ bytes, $chunkSize \in [1, 64]$ bytes).
   - Hardened multi-buffer control package deserialization in `Receiver.deserializePackage`: when a package payload exhausts the current circular storage buffer and the package terminator sentinel resides in the subsequent buffer, `Receiver` catches up `readEndBuffer` to `writeEndBuffer` prior to checking package consumption, eliminating false-positive `TheDeserializerHasNotConsumedTheWholePackage` reception faults.
   - Corrected split frame header limit calculation in `Receiver`: when a frame header spans buffer boundaries (`SPLIT`), the buffer limit is extended to `nextFrameHeaderPos + FRAME_HEADER_MAX_SIZE` using reserved capacity, preventing truncation or clamping of already received bytes.
   - Implemented `streamTransferLeftover` staging in `Receiver`: unconsumed pipelined bytes following a trailing stream in `streamTransferBuffer` are staged into a dedicated leftover buffer and fed into `Receiver`'s framing loop on the subsequent reception cycle via `readChannel`, preventing out-of-order circular storage corruption and socket read hangs on zero-length stream follow-up packages.
@@ -287,7 +303,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 
 - Updated ADR `doc/architecture/adr-trailing-stream-bulk-byte-source-transfer.md`, `doc/roadmap/index.md`, and `doc/roadmap/milestones/milestone-a-network-transport-bridge.md` to document the planned Consensus Snapshot Concurrency Governor and Elastic Transport Streaming Buffer Pool architecture:
   - Formalized the necessity of decoupling transport buffer allocation from concurrency throttling: transport-level bounded buffer pools cause catastrophic socket deadlocks and TCP ZeroWindow stalls under load, while 8 KiB circular storage chunking increases disk/syscall thrashing eightfold.
-  - Documented the two-tier architectural solution: an application-level consensus governor in `consensus/core` and `consensus/nio2-cluster-bridge` enforcing an admission cap ($K$) via protocol-level backpressure, coupled with an elastic direct buffer pool in `nexus/cluster` with deadlock-free on-demand allocation and bounded idle retention ($K$).
+  - Documented the two-tier architectural solution: an application-level consensus governor in `consensus/core` and `consensus/nio2-cluster-bridge` enforcing an admission cap ( $K$) via protocol-level backpressure, coupled with an elastic direct buffer pool in `nexus/cluster` with deadlock-free on-demand allocation and bounded idle retention ( $K$).
 
 ## [2026-11-09T23:00:00Z]
 
@@ -468,7 +484,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 - Formalized the Allocation-Free, Re-entrancy-Safe FIFO Awaiter Dispatch specification in `okf/adr-causal-fence-state-synchronization.md`, documenting the contiguous prefix fulfillment invariant, atomic head dequeue prior to notification,
   re-entrancy safety against synchronous appends and leadership clears, and stack purity under the Decoupled Mutation Contract while removing the obsolete defective implementation notice.
 - Documented strictly monotonic state machine command application tracking and participant duplicate rejection in `okf/consensus-test-framework.md` and verification oracle specifications.
-- Documented concurrent client command pipelining ($W > 1$) and multi-client contention pool architecture in the consensus discrete-event simulation harness.
+- Documented concurrent client command pipelining ( $W > 1$) and multi-client contention pool architecture in the consensus discrete-event simulation harness.
 
 ## [2026-10-29T21:25:00Z]
 
@@ -531,8 +547,8 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 ## [2026-10-22T20:50:00Z]
 
 - Formalized the Ghost Leader Term Promotion & Non-Abdication Invariant Under Vanishing Electorates in `okf/lazy-multi-raft-consensus.md`, establishing that a ghost leader finalizing a zero-voting-member electorate change
-  ($C_{\text{new}} = \emptyset$) must ignore higher terms observed in outbound replication responses (`AppendResult_Rejected`) or uncoordinated discovery probes (`HowAreYou`), promote its own tenure term to match the highest observed peer
-  term ($T_{\text{leader}} \leftarrow T_{\text{peer}}$) without stepping down or triggering an election, and only abdicate upon receiving an authoritative inbound append from a higher-term leader.
+  ( $C_{\text{new}} = \emptyset$) must ignore higher terms observed in outbound replication responses (`AppendResult_Rejected`) or uncoordinated discovery probes (`HowAreYou`), promote its own tenure term to match the highest observed peer
+  term ( $T_{\text{leader}} \leftarrow T_{\text{peer}}$) without stepping down or triggering an election, and only abdicate upon receiving an authoritative inbound append from a higher-term leader.
 
 ## [2026-10-22T19:00:00Z]
 
@@ -579,7 +595,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 ## [2026-10-14T17:10:00Z]
 
 - Documented the Transitional Joint Consensus Quorum-Buffering for Re-included Retirees invariant and Stateful Role Immediate Retirement on Exclusion Invariant in Section 10 of `okf/lazy-multi-raft-consensus.md`, formalizing that retiring
-  participants belonging to the target configuration ($C_{\text{new}} \setminus C_{\text{old}}$) buffer $C_{\text{new}}$'s quorum threshold alongside joining participants, preserving quorum evaluation liveness for $C_{\text{new}}$ during
+  participants belonging to the target configuration ( $C_{\text{new}} \setminus C_{\text{old}}$) buffer $C_{\text{new}}$'s quorum threshold alongside joining participants, preserving quorum evaluation liveness for $C_{\text{new}}$ during
   re-admission of previously excluded nodes, and establishing that stateful participants whose commit watermarks advance past an excluding configuration change must immediately transition to `RETIRING` to truthfully report retiree rank
   across all subsequent protocol interactions.
 
@@ -678,7 +694,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 
 ## [2026-09-25T18:15:00Z]
 
-- Articulated the old-set candidate precedence invariant ($C_{\text{old}}$ over $C_{\text{new}} \setminus C_{\text{old}}$) during joint consensus transitions in `okf/lazy-multi-raft-consensus.md`, formalizing how prioritizing old
+- Articulated the old-set candidate precedence invariant ( $C_{\text{old}}$ over $C_{\text{new}} \setminus C_{\text{old}}$) during joint consensus transitions in `okf/lazy-multi-raft-consensus.md`, formalizing how prioritizing old
   configuration members prevents split-vote election deadlocks when uncommitted transitional entries create asymmetric active electorates between lagging nodes operating under $C_{\text{old}}$ and updated nodes operating
   under $C_{\text{old,new}}$.
 
@@ -1193,7 +1209,7 @@ Non-blocking NIO.2 transport hardening, coarse watchdog timers, and configurable
 
 - Expanded Section 14 (Node Lifecycle & Control Plane Target Synchronization Invariants) in `okf/lazy-multi-raft-consensus.md`.
 - Formalized quiescence finality: reaching `cluster.onQuiesced` constitutes authoritative proof from the consensus engine that node retirement is committed under an excluding configuration change.
-- Established declarative administrative target governance: target membership is derived strictly from intended configuration descriptors ($C_{desired}$ during in-flight transitions, falling back to active membership when idle), ensuring
+- Established declarative administrative target governance: target membership is derived strictly from intended configuration descriptors ( $C_{desired}$ during in-flight transitions, falling back to active membership when idle), ensuring
   retiring nodes are not marked as administrative targets for resurrection upon reaching quiescence.
 - Defined reconciliation requirements for indeterminate responses (`RequestTrackingLost...`): the control plane must reconcile unconfirmed configuration proposals with succeeding leaders to eliminate split-brain divergence between the log
   and administrative target sets.

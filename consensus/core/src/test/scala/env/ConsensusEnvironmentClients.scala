@@ -14,6 +14,8 @@ final class StepWakeUpScheduler(val sequencer: StepDoer) {
 	private final class ScheduledStepWakeUp(
 		val triggerStep: Long,
 		val callback: () => Unit,
+		val requestDeadlineStep: Long = Long.MaxValue,
+		val wakeUpsDone: Int = 0,
 		var cancelled: Boolean = false
 	)
 
@@ -26,10 +28,17 @@ final class StepWakeUpScheduler(val sequencer: StepDoer) {
 	/** Schedules `callback` to be enqueued onto [[sequencer]] after `delaySteps` calls to [[advanceStep]].
 	 * @param delaySteps non-negative number of steps to wait before firing; values <= 0 schedule on the next step.
 	 * @param callback callback executed on [[sequencer]] if not cancelled prior to firing.
+	 * @param requestDeadlineStep optional submission deadline step bounding the owning request, or `Long.MaxValue` if untracked.
+	 * @param wakeUpsDone zero-based count of prior backoff cycles completed for the owning request.
 	 * @return a [[WakeUpToken]] that cancels the pending callback when invoked. */
-	def schedule(delaySteps: Int, callback: () => Unit): WakeUpToken = {
+	def schedule(
+		delaySteps: Int,
+		callback: () => Unit,
+		requestDeadlineStep: Long = Long.MaxValue,
+		wakeUpsDone: Int = 0
+	): WakeUpToken = {
 		val delay = math.max(1, delaySteps)
-		val entry = new ScheduledStepWakeUp(_currentStep + delay, callback)
+		val entry = new ScheduledStepWakeUp(_currentStep + delay, callback, requestDeadlineStep, wakeUpsDone)
 		scheduled.addOne(entry)
 		new WakeUpToken {
 			override def cancel(): Unit = entry.cancelled = true
@@ -39,7 +48,7 @@ final class StepWakeUpScheduler(val sequencer: StepDoer) {
 	/** Advances the scheduler by one step and enqueues all matured, uncancelled wake-up callbacks onto [[sequencer]]. */
 	def advanceStep(): Unit = {
 		_currentStep += 1L
-		if scheduled.nonEmpty then {
+		if scheduled.nonEmpty && scheduled.exists(entry => entry.cancelled || entry.triggerStep <= _currentStep) then {
 			val due = mutable.ArrayBuffer.empty[ScheduledStepWakeUp]
 			val retained = mutable.ArrayBuffer.empty[ScheduledStepWakeUp]
 			var idx = 0
@@ -62,6 +71,37 @@ final class StepWakeUpScheduler(val sequencer: StepDoer) {
 				dueIdx += 1
 			}
 		}
+	}
+
+	/** Returns the highest elapsed step count among uncancelled wake-up entries carrying a finite `requestDeadlineStep`, or `0L` if none.
+	 * @param requestDeadlineSteps total deadline budget in steps used to derive elapsed steps from remaining deadline steps. */
+	def maxActiveElapsedSteps(requestDeadlineSteps: Long): Long = {
+		var maxElapsed = 0L
+		var idx = 0
+		while idx < scheduled.length do {
+			val entry = scheduled(idx)
+			if !entry.cancelled && entry.requestDeadlineStep != Long.MaxValue then {
+				val elapsed = requestDeadlineSteps - (entry.requestDeadlineStep - _currentStep)
+				if elapsed > maxElapsed then maxElapsed = elapsed
+			}
+			idx += 1
+		}
+		maxElapsed
+	}
+
+	/** Returns the highest backoff round number (`wakeUpsDone + 1`) among uncancelled deadline-tracked wake-ups, or `0` if none. */
+	def maxActiveBackoffRounds: Int = {
+		var maxRounds = 0
+		var idx = 0
+		while idx < scheduled.length do {
+			val entry = scheduled(idx)
+			if !entry.cancelled && entry.requestDeadlineStep != Long.MaxValue then {
+				val rounds = entry.wakeUpsDone + 1
+				if rounds > maxRounds then maxRounds = rounds
+			}
+			idx += 1
+		}
+		maxRounds
 	}
 
 	/** Returns true if at least one non-cancelled wake-up remains scheduled. */
@@ -104,6 +144,7 @@ class EnvClusterCommandClientSdm(
 
 	private final class InFlightCommandAttempt(
 		val handle: ClientCommandHandle,
+		val requestDeadlineStep: Long,
 		val effectiveDeadlineStep: Long,
 		val captor: sequencer.Captor[ResponseToClient],
 		var settled: Boolean = false
@@ -133,7 +174,7 @@ class EnvClusterCommandClientSdm(
 						val handle = env.submitClientCommand(participantId, command.clientId, Some(command.serial), attemptFlag)
 						val effectiveDeadline = math.min(deadlineStep, now + attemptTimeoutSteps)
 						val captor = sequencer.Captor[ResponseToClient]()
-						val attempt = new InFlightCommandAttempt(handle, effectiveDeadline, captor)
+						val attempt = new InFlightCommandAttempt(handle, deadlineStep, effectiveDeadline, captor)
 						activeAttempts.addOne(attempt)
 						captor
 					}
@@ -147,9 +188,14 @@ class EnvClusterCommandClientSdm(
 				val delaySteps =
 					if remainingSteps <= 0L then 1
 					else math.min(desiredDelay.toLong, remainingSteps).toInt
-				wakeUpScheduler.schedule(delaySteps, () => {
-					if !isClosed() then callback()
-				})
+				wakeUpScheduler.schedule(
+					delaySteps,
+					() => {
+						if !isClosed() then callback()
+					},
+					requestDeadlineStep = deadline.toRaw,
+					wakeUpsDone = wakeUpsDone
+				)
 			}
 
 			override def close(): Unit = {
@@ -171,51 +217,76 @@ class EnvClusterCommandClientSdm(
 	/** Advances virtual-step wake-ups by one step, polls all active command handles from [[env]], and drains pending [[sequencer]] tasks. */
 	def pollStep(): Unit = {
 		wakeUpScheduler.advanceStep()
-		val currentStep = wakeUpScheduler.currentStep
-		val snapshot = activeAttempts.toArray
-		var idx = 0
-		while idx < snapshot.length do {
-			val attempt = snapshot(idx)
-			if !attempt.settled then {
-				env.clientCommandStatus(attempt.handle.commandId) match {
-					case ClientCommandStatus.InFlight =>
-						if currentStep >= attempt.effectiveDeadlineStep then {
+		if activeAttempts.nonEmpty then {
+			val currentStep = wakeUpScheduler.currentStep
+			val snapshot = activeAttempts.toArray
+			var idx = 0
+			while idx < snapshot.length do {
+				val attempt = snapshot(idx)
+				if !attempt.settled then {
+					env.clientCommandStatus(attempt.handle.commandId) match {
+						case ClientCommandStatus.InFlight =>
+							if currentStep >= attempt.effectiveDeadlineStep then {
+								attempt.settled = true
+								activeAttempts.subtractOne(attempt)
+								sequencer.run {
+									attempt.captor.trapSync(new TimeoutException(s"Simulated command attempt ${attempt.handle.commandId} to ${attempt.handle.targetNodeId} expired at step $currentStep"))
+								}
+							}
+						case ClientCommandStatus.Processed(recIdx, response) =>
 							attempt.settled = true
 							activeAttempts.subtractOne(attempt)
 							sequencer.run {
-								attempt.captor.trapSync(new TimeoutException(s"Simulated command attempt ${attempt.handle.commandId} to ${attempt.handle.targetNodeId} expired at step $currentStep"))
+								attempt.captor.captureSync(Processed(recIdx, response))
 							}
-						}
-					case ClientCommandStatus.Processed(recIdx, response) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.captureSync(Processed(recIdx, response))
-						}
-					case ClientCommandStatus.Redirected(otherParticipants) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.captureSync(RedirectTo(otherParticipants))
-						}
-					case ClientCommandStatus.Unable(nextAttemptFlag, otherParticipants) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.captureSync(Unable(nextAttemptFlag, otherParticipants))
-						}
-					case ClientCommandStatus.Failed(cause) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.trapSync(cause)
-						}
+						case ClientCommandStatus.Redirected(otherParticipants) =>
+							attempt.settled = true
+							activeAttempts.subtractOne(attempt)
+							sequencer.run {
+								attempt.captor.captureSync(RedirectTo(otherParticipants))
+							}
+						case ClientCommandStatus.Unable(nextAttemptFlag, otherParticipants) =>
+							attempt.settled = true
+							activeAttempts.subtractOne(attempt)
+							sequencer.run {
+								attempt.captor.captureSync(Unable(nextAttemptFlag, otherParticipants))
+							}
+						case ClientCommandStatus.Failed(cause) =>
+							attempt.settled = true
+							activeAttempts.subtractOne(attempt)
+							sequencer.run {
+								attempt.captor.trapSync(cause)
+							}
+					}
 				}
+				idx += 1
 			}
-			idx += 1
 		}
 		sequencer.walk()
 	}
+
+	/** Returns the highest elapsed step count across active command attempts and pending backoff wake-ups, or `0L` when idle. */
+	def maxActiveRequestElapsedSteps: Long = {
+		val currentStep = wakeUpScheduler.currentStep
+		var maxElapsed = wakeUpScheduler.maxActiveElapsedSteps(requestDeadlineSteps.toLong)
+		var idx = 0
+		while idx < activeAttempts.length do {
+			val attempt = activeAttempts(idx)
+			if !attempt.settled then {
+				val elapsed = requestDeadlineSteps.toLong - (attempt.requestDeadlineStep - currentStep)
+				if elapsed > maxElapsed then maxElapsed = elapsed
+			}
+			idx += 1
+		}
+		maxElapsed
+	}
+
+	/** Returns true if any active command request has elapsed strictly more than `fraction` of [[requestDeadlineSteps]]. */
+	def hasActiveRequestPastDeadlineFraction(fraction: Double): Boolean =
+		maxActiveRequestElapsedSteps > (requestDeadlineSteps * fraction).toLong
+
+	/** Returns the highest backoff round number (`wakeUpsDone + 1`) among pending command backoff wake-ups, or `0` if none. */
+	def maxActiveBackoffRounds: Int = wakeUpScheduler.maxActiveBackoffRounds
 
 	/** Returns true if this adapter has in-flight command attempts, scheduled wake-ups, or pending sequencer tasks. */
 	def hasActiveWork: Boolean = activeAttempts.nonEmpty || wakeUpScheduler.hasPendingWakeUps || sequencer.hasPendingTasks
@@ -243,6 +314,7 @@ class EnvClusterAdminClientSdm(
 
 	private final class InFlightAdminAttempt(
 		val handle: ElectorateChangeHandle,
+		val requestDeadlineStep: Long,
 		val effectiveDeadlineStep: Long,
 		val captor: sequencer.Captor[ElectorateChangeResponse[ParticipantId]],
 		var settled: Boolean = false
@@ -272,7 +344,7 @@ class EnvClusterAdminClientSdm(
 						val handle = env.submitElectorateChange(participantId, desiredParticipants, Some(requestId))
 						val effectiveDeadline = math.min(deadlineStep, now + attemptTimeoutSteps)
 						val captor = sequencer.Captor[ElectorateChangeResponse[ParticipantId]]()
-						val attempt = new InFlightAdminAttempt(handle, effectiveDeadline, captor)
+						val attempt = new InFlightAdminAttempt(handle, deadlineStep, effectiveDeadline, captor)
 						activeAttempts.addOne(attempt)
 						captor
 					}
@@ -286,9 +358,14 @@ class EnvClusterAdminClientSdm(
 				val delaySteps =
 					if remainingSteps <= 0L then 1
 					else math.min(desiredDelay.toLong, remainingSteps).toInt
-				wakeUpScheduler.schedule(delaySteps, () => {
-					if !isClosed() then callback()
-				})
+				wakeUpScheduler.schedule(
+					delaySteps,
+					() => {
+						if !isClosed() then callback()
+					},
+					requestDeadlineStep = deadline.toRaw,
+					wakeUpsDone = wakeUpsDone
+				)
 			}
 
 			override def close(): Unit = {
@@ -310,39 +387,64 @@ class EnvClusterAdminClientSdm(
 	/** Advances virtual-step wake-ups by one step, polls all active electorate-change handles from [[env]], and drains pending [[sequencer]] tasks. */
 	def pollStep(): Unit = {
 		wakeUpScheduler.advanceStep()
-		val currentStep = wakeUpScheduler.currentStep
-		val snapshot = activeAttempts.toArray
-		var idx = 0
-		while idx < snapshot.length do {
-			val attempt = snapshot(idx)
-			if !attempt.settled then {
-				env.electorateChangeAttemptStatus(attempt.handle.attemptId) match {
-					case ElectorateChangeStatus.InFlight =>
-						if currentStep >= attempt.effectiveDeadlineStep then {
+		if activeAttempts.nonEmpty then {
+			val currentStep = wakeUpScheduler.currentStep
+			val snapshot = activeAttempts.toArray
+			var idx = 0
+			while idx < snapshot.length do {
+				val attempt = snapshot(idx)
+				if !attempt.settled then {
+					env.electorateChangeAttemptStatus(attempt.handle.attemptId) match {
+						case ElectorateChangeStatus.InFlight =>
+							if currentStep >= attempt.effectiveDeadlineStep then {
+								attempt.settled = true
+								activeAttempts.subtractOne(attempt)
+								sequencer.run {
+									attempt.captor.trapSync(new TimeoutException(s"Simulated electorate change attempt ${attempt.handle.attemptId} (${attempt.handle.requestId}) to ${attempt.handle.targetNodeId} expired at step $currentStep"))
+								}
+							}
+						case ElectorateChangeStatus.Completed(response) =>
 							attempt.settled = true
 							activeAttempts.subtractOne(attempt)
 							sequencer.run {
-								attempt.captor.trapSync(new TimeoutException(s"Simulated electorate change attempt ${attempt.handle.attemptId} (${attempt.handle.requestId}) to ${attempt.handle.targetNodeId} expired at step $currentStep"))
+								attempt.captor.captureSync(response)
 							}
-						}
-					case ElectorateChangeStatus.Completed(response) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.captureSync(response)
-						}
-					case ElectorateChangeStatus.Failed(cause) =>
-						attempt.settled = true
-						activeAttempts.subtractOne(attempt)
-						sequencer.run {
-							attempt.captor.trapSync(cause)
-						}
+						case ElectorateChangeStatus.Failed(cause) =>
+							attempt.settled = true
+							activeAttempts.subtractOne(attempt)
+							sequencer.run {
+								attempt.captor.trapSync(cause)
+							}
+					}
 				}
+				idx += 1
 			}
-			idx += 1
 		}
 		sequencer.walk()
 	}
+
+	/** Returns the highest elapsed step count across active administrative attempts and pending backoff wake-ups, or `0L` when idle. */
+	def maxActiveRequestElapsedSteps: Long = {
+		val currentStep = wakeUpScheduler.currentStep
+		var maxElapsed = wakeUpScheduler.maxActiveElapsedSteps(requestDeadlineSteps.toLong)
+		var idx = 0
+		while idx < activeAttempts.length do {
+			val attempt = activeAttempts(idx)
+			if !attempt.settled then {
+				val elapsed = requestDeadlineSteps.toLong - (attempt.requestDeadlineStep - currentStep)
+				if elapsed > maxElapsed then maxElapsed = elapsed
+			}
+			idx += 1
+		}
+		maxElapsed
+	}
+
+	/** Returns true if any active administrative request has elapsed strictly more than `fraction` of [[requestDeadlineSteps]]. */
+	def hasActiveRequestPastDeadlineFraction(fraction: Double): Boolean =
+		maxActiveRequestElapsedSteps > (requestDeadlineSteps * fraction).toLong
+
+	/** Returns the highest backoff round number (`wakeUpsDone + 1`) among pending administrative backoff wake-ups, or `0` if none. */
+	def maxActiveBackoffRounds: Int = wakeUpScheduler.maxActiveBackoffRounds
 
 	/** Returns true if this adapter has in-flight admin attempts, scheduled wake-ups, or pending sequencer tasks. */
 	def hasActiveWork: Boolean = activeAttempts.nonEmpty || wakeUpScheduler.hasPendingWakeUps || sequencer.hasPendingTasks

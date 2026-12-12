@@ -130,6 +130,9 @@ class EnvironmentNode(
 	val stepDoer: StepDoer = new StepDoer(s"doer-$myId")
 	override val sequencer: Doer = stepDoer
 
+	/** True when this node should dismantle its [[ConsensusParticipant]] instance upon entering [[QUIESCED]]. */
+	var dismantleOnQuiesced: Boolean = true
+
 	/** True when this node is currently crashed, unstarted, or dismantled after quiescence. */
 	var isDown: Boolean = true
 	private var _participant: ConsensusParticipant = null
@@ -551,7 +554,10 @@ class EnvironmentNode(
 			memorizedOtherProbableParticipants = (memorizedOtherProbableParticipants ++ change.newParticipants ++ change.oldParticipants) - myId
 		}
 
-		override def onQuiesced(motive: Try[String]): Unit = thisNode.release()
+		override def onQuiesced(motive: Try[String]): Unit = {
+			if dismantleOnQuiesced then thisNode.release()
+			else stepDoer.executeSequentially(() => env.controlPlane.onNodeQuiesced(myId))
+		}
 
 		override def requestWakeUp(reason: WakeUpReason, wakeupsDone: Int, callback: () => Unit): WakeUpToken = {
 			env.clock.registerWakeUp(thisNode, reason, wakeupsDone, callback)

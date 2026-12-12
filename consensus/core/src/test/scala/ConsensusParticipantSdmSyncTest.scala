@@ -1,5 +1,6 @@
 package readren.consensus
 
+import ClusterAdminClientSdm.ElectorateChangeOutcome
 import ConsensusParticipantSdm.*
 import env.*
 import protocol.*
@@ -14,11 +15,71 @@ import scribe.output.TextOutput
 import scribe.throwable.TraceLoggableMessage
 import scribe.{Level, LogRecord, Priority}
 
+import java.nio.channels.ClosedChannelException
+import java.util.concurrent.TimeoutException
+import scala.collection.immutable.ListSet
 import scala.collection.mutable
 import scala.util.{Failure, Random, Success, Try}
 
 object ConsensusParticipantSdmSyncTest {
 	final val MAX_PERMIT_QUIESCENCE_RETRIES: Int = 9
+
+	/** Minimum per-attempt timeout in virtual steps for administrative electorate-change RPCs. */
+	private final val MinimumAdminAttemptTimeoutSteps: Int = 150
+
+	/** Minimum initial backoff delay in virtual steps after an exhausted administrative candidate round. */
+	private final val MinimumAdminBackoffBaseSteps: Int = 5
+
+	/** Multiplier per cluster node determining initial retry-round backoff delays. */
+	private final val BackoffBaseStepsPerNode: Int = 2
+
+	/** Minimum upper cap in virtual steps for exponential administrative retry-round backoff delays. */
+	private final val MinimumAdminBackoffMaximumSteps: Int = 40
+
+	/** Divisor applied to the maximum partition epoch duration when capping exponential client retry backoff delays. */
+	private final val PartitionEpochBackoffCapDivisor: Int = 4
+
+	/** Minimum end-to-end virtual-step deadline budget allotted to each administrative reconfiguration request. */
+	private final val MinimumAdminRequestDeadlineSteps: Int = 6000
+
+	/** Minimum number of partition-plus-healed flight cycles included in each administrative request deadline. */
+	private final val MinimumAdminDeadlineCycles: Int = 8
+
+	/** Divisor converting `maxRetries` into administrative deadline cycles. */
+	private final val AdminRetriesPerDeadlineCycle: Int = 3
+
+	/** Fraction of a client request's total deadline budget past which active network partitions heal or disarm. */
+	private final val PartitionPressureDeadlineFraction: Double = 0.5
+
+	/** Minimum per-attempt timeout in virtual steps for linearizable client command RPCs. */
+	private final val MinimumCommandAttemptTimeoutSteps: Int = 120
+
+	/** Minimum initial backoff delay in virtual steps after an exhausted command candidate round. */
+	private final val MinimumCommandBackoffBaseSteps: Int = 4
+
+	/** Minimum upper cap in virtual steps for exponential command retry-round backoff delays. */
+	private final val MinimumCommandBackoffMaximumSteps: Int = 32
+
+	/** Minimum end-to-end virtual-step deadline budget allotted to each client command submission. */
+	private final val MinimumCommandRequestDeadlineSteps: Int = 4000
+
+	/** Minimum number of partition-plus-healed flight cycles included in each command deadline. */
+	private final val MinimumCommandDeadlineCycles: Int = 8
+
+	/** Divisor converting `maxRetries` into command deadline cycles. */
+	private final val CommandRetriesPerDeadlineCycle: Int = 3
+
+	/** Minimum number of concurrent client instances created per simulation run. */
+	private final val MinimumClientPoolSize: Int = 3
+
+	/** Exclusive upper bound on randomized additional clients beyond [[MinimumClientPoolSize]]. */
+	private final val ClientPoolSizeVariance: Int = 2
+
+	/** Minimum concurrent in-flight command pipeline depth per client instance. */
+	private final val MinimumPipelineWindow: Int = 2
+
+	/** Exclusive upper bound on randomized additional pipeline depth beyond [[MinimumPipelineWindow]]. */
+	private final val PipelineWindowVariance: Int = 3
 }
 
 /** A synchronous, discrete-event invariant verification test suite for [[ConsensusParticipantSdm]],
@@ -93,9 +154,6 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 		case Buffer
 	}
 
-	/** Synthetic client identifier used for simulated client command submissions. */
-	private val TestClientId: String = "c-1"
-
 	/** Denominator basis for percentage probability evaluations. */
 	private val PercentageBasis: Int = 100
 
@@ -155,6 +213,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 		scribe.Logger.root.withMinimumLevel(scribeLevel).replace()
 		scribe.info(s"\n----------------\nBegin: clusterSize=$clusterSize, initialConfig=${initialConfigMask.mkString("[", ", ", "]")}, randomnessSeed=$randomnessSeed, startWithHighestPriorityParticipant=$startWithHighestPriorityParticipant, numberOfCommandsToSend=$numberOfCommandsToSend, requestFailurePercentage=$requestFailurePercentage, responseFailurePercentage=$responseFailurePercentage, electorateChangeProbability=$electorateChangeProbability, maxRetries=$maxRetries, remembersLastAppliedCommandIndex=$remembersLastAppliedCommandIndex, logCompactionThreshold=$logCompactionThreshold, maxInFlightAppendsPerPeer=$maxInFlightAppendsPerPeer, logRetentionAfterSnapshot=$logRetentionAfterSnapshot, computeDomainProbability=$computeDomainProbability, ticksPerNodeCycle=$ticksPerNodeCycle, asymmetricSplitProbability=$asymmetricSplitProbability, bufferPartitionProbability=$bufferPartitionProbability, maxPartitionWakeUps=$maxPartitionWakeUps, partitionBaseStepsPerChannel=$partitionBaseStepsPerChannel, healedBaseStepsPerChannel=$healedBaseStepsPerChannel, emaSmoothingDecay=$emaSmoothingDecay, retiringParticipantMaxRetries=$retiringParticipantMaxRetries, scribeLevel=$scribeLevel\n($clusterSize, IArray(${initialConfigMask.mkString(", ")}), ${randomnessSeed}L, $startWithHighestPriorityParticipant, $numberOfCommandsToSend, $requestFailurePercentage, $responseFailurePercentage, ${electorateChangeProbability}f, $maxRetries, $remembersLastAppliedCommandIndex, $logCompactionThreshold, $maxInFlightAppendsPerPeer, $logRetentionAfterSnapshot, ${computeDomainProbability}f, $ticksPerNodeCycle, ${asymmetricSplitProbability}f, ${bufferPartitionProbability}f, $maxPartitionWakeUps, $partitionBaseStepsPerChannel, $healedBaseStepsPerChannel, $emaSmoothingDecay, $retiringParticipantMaxRetries),")
 		val testCompletionHeader = "**** TEST COMPLETED! **** Stopping the Net. Result:"
+		var closingClients: Boolean = false
+		var closeClientsOnExit: () => Unit = () => ()
 		try {
 			val random = new Random(randomnessSeed)
 			val initialSeedSet: Set[NodeId] = (0 until clusterSize).filter(initialConfigMask).map(i => NodeId(s"p-$i")).toSet
@@ -230,6 +290,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			/** Maximum graceful shutdown attempts before asserting failure. */
 			val maxShutdownAttempts: Int = maxRetries
 
+			/** Virtual steps to wait before re-submitting graceful shutdown after a conflicting in-progress electorate change is reported. */
+			val shutdownConflictBackoffSteps: Int = clusterSize * ticksPerNodeCycle
+
 			/** Workload-scaled total simulation step budget bounding the main execution loop. */
 			val maxTotalSteps: Int = ((numberOfCommandsToSend * maxRetries) + (maxShutdownAttempts * clusterSize)) * (maxPartitionSteps + healedEpochStepsTarget) / clusterSize
 
@@ -242,22 +305,60 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			/** Upper bound on commit interval delta samples to prevent partition stalls from distorting the moving average. */
 			val maxEmaDeltaCap: Int = (maxPartitionSteps / 4).max(50)
 
-			/** Backoff delay in simulation steps before resubmitting a secluded graceful shutdown request. */
-			val shutdownBackoffSteps: Int = clusterSize * ticksPerNodeCycle
-
 			// --- Reconfiguration Coordination and Client State ---
-			/** Randomized pool of simulated clients (Tier 3) driving concurrent business command submissions and pipelining. */
-			val clientPoolSize: Int = 3 + random.nextInt(2)
-			val clients: IArray[SimulatedClient] = IArray.tabulate(clientPoolSize) { i =>
-				val window = 2 + random.nextInt(3)
-				new SimulatedClient(
-					clientId = s"c-$i",
-					env = env,
-					initialKnownEndpoints = initialSeeds,
-					maxInFlightSteps = maxInFlightSteps,
-					maxRetries = maxRetries,
-					pipelineWindow = window
-				)
+			/** Seed participant pool ordered according to [[startWithHighestPriorityParticipant]] so initial unhinted client probes target the intended endpoint. */
+			val orderedSeedParticipants: ListSet[NodeId] =
+				if startWithHighestPriorityParticipant then ListSet.from(initialSeeds.toSeq.sorted)
+				else ListSet.from(initialSeeds.toSeq.sorted.reverse)
+
+			val adminAttemptTimeoutSteps: Int = math.max(MinimumAdminAttemptTimeoutSteps, maxInFlightSteps)
+			val adminBackoffBaseSteps: Int = math.max(MinimumAdminBackoffBaseSteps, clusterSize * BackoffBaseStepsPerNode)
+			val adminBackoffMaximumSteps: Int = math.max(MinimumAdminBackoffMaximumSteps, maxPartitionSteps / PartitionEpochBackoffCapDivisor)
+			val adminRequestDeadlineSteps: Int = math.max(MinimumAdminRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumAdminDeadlineCycles, maxRetries / AdminRetriesPerDeadlineCycle))
+
+			val adminSdm = new EnvClusterAdminClientSdm(
+				env = env,
+				tag = "sync-admin",
+				backoffBaseSteps = adminBackoffBaseSteps,
+				backoffMaxSteps = adminBackoffMaximumSteps,
+				attemptTimeoutSteps = adminAttemptTimeoutSteps,
+				requestDeadlineSteps = adminRequestDeadlineSteps
+			)
+			val adminClient = new adminSdm.ClusterAdminClient(orderedSeedParticipants)
+
+			val commandAttemptTimeoutSteps: Int = math.max(MinimumCommandAttemptTimeoutSteps, maxInFlightSteps)
+			val commandBackoffBaseSteps: Int = math.max(MinimumCommandBackoffBaseSteps, clusterSize * BackoffBaseStepsPerNode)
+			val commandBackoffMaximumSteps: Int = math.max(MinimumCommandBackoffMaximumSteps, maxPartitionSteps / PartitionEpochBackoffCapDivisor)
+			val commandRequestDeadlineSteps: Int = math.max(MinimumCommandRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumCommandDeadlineCycles, maxRetries / CommandRetriesPerDeadlineCycle))
+
+			val commandSdm = new EnvClusterCommandClientSdm(
+				env = env,
+				tag = "sync-command",
+				backoffBaseSteps = commandBackoffBaseSteps,
+				backoffMaxSteps = commandBackoffMaximumSteps,
+				attemptTimeoutSteps = commandAttemptTimeoutSteps,
+				requestDeadlineSteps = commandRequestDeadlineSteps
+			)
+
+			/** Randomized pool of production [[ClusterCommandClientSdm.ClusterCommandClient]] instances driving concurrent command submissions and pipelining. */
+			val clientPoolSize: Int = MinimumClientPoolSize + random.nextInt(ClientPoolSizeVariance)
+			val pipelineWindows: IArray[Int] = IArray.fill(clientPoolSize)(MinimumPipelineWindow + random.nextInt(PipelineWindowVariance))
+			val commandClients: IArray[commandSdm.ClusterCommandClient] = IArray.tabulate(clientPoolSize)(_ => new commandSdm.ClusterCommandClient(orderedSeedParticipants))
+
+			val nextSerialToSubmit: Array[Int] = Array.fill(clientPoolSize)(1)
+			val inFlightCount: Array[Int] = Array.fill(clientPoolSize)(0)
+			val completedCount: Array[Int] = Array.fill(clientPoolSize)(0)
+			var commandClientsClosed: Boolean = false
+			var commandFailure: Option[Throwable] = None
+
+			closeClientsOnExit = () => {
+				if !commandClientsClosed then {
+					commandClientsClosed = true
+					commandClients.foreach(_.close())
+				}
+				commandSdm.sequencer.walk()
+				adminClient.close()
+				adminSdm.sequencer.walk()
 			}
 
 			val baseCommandsPerClient: Int = numberOfCommandsToSend / clientPoolSize
@@ -266,212 +367,45 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				baseCommandsPerClient + (if i < extraCommands then 1 else 0)
 			}
 
-			/** Target participant currently addressed by administrative reconfiguration submissions. */
-			var reconfigTarget: NodeId = if startWithHighestPriorityParticipant then initialSeeds.toSeq.min else initialSeeds.toSeq.max
-
-			/** Accumulated set of all participant endpoints discovered across reconfiguration history. */
-			val reconfigEndpoints: mutable.Set[NodeId] = mutable.Set.from(initialSeeds)
-
 			/** Elapsed discrete simulation step counter. */
 			var totalSteps: Int = 0
 
-			/** Shared tracker for in-flight electorate change requests submitted by ElectorateNoise and GracefulShutdown. */
-			object ElectorateTracker {
-				/** In-flight tracking container recording the submission handle, elapsed steps, and retries. */
-				final class InFlightElectorateChange(val handle: ElectorateChangeHandle, var inFlightSteps: Int = 0, var retries: Int = 0)
-
-				/** Active map of in-flight electorate changes indexed by unique request ID. */
-				val inFlightElectorateChanges: mutable.Map[String, InFlightElectorateChange] = mutable.Map.empty
-
-				/** Rotates across a candidate pool of participants, preserving candidate pool priority order.
-				 * @param candidatesPool the candidate set to choose from.
-				 * @param currentTarget the participant identifier that was previously targeted. */
-				def rotateAmong(candidatesPool: Iterable[NodeId], currentTarget: NodeId): Option[NodeId] = {
-					val candidates = candidatesPool.toSeq.distinct
-					if candidates.nonEmpty then {
-						candidates.find(_ != currentTarget).orElse(candidates.headOption)
-					} else None
-				}
-
-				/** Rotates the target participant across all presumed active participants or known reconfiguration endpoints.
-				 * @param currentTarget the participant identifier that was previously targeted. */
-				def rotateTargetParticipant(currentTarget: NodeId): Unit = {
-					val activePool = if env.controlPlane.presumedActiveParticipants.nonEmpty then env.controlPlane.presumedActiveParticipants else reconfigEndpoints
-					val candidates = activePool.toSeq.sorted
-					if candidates.nonEmpty then {
-						val nextIdx = (candidates.indexOf(currentTarget) + 1) % candidates.size
-						reconfigTarget = candidates(nextIdx)
+			def pumpClients(): Unit = {
+				if !commandClientsClosed then {
+					var needsPump = false
+					var idx = 0
+					while idx < clientPoolSize && !needsPump do {
+						if inFlightCount(idx) < pipelineWindows(idx) && nextSerialToSubmit(idx) <= targetCommandsPerClient(idx) then needsPump = true
+						idx += 1
 					}
-				}
-
-				/** Polls the status of all active electorate changes, updating cluster membership and handling completions or timeouts. */
-				def pollActiveElectorateChanges(): Unit = {
-					if inFlightElectorateChanges.nonEmpty then {
-						val completedReqIds = mutable.ArrayBuffer.empty[String]
-						val newInFlight = mutable.ArrayBuffer.empty[InFlightElectorateChange]
-						for (reqId, inFlight) <- inFlightElectorateChanges do {
-							val currentHandle = inFlight.handle
-							if NetworkPartitions.isPartitionActive && inFlight.retries > maxRetries / 2 then {
-								NetworkPartitions.healPartition()
-							}
-							env.electorateChangeStatus(reqId) match {
-								case ElectorateChangeStatus.Completed(res) =>
-									if currentHandle.desiredParticipants.isEmpty then {
-										completedReqIds += reqId
-										scribe.trace(s"GracefulShutdown completed $reqId on ${currentHandle.targetNodeId} with $res")
-										if res.isTerminal then {
-											GracefulShutdown.shutdownCommitted = true
-											env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
-										} else {
-											res match {
-												case ElectorateChangeResponse.AskTheLeader(suggested) =>
-													val leaderNodeId = suggested.head
-													reconfigTarget = leaderNodeId
-													reconfigEndpoints ++= suggested
-													GracefulShutdown.shutdownBackoffRemaining = 0
-												case _: ElectorateChangeResponse.Excluded[_] | _: ElectorateChangeResponse.Stopped[_] =>
-													env.controlPlane.onParticipantExcluded(currentHandle.targetNodeId)
-													reconfigEndpoints.remove(currentHandle.targetNodeId)
-													val candidate = rotateAmong(res.suggestedParticipants, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = candidate
-													GracefulShutdown.shutdownBackoffRemaining = 0
-												case _: ElectorateChangeResponse.CatchingUp[_] =>
-													env.controlPlane.onParticipantExcluded(currentHandle.targetNodeId)
-													val candidate = rotateAmong(res.suggestedParticipants, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = candidate
-													GracefulShutdown.shutdownBackoffRemaining = 0
-												case _: ElectorateChangeResponse.AnotherChangeInProgress[_] =>
-													val candidate = rotateAmong(res.suggestedParticipants, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = candidate
-													GracefulShutdown.shutdownBackoffRemaining = shutdownBackoffSteps
-												case _ =>
-													val candidate = rotateAmong(res.suggestedParticipants, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = candidate
-													GracefulShutdown.shutdownBackoffRemaining = shutdownBackoffSteps
-											}
-										}
-									} else {
-										completedReqIds += reqId
-										res match {
-											case ElectorateChangeResponse.SuccessfullyChanged | ElectorateChangeResponse.AlreadyChanged =>
-												env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = true)
-												reconfigEndpoints ++= currentHandle.desiredParticipants
-											case ElectorateChangeResponse.AskTheLeader(suggested) =>
-												val leaderNodeId = suggested.head
-												reconfigTarget = leaderNodeId
-												reconfigEndpoints ++= suggested
-												if inFlight.retries < maxRetries then {
-													val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-													newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-												} else {
-													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-												}
-											case _: ElectorateChangeResponse.Excluded[_] | _: ElectorateChangeResponse.Stopped[_] =>
-												env.controlPlane.onParticipantExcluded(currentHandle.targetNodeId)
-												reconfigEndpoints.remove(currentHandle.targetNodeId)
-												if inFlight.retries < maxRetries then {
-													val candidatePool = res.suggestedParticipants ++ env.controlPlane.presumedActiveParticipants
-													val nextTarget = rotateAmong(candidatePool, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = nextTarget
-													val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-													newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-												} else {
-													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-												}
-											case _: ElectorateChangeResponse.CatchingUp[_] =>
-												env.controlPlane.onParticipantExcluded(currentHandle.targetNodeId)
-												if inFlight.retries < maxRetries then {
-													val candidatePool = res.suggestedParticipants ++ env.controlPlane.presumedActiveParticipants
-													val nextTarget = rotateAmong(candidatePool, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = nextTarget
-													val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-													newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-												} else {
-													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-												}
-											case ElectorateChangeResponse.AnotherChangeInProgress(_, inProgressTargetParticipants, _) =>
-												if currentHandle.desiredParticipants == inProgressTargetParticipants then {
-													if inFlight.retries < maxRetries then {
-														val candidatePool = res.suggestedParticipants ++ env.controlPlane.presumedActiveParticipants
-														val nextTarget = rotateAmong(candidatePool, currentHandle.targetNodeId).getOrElse {
-															rotateTargetParticipant(currentHandle.targetNodeId)
-															reconfigTarget
-														}
-														reconfigTarget = nextTarget
-														val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-														newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-													} else {
-														env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-													}
-												} else {
-													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-												}
-											case _ =>
-												if inFlight.retries < maxRetries then {
-													val candidatePool = res.suggestedParticipants ++ env.controlPlane.presumedActiveParticipants
-													val nextTarget = rotateAmong(candidatePool, currentHandle.targetNodeId).getOrElse {
-														rotateTargetParticipant(currentHandle.targetNodeId)
-														reconfigTarget
-													}
-													reconfigTarget = nextTarget
-													val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-													newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-												} else {
-													env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
+					if needsPump then {
+						commandSdm.sequencer.run {
+							for i <- commandClients.indices do {
+								val clientId = s"c-$i"
+								val client = commandClients(i)
+								while inFlightCount(i) < pipelineWindows(i) && nextSerialToSubmit(i) <= targetCommandsPerClient(i) do {
+									val serial = nextSerialToSubmit(i)
+									nextSerialToSubmit(i) += 1
+									inFlightCount(i) += 1
+									client.submit(TestClientCommand(serial, clientId)).triggerCallbacks()(
+										processed => {
+											assert(processed.content == serial, s"Client $clientId expected serial $serial, got ${processed.content}")
+											inFlightCount(i) -= 1
+											completedCount(i) += 1
+										},
+										{
+											case _: ClosedChannelException if closingClients =>
+												inFlightCount(i) -= 1
+											case err =>
+												inFlightCount(i) -= 1
+												if commandFailure.isEmpty then {
+													commandFailure = Some(new AssertionError(s"Client $clientId command $serial failed (leaderHint=${client.currentLeaderHint}, backoffRounds=${commandSdm.maxActiveBackoffRounds}, presumedActive=${env.controlPlane.presumedActiveParticipants}, nonQuiesced=[${env.oracle.formatNonQuiescedNodesDiagnostic}], totalSteps=$totalSteps): $err", err))
 												}
 										}
-									}
-								case ElectorateChangeStatus.Failed(err) =>
-									completedReqIds += reqId
-									if currentHandle.desiredParticipants.isEmpty then {
-										scribe.trace(s"GracefulShutdown failed $reqId on ${currentHandle.targetNodeId} with $err")
-										rotateTargetParticipant(currentHandle.targetNodeId)
-										GracefulShutdown.shutdownBackoffRemaining = shutdownBackoffSteps
-									} else if inFlight.retries < maxRetries then {
-										rotateTargetParticipant(currentHandle.targetNodeId)
-										val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-										newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-									} else {
-										env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-									}
-								case ElectorateChangeStatus.InFlight =>
-									inFlight.inFlightSteps += 1
-									if inFlight.inFlightSteps > maxInFlightSteps then {
-										completedReqIds += reqId
-										if currentHandle.desiredParticipants.isEmpty then {
-											scribe.trace(s"GracefulShutdown timed out $reqId on ${currentHandle.targetNodeId} after ${inFlight.inFlightSteps} steps")
-											rotateTargetParticipant(currentHandle.targetNodeId)
-											GracefulShutdown.shutdownBackoffRemaining = shutdownBackoffSteps
-										} else if inFlight.retries < maxRetries then {
-											rotateTargetParticipant(currentHandle.targetNodeId)
-											val newHandle = env.submitElectorateChange(reconfigTarget, currentHandle.desiredParticipants)
-											newInFlight += new InFlightElectorateChange(newHandle, 0, inFlight.retries + 1)
-										} else {
-											env.controlPlane.onReconfigurationTerminal(currentHandle.desiredParticipants, isSuccessful = false)
-										}
-									}
+									)
+								}
 							}
 						}
-						for reqId <- completedReqIds do inFlightElectorateChanges.remove(reqId)
-						for item <- newInFlight do inFlightElectorateChanges(item.handle.requestId) = item
 					}
 				}
 			}
@@ -488,6 +422,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				var scheduledElectorateChangeStep: Option[Int] = None
 				/** Total count of noise electorate changes injected throughout the simulation. */
 				var noiseElectorateChangesCount: Int = 0
+				/** True while a noise-triggered reconfiguration request is awaiting resolution from [[adminClient]]. */
+				var activeNoiseRequest: Boolean = false
 
 				/** Observes commit index progression, schedules noise events, and injects configuration changes. */
 				def inject(): Unit = {
@@ -498,7 +434,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 						lastCommittedIndex = currentMaxCommitted
 						emaStepsBetweenCommits = emaSmoothingDecay * emaStepsBetweenCommits + emaSmoothingWeight * math.min(deltaSteps, maxEmaDeltaCap)
 
-						if electorateChangeProbability > 0.0f && scheduledElectorateChangeStep.isEmpty && ElectorateTracker.inFlightElectorateChanges.isEmpty then {
+						if electorateChangeProbability > 0.0f && scheduledElectorateChangeStep.isEmpty && !activeNoiseRequest then {
 							if random.nextFloat() < electorateChangeProbability then {
 								val delay = math.max(1, (random.nextFloat() * emaStepsBetweenCommits).toInt)
 								scheduledElectorateChangeStep = Some(totalSteps + delay)
@@ -508,43 +444,74 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 
 					if scheduledElectorateChangeStep.exists(totalSteps >= _) then {
 						scheduledElectorateChangeStep = None
-						if ElectorateTracker.inFlightElectorateChanges.isEmpty then {
+						if !activeNoiseRequest then {
 							val activeCandidates = env.controlPlane.presumedActiveParticipants.toSeq.sorted
 							if activeCandidates.nonEmpty then {
 								val newMask = Array.fill(activeCandidates.size)(random.nextBoolean())
 								if !newMask.contains(true) then newMask(random.nextInt(activeCandidates.size)) = true
 								val desiredParticipants = activeCandidates.indices.filter(newMask).map(activeCandidates).toSet
 								if desiredParticipants != env.controlPlane.presumedActiveParticipants then {
-									val targetNode = reconfigTarget
-									env.controlPlane.onReconfigurationProposed(desiredParticipants)
-									val ccHandle = env.submitElectorateChange(targetNode, desiredParticipants)
-									ElectorateTracker.inFlightElectorateChanges(ccHandle.requestId) = new ElectorateTracker.InFlightElectorateChange(ccHandle, 0)
 									noiseElectorateChangesCount += 1
+									val requestId = s"noise-$noiseElectorateChangesCount"
+									activeNoiseRequest = true
+									adminSdm.sequencer.run {
+										env.controlPlane.onReconfigurationProposed(desiredParticipants)
+										adminClient.requestElectorateChange(requestId, desiredParticipants).triggerCallbacks()(
+											{
+												case ElectorateChangeOutcome.Changed(electorateIndex) =>
+													assert(electorateIndex > 0L, s"Expected positive electorateIndex for $requestId, got $electorateIndex")
+													env.controlPlane.onReconfigurationTerminal(desiredParticipants, isSuccessful = true)
+													activeNoiseRequest = false
+												case ElectorateChangeOutcome.AlreadyChanged(electorateIndex) =>
+													assert(electorateIndex > 0L, s"Expected positive electorateIndex for $requestId, got $electorateIndex")
+													env.controlPlane.onReconfigurationTerminal(desiredParticipants, isSuccessful = true)
+													activeNoiseRequest = false
+												case _: ElectorateChangeOutcome.ConflictingChangeInProgress[?] =>
+													env.controlPlane.onReconfigurationTerminal(desiredParticipants, isSuccessful = false)
+													activeNoiseRequest = false
+												case ElectorateChangeOutcome.AllKnownParticipantsStopped(stopped) =>
+													throw new AssertionError(s"Unexpected AllKnownParticipantsStopped($stopped) during ElectorateNoise $requestId targeting $desiredParticipants (presumedActive=${env.controlPlane.presumedActiveParticipants})")
+											},
+											{
+												case _: TimeoutException =>
+													env.controlPlane.onReconfigurationTerminal(desiredParticipants, isSuccessful = false)
+													activeNoiseRequest = false
+												case _: ClosedChannelException if closingClients =>
+													activeNoiseRequest = false
+												case err =>
+													throw new AssertionError(s"Unexpected ElectorateNoise failure for $requestId targeting $desiredParticipants: $err", err)
+											}
+										)
+									}
 								}
 							}
 						}
 					}
-
-					ElectorateTracker.pollActiveElectorateChanges()
 				}
 			}
 
 			/** Drives cluster graceful shutdown by proposing an empty electorate and tracking quiescence retries under network faults. */
 			object GracefulShutdown {
-				/** Total shutdown attempts initiated by the coordinator. */
-				var shutdownAttempts: Int = 0
-				/** True once an electorate change reducing participants to empty is committed. */
+				/** True once the single graceful-shutdown empty-electorate request has been submitted to [[adminClient]]. */
+				var shutdownSubmitted: Boolean = false
+				/** True once an electorate change reducing participants to empty is committed or reconciled across all active participants. */
 				var shutdownCommitted: Boolean = false
-				/** Delay counter in simulation steps before resubmitting an empty electorate request after seclusion. */
-				var shutdownBackoffRemaining: Int = 0
+				/** Captures any fatal failure returned asynchronously by the graceful-shutdown request. */
+				var shutdownFailure: Option[Throwable] = None
 				/** Highest quiescence authorization retries observed across all nodes during post-commit shutdown. */
 				var maxQuiescenceRetriesObserved: Int = 0
 				/** Highest unreachable retiree replication retries observed across all nodes during post-commit shutdown. */
 				var maxUnreachableRetriesObserved: Int = 0
+				/** Number of times graceful shutdown was rejected due to a conflicting in-progress electorate change. */
+				var shutdownConflictRetries: Int = 0
+				/** Remaining virtual steps to wait before re-submitting graceful shutdown after a conflicting in-progress change. */
+				var shutdownConflictBackoffRemaining: Int = 0
 
 				/** Drives graceful shutdown requests until all nodes are unseated and quiesced. */
 				def drive(): Unit = {
 					ElectorateNoise.scheduledElectorateChangeStep = None
+
+					shutdownFailure.foreach(err => throw err)
 
 					if shutdownCommitted then {
 						for w <- env.clock.pendingWakeUps do {
@@ -557,7 +524,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 					}
 
 					val shouldDisarm = if !shutdownCommitted then {
-						shutdownAttempts > maxShutdownAttempts / 2
+						(shutdownSubmitted && adminSdm.hasActiveRequestPastDeadlineFraction(PartitionPressureDeadlineFraction)) ||
+							shutdownConflictRetries >= math.max(1, (maxShutdownAttempts * PartitionPressureDeadlineFraction).toInt)
 					} else {
 						maxQuiescenceRetriesObserved >= math.max(1, maxPermitQuiescenceRetries / 2) ||
 							maxUnreachableRetriesObserved >= math.max(1, env.retiringParticipantMaxRetries / 2)
@@ -566,23 +534,48 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 					if shouldDisarm && !NetworkPartitions.partitionsPermanentlyDisarmed then {
 						NetworkPartitions.disarmAndHeal()
 					}
-					if !shutdownCommitted then {
-						if shutdownBackoffRemaining > 0 then {
-							shutdownBackoffRemaining -= 1
-						} else if ElectorateTracker.inFlightElectorateChanges.isEmpty then {
-							shutdownAttempts += 1
-							if shutdownAttempts > maxShutdownAttempts then {
-								throw new AssertionError(s"Cluster failed to gracefully shut down after $maxShutdownAttempts attempts across participants $reconfigEndpoints")
-							}
-							val candidate = reconfigTarget
-							scribe.trace(s"GracefulShutdown attempt $shutdownAttempts: candidate=$candidate, reconfigTarget=$reconfigTarget")
+					if shutdownConflictBackoffRemaining > 0 then {
+						shutdownConflictBackoffRemaining -= 1
+					} else if !shutdownCommitted && !shutdownSubmitted && !ElectorateNoise.activeNoiseRequest then {
+						shutdownSubmitted = true
+						adminSdm.sequencer.run {
 							env.controlPlane.onReconfigurationProposed(Set.empty)
-							val shutdownHandle = env.submitElectorateChange(candidate, Set.empty[NodeId])
-							ElectorateTracker.inFlightElectorateChanges(shutdownHandle.requestId) = new ElectorateTracker.InFlightElectorateChange(shutdownHandle, 0)
+							adminClient.requestElectorateChange("graceful-shutdown", Set.empty).triggerCallbacks()(
+								{
+									case ElectorateChangeOutcome.Changed(electorateIndex) =>
+										assert(electorateIndex > 0L, s"Expected positive electorateIndex for graceful-shutdown, got $electorateIndex")
+										shutdownCommitted = true
+										env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
+									case ElectorateChangeOutcome.AlreadyChanged(electorateIndex) =>
+										assert(electorateIndex > 0L, s"Expected positive electorateIndex for graceful-shutdown, got $electorateIndex")
+										shutdownCommitted = true
+										env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
+									case ElectorateChangeOutcome.AllKnownParticipantsStopped(stopped) =>
+										val presumedActive = env.controlPlane.presumedActiveParticipants
+										if presumedActive.subsetOf(stopped) then {
+											shutdownCommitted = true
+											env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = true)
+										} else {
+											shutdownFailure = Some(new AssertionError(s"GracefulShutdown received AllKnownParticipantsStopped($stopped), which does not cover presumedActiveParticipants=$presumedActive"))
+										}
+									case conflict: ElectorateChangeOutcome.ConflictingChangeInProgress[?] =>
+										env.controlPlane.onReconfigurationTerminal(Set.empty, isSuccessful = false)
+										shutdownSubmitted = false
+										shutdownConflictRetries += 1
+										if shutdownConflictRetries > maxShutdownAttempts then {
+											shutdownFailure = Some(new AssertionError(s"GracefulShutdown exceeded maxShutdownAttempts ($maxShutdownAttempts) due to persistent conflict $conflict (leaderHint=${adminClient.currentLeaderHint})"))
+										} else {
+											shutdownConflictBackoffRemaining = shutdownConflictBackoffSteps
+										}
+								},
+								{
+									case _: ClosedChannelException if closingClients => ()
+									case err =>
+										shutdownFailure = Some(new AssertionError(s"Cluster failed to gracefully shut down (leaderHint=${adminClient.currentLeaderHint}, backoffRounds=${adminSdm.maxActiveBackoffRounds}): $err", err))
+								}
+							)
 						}
 					}
-
-					ElectorateTracker.pollActiveElectorateChanges()
 				}
 			}
 
@@ -703,7 +696,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 					} else {
 						env.network.activeChannelKeys
 					}
-					if activeChannels.isEmpty && !env.allNodes.exists(_.stepDoer.hasPendingTasks) then {
+					if activeChannels.isEmpty && !commandSdm.sequencer.hasPendingTasks && !adminSdm.sequencer.hasPendingTasks && !env.allNodes.exists(_.stepDoer.hasPendingTasks) then {
 						val allActiveTimerEntries = for {
 							(nodeId, timers) <- WakeUpSynchronization.nodeTimers
 							(tokenId, remaining) <- timers
@@ -805,18 +798,26 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				}
 			}
 
-			def areAllCommandsCompleted: Boolean = clients.indices.forall { i =>
-				clients(i).currentCommandSerial > targetCommandsPerClient(i)
+			def areAllCommandsCompleted: Boolean = commandClients.indices.forall { i =>
+				completedCount(i) >= targetCommandsPerClient(i)
 			}
 
 			while (!env.oracle.areAllNodesQuiesced || !areAllCommandsCompleted) && totalSteps < maxTotalSteps do {
 				totalSteps += 1
 
-				for i <- clients.indices do {
-					clients(i).driveCommandLifecycle(targetCommandsPerClient(i))
-				}
-				if NetworkPartitions.isPartitionActive && clients.exists(_.commandRetries > maxRetries / 2) then {
-					NetworkPartitions.healPartition()
+				if !commandClientsClosed then {
+					pumpClients()
+					commandSdm.pollStep()
+					commandFailure.foreach(err => throw err)
+					if NetworkPartitions.isPartitionActive && commandSdm.hasActiveRequestPastDeadlineFraction(PartitionPressureDeadlineFraction) then {
+						NetworkPartitions.healPartition()
+					}
+					if areAllCommandsCompleted then {
+						commandClientsClosed = true
+						commandClients.foreach(_.close())
+						commandSdm.sequencer.walk()
+						assert(!commandSdm.hasActiveWork, "Command SDM retained active work after all commands completed")
+					}
 				}
 
 				if !areAllCommandsCompleted then {
@@ -824,6 +825,11 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				} else {
 					GracefulShutdown.drive()
 				}
+				adminSdm.pollStep()
+				if NetworkPartitions.isPartitionActive && ElectorateNoise.activeNoiseRequest && adminSdm.hasActiveRequestPastDeadlineFraction(PartitionPressureDeadlineFraction) then {
+					NetworkPartitions.healPartition()
+				}
+				GracefulShutdown.shutdownFailure.foreach(err => throw err)
 
 				NetworkPartitions.advanceEpoch()
 
@@ -834,10 +840,21 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 
 			if totalSteps >= maxTotalSteps then {
 				val nonQuiesced = env.oracle.formatNonQuiescedNodesDiagnostic
-				val totalCommandsSucceeded = clients.map(_.totalCommandsSucceeded).sum
+				val totalCommandsSucceeded = completedCount.sum
 				throw new AssertionError(s"Simulation reached step limit of $maxTotalSteps. Commands sent: $totalCommandsSucceeded/$numberOfCommandsToSend, allNodesQuiesced=${env.oracle.areAllNodesQuiesced}, nonQuiesced=[$nonQuiesced]")
 			}
-			assert(env.oracle.areAllNodesQuiesced, s"Not all nodes reached QUIESCED after simulation (${GracefulShutdown.shutdownAttempts} shutdown attempts)")
+			assert(env.oracle.areAllNodesQuiesced, s"Not all nodes reached QUIESCED after simulation (shutdownSubmitted=${GracefulShutdown.shutdownSubmitted}, shutdownCommitted=${GracefulShutdown.shutdownCommitted}, backoffRounds=${adminSdm.maxActiveBackoffRounds})")
+
+			closingClients = true
+			if !commandClientsClosed then {
+				commandClientsClosed = true
+				commandClients.foreach(_.close())
+				commandSdm.sequencer.walk()
+			}
+			assert(!commandSdm.hasActiveWork, "Command SDM retained active work after cluster quiescence")
+			adminClient.close()
+			adminSdm.sequencer.walk()
+			assert(!adminSdm.hasActiveWork, "Admin SDM retained active work after cluster quiescence")
 
 			// Final invariant verification
 			env.oracle.checkLogMatching()
@@ -850,6 +867,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				scribe.trace(s"$testCompletionHeader failed with:", e)
 				throw e
 		} finally {
+			closingClients = true
+			closeClientsOnExit()
 			scribe.Logger.root.withMinimumLevel(Level.Trace).replace()
 		}
 	}
@@ -1033,45 +1052,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 		)
 
 		val failingCases = Seq[FailingCase](
-			(3, IArray(true, true, true), -6334503564539640371L, false, 30, 10, 10, 0.1f, 25, true, 3, 9, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), 6862003055765340310L, false, 30, 10, 10, 0.1f, 25, true, 5, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(7, IArray(true, true, true, true, true, true, true), -2151228842506317038L, false, 10, 10, 10, 0.1f, 25, false, 3, 9, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), 8770737199023491237L, false, 30, 10, 10, 0.1f, 25, false, 3, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), -4081278148514554797L, true, 30, 10, 10, 0.1f, 25, true, 5, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(3, IArray(true, true, true), -7186606340068033813L, true, 30, 10, 10, 0.1f, 25, false, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(7, IArray(true, true, true, true, true, true, true), -9068938783188895233L, true, 30, 10, 10, 0.1f, 25, false, 3, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(3, IArray(true, true, true), 6275675194096261271L, false, 30, 10, 10, 0.1f, 25, false, 3, 9, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), 3392782448973611414L, false, 30, 10, 10, 0.1f, 25, true, 5, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), 348902260173106136L, true, 30, 10, 10, 0.1f, 25, false, 3, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), 7013924277443498472L, true, 30, 10, 10, 0.1f, 25, false, 3, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray(true, true, true, true), -3518346649973445104L, false, 30, 10, 10, 0.1f, 25, false, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray(true, true, true, true), 7264845992207177295L, false, 30, 10, 10, 0.1f, 25, false, 3, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), 3161691290716389568L, true, 30, 10, 10, 0.1f, 25, true, 5, 9, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), -2260191410438714386L, false, 30, 10, 10, 0.1f, 25, true, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(7, IArray(true, true, true, true, true, true, true), -3807853259925956503L, true, 30, 10, 10, 0.1f, 25, true, 3, 2, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), -6011867305159537457L, true, 30, 10, 10, 0.1f, 25, true, 3, 1, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(8, IArray(true, true, true, true, true, true, true, true), -4400713448448958795L, true, 30, 10, 10, 0.1f, 25, true, 5, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray(true, true, true, true, true, true, true, true, true), -4869190977466226919L, false, 30, 10, 10, 0.1f, 25, true, 3, 1, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray(true, true, true, true), -6244441253779539979L, true, 30, 10, 10, 0.1f, 25, true, 5, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), 5851711118296182511L, true, 30, 10, 10, 0.1f, 25, true, 5, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(5, IArray(true, true, true, true, true), -697813527002376471L, true, 30, 10, 10, 0.1f, 25, false, 5, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray(true, true, true, true, true, true), 7686206174213037724L, false, 30, 10, 10, 0.1f, 25, true, 3, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(8, IArray(true, true, true, true, true, true, true, true), 3804016885324562908L, false, 30, 10, 10, 0.1f, 25, false, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(5, IArray(true, true, true, true, true), 4548242388870746891L, false, 30, 10, 10, 0.1f, 25, true, 5, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray.fill(9)(true), 7380181359191953245L, true, 30, 10, 10, 0.1f, 25, false, 3, 1, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(8, IArray(true, true, true, true, true, true, true, true), -8028806361595823517L, false, 30, 10, 10, 0.1f, 25, false, 5, 2, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray(true, true, true, true), 2622779781087689361L, false, 30, 10, 10, 0.1f, 25, true, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(5, IArray(true, true, true, true, true), -806900698207097022L, false, 10, 10, 10, 0.1f, 25, false, 5, 1, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(9, IArray.fill(9)(true), 6167047151743735597L, true, 10, 10, 10, 0.1f, 25, false, 3, 9, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(3, IArray.fill(3)(true), -3029948934805879799L, true, 10, 10, 10, 0.1f, 25, true, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(6, IArray.fill(6)(true), 2681691328823084768L, true, 10, 10, 10, 0.1f, 25, false, 3, 9, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(3, IArray.fill(3)(true), 3396056744307990485L, false, 10, 10, 10, 0.1f, 25, true, 5, 2, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray.fill(4)(true), 5739198640270613660L, true, 10, 10, 10, 0.1f, 25, true, 3, 9, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray.fill(4)(true), 7L, false, 10, 10, 10, 0.03f, 25, false, 3, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray.fill(4)(true), 8370446902253282128L, false, 10, 10, 10, 0.03f, 25, false, 3, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(5, IArray.fill(5)(true), -2138682370221098961L, true, 10, 10, 10, 0.03f, 25, true, 5, 2, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(4, IArray.fill(4)(true), -7866577207221667707L, true, 10, 10, 10, 0.03f, 25, true, 3, 1, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
-			(5, IArray.fill(5)(true), -1433210546132280752L, false, 10, 10, 10, 0.0f, 25, false, 3, 1, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25)
+			(5, IArray(true, true, true, true, true), -5671538015952334096L, true, 30, 10, 10, 0.1f, 25, false, 3, 1, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
+			(4, IArray(true, true, true, true), -8358619522390041569L, false, 10, 10, 10, 0.0f, 25, false, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25),
+			(6, IArray(true, true, true, true, true, true), 4140094243352111228L, false, 30, 10, 10, 0.1f, 25, true, 3, 9, 1, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25)
 		)
 
 		for (caseData <- failingCases) {
@@ -1152,7 +1135,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			healedBaseStepsPerChannel,
 			emaSmoothingDecay,
 			retiringParticipantMaxRetries
-		) = (3, IArray(true, true, true), -6334503564539640371L, false, 30, 10, 10, 0.1f, 25, true, 3, 9, 3, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25)
+		) = (4, IArray(true, true, true, true), -8358619522390041569L, false, 10, 10, 10, 0.0f, 25, false, 5, 2, 0, 0.5f, 10, 0.2f, 0.5f, 3, 15, 20, 0.8, 25)
 		runSimulation(
 			clusterSize = clusterSize,
 			initialConfigMask = initialConfigMask,

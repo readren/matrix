@@ -380,7 +380,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 
 			override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[String]): sequencer.Capture[ElectorateChangeResponse[String]] = {
 				sequencer.checkWithin()
-				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged)
+				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged(1L))
 			}
 		}
 
@@ -964,7 +964,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 			override def onCommandFromClient(command: BinaryCommand, attemptFlag: CommandAttemptFlag): sequencer.Capture[ResponseToClient] =
 				sequencer.Keeper(Processed(1L, s"ok:${command.tag}"))
 			override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[String]): sequencer.Capture[ElectorateChangeResponse[String]] =
-				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged)
+				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged(1L))
 		}
 
 		def start(): Unit = {

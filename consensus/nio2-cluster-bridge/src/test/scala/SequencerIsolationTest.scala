@@ -340,7 +340,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 			}
 
 			override def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[String]): sequencer.Capture[ElectorateChangeResponse[String]] =
-				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged)
+				sequencer.Keeper(ElectorateChangeResponse.SuccessfullyChanged(1L))
 		}
 
 		def start(): Unit = {
@@ -1579,7 +1579,7 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 				ExtCmdSdm.sequencer.run {
 					extCmdClient.submit(BinaryPayloadCommand("cg-ext", BufferByteSource(Array.emptyByteArray))).andThen(extCmdPromise.success, extCmdPromise.failure)
 				}
-				val extAdminPromise = Promise[ElectorateChangeResponse[String]]()
+				val extAdminPromise = Promise[ClusterAdminClientSdm.ElectorateChangeOutcome[String]]()
 				ExtAdminSdm.sequencer.run {
 					extAdminClient.requestElectorateChange("req-cg-ext", Set("ext-cg-node")).andThen(extAdminPromise.success, extAdminPromise.failure)
 				}
@@ -1587,15 +1587,15 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 				OwnedCmdSdm.sequencer.run {
 					ownedCmdClient.submit(BinaryPayloadCommand("cg-owned", BufferByteSource(Array.emptyByteArray))).andThen(ownedCmdPromise.success, ownedCmdPromise.failure)
 				}
-				val ownedAdminPromise = Promise[ElectorateChangeResponse[String]]()
+				val ownedAdminPromise = Promise[ClusterAdminClientSdm.ElectorateChangeOutcome[String]]()
 				OwnedAdminSdm.sequencer.run {
 					ownedAdminClient.requestElectorateChange("req-cg-owned", Set("owned-cg-node")).andThen(ownedAdminPromise.success, ownedAdminPromise.failure)
 				}
 
 				assertEquals(Await.result(extCmdPromise.future, 5.seconds), ExtCmdSdm.Processed(1L, "ok:cg-ext"))
-				assertEquals(Await.result(extAdminPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(extAdminPromise.future, 5.seconds), ClusterAdminClientSdm.ElectorateChangeOutcome.Changed(1L))
 				assertEquals(Await.result(ownedCmdPromise.future, 5.seconds), OwnedCmdSdm.Processed(1L, "ok:cg-owned"))
-				assertEquals(Await.result(ownedAdminPromise.future, 5.seconds), ElectorateChangeResponse.SuccessfullyChanged)
+				assertEquals(Await.result(ownedAdminPromise.future, 5.seconds), ClusterAdminClientSdm.ElectorateChangeOutcome.Changed(1L))
 
 				extCmdClient.close()
 				extAdminClient.close()

@@ -912,15 +912,20 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 					}
 					val adminClient = new AdminClientSdm.ClusterAdminClient(ListSet("node-2", "node-3"))
 					try {
-						val changePromise = Promise[ElectorateChangeResponse[String]]()
+						val changePromise = Promise[ClusterAdminClientSdm.ElectorateChangeOutcome[String]]()
 						AdminClientSdm.sequencer.run {
 							adminClient.requestElectorateChange("req-reconfig-1", Set("node-1", "node-2", "node-4")).andThen(
 								changePromise.trySuccess,
 								changePromise.tryFailure
 							)
 						}
-						val changeResponse = Await.result(changePromise.future, 10.seconds)
-						assertEquals(changeResponse, ElectorateChangeResponse.SuccessfullyChanged)
+						val changeOutcome = Await.result(changePromise.future, 10.seconds)
+						changeOutcome match {
+							case ClusterAdminClientSdm.ElectorateChangeOutcome.Changed(electorateIndex) =>
+								assert(electorateIndex > 0L, s"Expected positive electorateIndex, got $electorateIndex")
+							case other =>
+								fail(s"Expected Changed outcome, got $other")
+						}
 					} finally {
 						adminClient.close()
 					}
