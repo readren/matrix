@@ -3,7 +3,7 @@ type: "Concept"
 title: "Consensus Simulation & Test Framework"
 description: "Architecture, three-tier boundary, modular subsystems, two-tier discrete step dispatching, adversarial channel selection, decoupled virtual clocks, and deterministic replay journal of the consensus test framework."
 tags: [ "user-guide", "consensus", "testing" ]
-timestamp: "2026-12-11T18:48:00Z"
+timestamp: "2026-12-14T17:20:00Z"
 ---
 
 # Consensus Simulation & Test Framework
@@ -26,9 +26,7 @@ boundary:
 
 ### Tier 1: Physical Environment & Network Substrate
 
-Tier 1 encapsulates the simulated physical reality. It implements point-to-point communication channels, integer virtual time progression, asynchronous storage queues, and single-threaded node execution stepping. Components in Tier 1 expose
-low-level physical primitives: delivering or dropping packets, advancing clock ticks, completing or failing storage operations, and stepping a node's single-threaded sequencer. Tier 1 components enforce no consensus protocol logic, client
-coordination policies, or scheduling heuristics.
+Tier 1 encapsulates the simulated physical reality. It implements point-to-point communication channels, integer virtual time progression, asynchronous storage persistence and lifecycle queues, asynchronous state machine queues, and single-threaded node execution stepping. Components in Tier 1 expose low-level physical primitives: delivering or dropping packets, advancing clock ticks, completing or failing storage and state machine operations, and stepping a node's single-threaded sequencer. Tier 1 components enforce no consensus protocol logic, client coordination policies, or scheduling heuristics.
 
 ### Tier 2: External Client & Administrative Control Plane Gateway
 
@@ -46,14 +44,13 @@ state.
 
 The simulation infrastructure is decomposed into dedicated, single-responsibility subsystems under the `readren.consensus.env` package:
 
-- **`SimulatedDomain`**: Defines strongly typed domain identifiers (`NodeId`, `NodeRef`, `ClientRef`, `VirtualTime`, `PacketId`, `StorageOpId`, `WakeUpTokenId`), consensus RPC messages, packet hierarchies (`RequestPacket`,
-  `ResponsePacket`), delivery outcomes (`Delivered`, `Dropped`, `ChannelEmpty`), drop reasons, and client/reconfiguration status algebraic data types.
+- **`SimulatedDomain`**: Defines strongly typed domain identifiers (`NodeId`, `NodeRef`, `ClientRef`, `VirtualTime`, `PacketId`, `StorageOpId`, `StateMachineOpId`, `WakeUpTokenId`), the local I/O deferral abstraction (`LocalIoPolicy`, with `AlwaysSync` and `AlwaysAsync` presets), consensus RPC messages, packet hierarchies (`RequestPacket`, `ResponsePacket`), delivery outcomes (`Delivered`, `Dropped`, `ChannelEmpty`), drop reasons, and client/reconfiguration status algebraic data types.
 - **`SimulatedNetwork`**: Manages point-to-point directional FIFO channel buffers (`mutable.Map[(NodeId, NodeId), mutable.ArrayDeque[Packet]]`), per-channel packet delivery and drop mechanics, channel traffic statistics, and RPC lifecycle
   interceptors.
 - **`VirtualClock`**: Implements discrete integer virtual time progression (`virtualTime`, `ticksPerMilli`), wake-up token registration (`pendingWakeUpsMap`), time advancement (`advanceTime`), and timer callback execution (`triggerWakeUp`).
-- **`SimulatedStorageSubsystem`**: Simulates asynchronous persistence layers with pending operation queues (`pendingPersistenceMap`), manual and automatic save completion (`completeStorageSave`, `failStorageSave`), and auto-succeed toggles.
-- **`EnvironmentNode`**: Encapsulates the runtime harness for an individual consensus participant, managing its single-threaded [Sequencer Core](sequencer-core.md) (`StepDoer`), lifecycle state (`isDown`, `isAdministrativeTarget`), and
-  internal subsystem adapters (`TestStateMachine`, `TestWorkspace`, `TestStorage`, and `TestClusterBridge`).
+- **`SimulatedStorageSubsystem`**: Simulates asynchronous persistence and storage lifecycle layers with pending persistence queues (`pendingPersistenceMap`), pending lifecycle operation queues (`Load`, `Release`), unified completion/failure dispatch (`completeOperation`, `completeNextOperation`, `completeAllOperations`), crash-discard cleanup, and configurable synchronous auto-succeed toggles.
+- **`SimulatedStateMachineSubsystem`**: Simulates asynchronous state machine execution (`ApplyClientCommand`, `RecoverIndexOfLastAppliedCommand`, `TakeSnapshot`, `InstallSnapshot`) with pending operation queues, point-in-time snapshot watermark capture at invocation time, generation-guarded sequencer completion, and crash-discard cleanup.
+- **`EnvironmentNode`**: Encapsulates the runtime harness for an individual consensus participant, managing its single-threaded [Sequencer Core](sequencer-core.md) (`StepDoer`), encapsulated lifecycle state, and internal subsystem adapters (`TestStateMachine`, `TestWorkspace`, `TestStorage`, and `TestClusterBridge`) whose per-operation synchronous completion vs. asynchronous deferral onto `SimulatedStorageSubsystem` and `SimulatedStateMachineSubsystem` is governed by `LocalIoPolicy` while keeping Tier 1 completely randomness-agnostic.
 - **`SimulatedControlPlane`**: Implements the Tier 2 administrative control plane, orchestrating dynamic offline node bootstrap (`startDynamicNode`), terminal quiescence notifications (`onNodeQuiesced`), and surviving peer view updates
   without omniscient cross-node inspection.
 - **`EnvironmentJournal`**: Provides a deterministic operation recording and replay engine supporting transactional operation boundaries (`recordOrExecute`), checkpoint tagging, and reversible timeline navigation (`undo`, `redo`, `reset`,
@@ -61,14 +58,12 @@ The simulation infrastructure is decomposed into dedicated, single-responsibilit
 - **`ConsensusOracle`**: Implements the quarantined Tier 3 verification oracle, tracking global leadership terms, committed records, applied state machine commands, and executing cross-node log matching validations.
 - **`AdversarialPacketPicker`**: Implements the adversarial channel selection strategy, combining continuous log-uniform node affinity drift across shifted exponential epochs with semantic RPC head-packet weighting to maximize race
   condition coverage while strictly preserving point-to-point FIFO delivery.
-- **`ConsensusEnvironment`**: Serves as the composition facade coordinating all subsystems (`network`, `clock`, `storage`, `nodes`, `controlPlane`, `journal`, `oracle`) while exposing top-level convenience delegates for test suites.
+- **`ConsensusEnvironment`**: Serves as the composition facade coordinating all subsystems (`network`, `clock`, `storage`, `stateMachine`, `nodes`, `controlPlane`, `journal`, `oracle`) while exposing top-level convenience delegates and a randomness-agnostic `LocalIoPolicy` extension point (`AlwaysSync` by default, `AlwaysAsync`, or driver-supplied per-operation policies) for test suites.
 - **`ConsensusEnvironmentClients`**: Provides Tier 2 deterministic simulation adapters (`EnvClusterCommandClientSdm` and `EnvClusterAdminClientSdm`) that wire the production cluster-aware client SDMs (`ClusterCommandClientSdm` and `ClusterAdminClientSdm`) onto `StepDoer` and virtual-step wake-up timers (`StepWakeUpScheduler`) over `ConsensusEnvironment`'s client command and electorate-change gateways, driving both targeted chaos suites and large-scale property-based simulation while tracking concurrent and retried attempts independently, upholding `requestId` preservation across retries, and exposing non-intrusive submission deadline-progress and backoff-round telemetry at the adapter boundary for partition governance without breaking production client SDM encapsulation.
 
 ## 4. Two-Tier Discrete Step Dispatcher (Hierarchical Process Stepper)
 
-A flat discrete-event dispatching policy that selects uniformly across all active entities suffers from domain dilution in distributed environments. In a cluster of $N$ nodes, there exist up to $N (N-1)$ directional communication channels.
-During message broadcast phases, active network channels outnumber active nodes by an order of magnitude. Under a flat selection policy, node execution frequency drops proportionally to the number of traveling packets, artificially
-throttling compute progression and distorting the relative speed of nodes versus network transport.
+A flat discrete-event dispatching policy that selects uniformly across all active entities suffers from domain dilution in distributed environments. In a cluster of $N$ nodes, there exist up to $N (N-1)$ directional communication channels alongside multiple pending disk and state machine operations per node. During message broadcast or compaction phases, active network channels and pending local I/O operations outnumber active compute nodes by an order of magnitude. Under a flat selection policy, node execution frequency drops proportionally to the number of traveling packets and pending I/O queues, artificially throttling compute progression and distorting the relative speed of node computation, local I/O completion, and network transport.
 
 To provide complete processing speed independence for each parallel entity while maximizing interleaving variance, the simulation harness implements a Two-Tier Discrete Step Dispatcher:
 
@@ -77,29 +72,26 @@ To provide complete processing speed independence for each parallel entity while
 At each simulation step, the dispatcher identifies the active domains:
 
 - **Compute Domain**: Active when at least one node has pending tasks in its [Sequencer Core](sequencer-core.md) queue or registered active timers.
+- **Local I/O Domain**: Active when at least one node has pending deferred operations in `SimulatedStorageSubsystem` (`save`, `load`, `release`) or `SimulatedStateMachineSubsystem` (`applyClientCommand`, `recoverIndexOfLastAppliedCommand`, `takeSnapshot`, `installSnapshot`).
 - **Network Domain**: Active when at least one directional channel contains in-flight packets.
 
-When both domains are active, the dispatcher arbitrates between them using a configurable probability parameter $P_{\text{compute}}$:
-
-$$\text{Domain} = \begin{cases} \text{Compute Domain} & \text{with probability } P_{\text{compute}} \\ \text{Network Domain} & \text{with probability } 1 - P_{\text{compute}} \end{cases}$$
-
-If only one domain contains active entities, that domain is chosen unconditionally. This arbitration decouples computational throughput from network density, preventing packet bursts from starving node computation.
+When multiple domains are active, the dispatcher arbitrates among active domains using configurable weights derived from $P_{\text{compute}}$ (allocating relative weight $P_{\text{compute}}$ to Compute when active, $P_{\text{compute}}$ to Local I/O when active, and $1 - P_{\text{compute}}$ to Network when active). When Local I/O has no pending operations, binary arbitration between Compute and Network preserves the exact random-sequence behavior of purely synchronous local I/O runs. If only one domain contains active entities, that domain is chosen unconditionally. This arbitration decouples computational throughput, asynchronous local I/O completion order, and network density, preventing packet bursts or local I/O backlogs from starving node computation.
 
 ### Tier 2: Entity Selection & Execution
 
-Once a domain is selected, the dispatcher selects uniformly among all active entities within that domain:
+Once a domain is selected, the dispatcher selects an active entity within that domain (uniformly among active nodes or local I/O operations, and adversarially weighted among active channels):
 
 - **Compute Domain Execution**: The dispatcher selects uniformly among all active nodes ( $P (n_i) = \frac{1}{|ActiveNodes|}$). The selected node executes one discrete "CPU cycle":
   - **Sequencer Progress**: If the node has a runnable task enqueued in its single-threaded sequencer, it executes exactly one runnable.
   - **Local Clock Progression**: Any active retry timer registered by this node decrements its remaining tick counter by a normalized cycle quantum ( $\delta_{\text{node}}$).
   - **Timer Maturity**: If an active timer's remaining tick counter reaches zero, its registered callback is enqueued into the node's sequencer queue for subsequent execution.
+- **Local I/O Domain Execution**: The dispatcher selects uniformly among all nodes with pending asynchronous storage or state machine operations, selects between active `SimulatedStorageSubsystem` and `SimulatedStateMachineSubsystem` queues when both are populated for that node, and completes a randomly selected pending operation ID (`completeOperation`), permitting arbitrary out-of-order completion interleavings across concurrent persistence, lifecycle, and state-machine work while enqueueing the corresponding continuation callback onto the owning node's sequencer.
 - **Network Domain Execution**: The dispatcher selects among all non-empty directional channels using an adversarial channel selection strategy (`AdversarialPacketPicker`) that samples channels proportionally based on continuous log-uniform
   node affinity drift and semantic head-packet weights. The selected channel consumes strictly its head packet, enforcing the per-channel FIFO invariant:
   - **Packet Drop Evaluation**: The head packet is evaluated against drop probabilities (differentiating request drops from response drops). If dropped, the packet is removed from the channel without delivery.
   - **Packet Delivery**: If not dropped, the packet is delivered directly into the recipient node's sequencer queue.
 
-Because each node and channel represents an independent slot within its respective domain, processing speeds across nodes are completely decoupled: one node can execute multiple cycles while a peer remains idle, and channels deliver
-messages at varying rates without synthetic global synchronization.
+Because each node, local I/O queue, and channel represents an independent slot within its respective domain, processing speeds across nodes, storage/state-machine latencies, and network links are completely decoupled: one node can execute multiple cycles while a peer remains idle, storage and state-machine continuations can complete out of order relative to peer traffic, and channels deliver messages at varying rates without synthetic global synchronization.
 
 ## 5. Adversarial Channel Selection & Traffic Shaping Architecture
 
@@ -163,7 +155,7 @@ timers. Timers mature independently during node CPU cycles and enqueue their cal
 
 ### $O (1)$ Quiescence Fast-Forwarding
 
-When all directional network channels are empty, no node possesses pending sequencer tasks, and Tier 2 client adapter sequencers have drained all runnable tasks, but active node timers remain registered across the cluster, the system is quiescent and waiting for timeout expiration. Guarding fast-forwarding solely on runnable client sequencer tasks—rather than on in-flight client attempts or scheduled client backoff steps—prevents premature clock skips before client callbacks are dispatched while keeping client step polling decoupled when nodes are partitioned or offline.
+When all deliverable directional network channels are empty, no node possesses pending sequencer tasks, Tier 2 client adapter sequencers have drained all runnable tasks, and no node has pending asynchronous storage or state machine operations in `SimulatedStorageSubsystem` or `SimulatedStateMachineSubsystem`, yet active node timers remain registered across the cluster, the system is quiescent and waiting for timeout expiration. Guarding fast-forwarding on both runnable client sequencer tasks and drained local I/O queues—rather than on in-flight client attempts or scheduled client backoff steps—prevents premature clock skips before client callbacks or local persistence and state-machine completions are dispatched, while keeping client step polling decoupled when nodes are partitioned or offline.
 
 Rather than stepping idle compute cycles, the simulation harness evaluates the global timer state:
 
@@ -177,9 +169,7 @@ quiescence instantaneously without wasted simulation cycles while preserving exa
 The test framework includes an operation journal (`EnvironmentJournal`) supporting timeline rollback (`undo`), forward re-execution (`redo`), and checkpoint tag restoration (`restoreTag`) for interactive debugging and failure analysis.
 
 - **Transactional Recording Boundary**: All mutating environment operations pass through `recordOrExecute`, assigning monotonic sequence identifiers and maintaining applied and undone operation stacks.
-- **Deterministic Journal Replay & Reset Completeness Invariant**: For replay to be strictly isomorphic to the original execution, environment reset must purge all subsystem state across all three tiers—including physical network channels,
-  virtual clock timers, suspended persistence queues, client session counters, in-flight reconfiguration tracking tables, and oracle history buffers—and execute baseline initialization with journal recording suppressed so that replayed
-  operations never accumulate duplicate journal entries or observe residual state from rolled-back branches.
+- **Deterministic Journal Replay & Reset Completeness Invariant**: For replay to be strictly isomorphic to the original execution, environment reset must purge all subsystem state across all three tiers—including physical network channels, virtual clock timers, suspended persistence and storage lifecycle queues, suspended state machine operation queues, client session counters, in-flight reconfiguration tracking tables, and oracle history buffers—and execute baseline initialization with journal recording suppressed so that replayed operations never accumulate duplicate journal entries or observe residual state from rolled-back branches.
 
 ## 8. Dynamic Node Lifecycle & Continuous Invariant Verification
 

@@ -252,4 +252,49 @@ class ConsensusEnvironmentUndoTest extends FunSuite {
 		assertEquals(env.journal.undoneOperationsCount, 0)
 		assert(!env.journal.redo())
 	}
+
+	test("undo and redo async storage lifecycle and state machine completion operations") {
+		val env = new ConsensusEnvironment(
+			clusterSize = 3,
+			localIoPolicy = LocalIoPolicy.AlwaysAsync
+		)
+		env.startAllNodes()
+		assertEquals(env.storage.pendingLifecycleOperations.size, 3)
+
+		assert(env.storage.completeNextOperation(0))
+		assertEquals(env.storage.pendingLifecycleOperations.size, 2)
+		env.runNodeUntilIdle(0)
+		assertEquals(env.stateMachine.pendingOperationsFor(0).map(_.kind), List(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand))
+
+		assert(env.stateMachine.completeNextOperation(0))
+		assertEquals(env.stateMachine.pendingOperationsFor(0).size, 0)
+		env.runNodeUntilIdle(0)
+		assertEquals(env.nodeRole(0), "ISOLATED")
+
+		// Undo RunNodeUntilIdle after RecoverIndexOfLastAppliedCommand
+		assert(env.journal.undo())
+		assertEquals(env.nodeRole(0), "STARTING")
+
+		// Undo CompleteNextStateMachineOperation: RecoverIndexOfLastAppliedCommand must be pending again
+		assert(env.journal.undo())
+		assertEquals(env.stateMachine.pendingOperationsFor(0).map(_.kind), List(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand))
+
+		// Undo RunNodeUntilIdle after Load
+		assert(env.journal.undo())
+		assertEquals(env.stateMachine.pendingOperationsFor(0).size, 0)
+
+		// Undo CompleteNextStorageOperation(Load): Load must be pending again for node 0
+		assert(env.journal.undo())
+		assertEquals(env.storage.pendingLifecycleOperations.size, 3)
+
+		// Redo all four steps and verify identical final state
+		assert(env.journal.redo())
+		assertEquals(env.storage.pendingLifecycleOperations.size, 2)
+		assert(env.journal.redo())
+		assertEquals(env.stateMachine.pendingOperationsFor(0).map(_.kind), List(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand))
+		assert(env.journal.redo())
+		assertEquals(env.stateMachine.pendingOperationsFor(0).size, 0)
+		assert(env.journal.redo())
+		assertEquals(env.nodeRole(0), "ISOLATED")
+	}
 }

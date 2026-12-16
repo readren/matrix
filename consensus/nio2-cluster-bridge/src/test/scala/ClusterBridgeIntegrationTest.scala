@@ -283,8 +283,8 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			private var _logBufferOffset: RecordIndex = 1
 			private var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
 
-			/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
-			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+			/** Invokes `retire` for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record], retire: ClientCommand => Unit = discardClientCommand): Unit = {
 				val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
 				evicted.iterator.foreach {
 					case commandRecord: CommandRecord[ClientCommand] @unchecked =>
@@ -294,7 +294,7 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 								case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
 								case _ => false
 							}
-							if !stillRetained then discardClientCommand(commandRecord.command)
+							if !stillRetained then retire(commandRecord.command)
 						}
 					case _ => ()
 				}
@@ -376,15 +376,13 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 				}
 			}
 
-			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 				sequencer.checkWithin()
 				val evicted = logBuffer.toArray
 				logBuffer.clear()
 				logBuffer.addAll(tailRecords)
-				discardEvicted(evicted, tailRecords)
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				discardEvicted(evicted, tailRecords, retireEvictedCommand)
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				_logBufferOffset = newOffset
@@ -402,9 +400,7 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 					_logBufferOffset = newOffset
 					discardEvicted(evicted, logBuffer)
 				}
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 			}
 
@@ -478,13 +474,26 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			val appliedCommands: mutable.Buffer[(RecordIndex, ClientCommand)] = mutable.ArrayBuffer.empty
 			@volatile var highestAppliedIndex: RecordIndex = 0L
 			@volatile var useFileSnapshot: Boolean = false
+			/** Optional non-blocking delay injected into [[applyClientCommand]] for testing slow state machines under tight RPC timeouts. */
+			@volatile var applyCommandDelayMillis: Long = 0L
+			/** Optional non-blocking delay injected into [[installSnapshot]] for testing slow snapshot installation under tight RPC timeouts. */
+			@volatile var installSnapshotDelayMillis: Long = 0L
 
 			override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] = {
 				sequencer.checkWithin()
 				assert(!discardedCommands.containsKey(command), s"Node $nodeId applied an already-discarded command $command at index $index")
-				appliedCommands.addOne((index, command))
-				if index > highestAppliedIndex then highestAppliedIndex = index
-				sequencer.Keeper(s"ack-$command")
+				// Guard against duplicate recording if recovery replays an index already recorded before restart.
+				if index > highestAppliedIndex then {
+					appliedCommands.addOne((index, command))
+					highestAppliedIndex = index
+				}
+				val delay = applyCommandDelayMillis
+				if delay <= 0L then sequencer.Keeper(s"ack-$command")
+				else {
+					val captor = sequencer.Captor[StateMachineResponse]()
+					sequencer.schedule(sequencer.newDelaySchedule(delay))(_ => captor.captureSync(s"ack-$command"))
+					captor
+				}
 			}
 
 			override def recoverIndexOfLastAppliedCommand: sequencer.Capture[RecordIndex] = {
@@ -542,7 +551,13 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 					in.close()
 					channel.close()
 				}
-				sequencer.Capture_unit
+				val delay = installSnapshotDelayMillis
+				if delay <= 0L then sequencer.Capture_unit
+				else {
+					val captor = sequencer.Captor[Unit]()
+					sequencer.schedule(sequencer.newDelaySchedule(delay))(_ => captor.captureSync(()))
+					captor
+				}
 			}
 		}
 
@@ -1041,6 +1056,92 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			Await.result(node3.listener.awaitApplied(highestIdx), 10.seconds)
 			assertEquals(node3.stateMachine.highestAppliedIndex, highestIdx)
 			assertEquals(node3.stateMachine.appliedCommands.toList, node1.stateMachine.appliedCommands.toList)
+		}
+	}
+
+	testWithSchedulingProvider("Scenario 7 - Slow StateMachine exceeding fastRpcTimeout with pipelined InstallSnapshot and AppendRecords over TCP") { schedulingDoerProvider =>
+		val clusterIds = List("node-1", "node-2", "node-3")
+		val tightRpcConfig = ClusterBridgeConfig(
+			fastRpcTimeout = 500L,
+			snapshotRpcTimeout = 5000L,
+			connectTimeout = 4000L,
+			unreachableFollowersRetryDelay = 100L,
+			replicationLoopRetryDelay = 50L
+		)
+		withCluster(
+			schedulingDoerProvider,
+			clusterIds,
+			clusterIds.toSet,
+			compactionThreshold = 2,
+			retentionAfterSnapshot = 1,
+			customBridgeConfig = Some(tightRpcConfig),
+			stagingInMemoryThreshold = 32
+		) { (nodes, addressRegistry, _) =>
+			val node1 = nodes("node-1")
+			val node3 = nodes("node-3")
+
+			node1.stateMachine.useFileSnapshot = true
+			node3.stateMachine.useFileSnapshot = true
+
+			withCommandClient(schedulingDoerProvider, addressRegistry, ListSet("node-1", "node-2", "node-3"), name = "s7-cmd") { runner =>
+				runner.submit("cmd-init", timeout = 5.seconds)
+				Await.result(node1.listener.leaderPromise.future, 5.seconds)
+
+				// Disconnect node-3 so it falls behind past node-1's compaction offset.
+				node3.bridge.close()
+
+				for i <- 1 to 5 do {
+					runner.submit(s"cmd-pre-$i", timeout = 10.seconds)
+				}
+
+				val deadline = System.currentTimeMillis() + 5000L
+				var currentOffset = 1L
+				while currentOffset <= 2 && System.currentTimeMillis() < deadline do {
+					val p = Promise[RecordIndex]()
+					node1.sequencer.run { p.success(node1.workspace.logBufferOffset) }
+					currentOffset = Await.result(p.future, 1.second)
+					if currentOffset <= 2 then Thread.sleep(50)
+				}
+				assert(currentOffset > 2, s"Expected logBufferOffset > 2, but was $currentOffset")
+
+				// Inject a 1200ms non-blocking delay (> 500ms fastRpcTimeout) into node-3's StateMachine operations.
+				node3.stateMachine.applyCommandDelayMillis = 1200L
+				node3.stateMachine.installSnapshotDelayMillis = 1200L
+
+				// Reconnect node-3 and immediately submit pipelined writes while node-3 is applying/installing slowly.
+				node3.restartWithFreshBridge(newAddr => addressRegistry.put("node-3", newAddr))
+				val post1 = runner.submit("cmd-post-1", timeout = 10.seconds)
+				val post2 = runner.submit("cmd-post-2", timeout = 10.seconds)
+				Await.result(node1.listener.awaitApplied(post1.recordIndex), 5.seconds)
+				Await.result(node1.listener.awaitApplied(post2.recordIndex), 5.seconds)
+			}
+
+			val highestIdx = node1.stateMachine.highestAppliedIndex
+			Await.result(node3.listener.awaitApplied(highestIdx), 15.seconds)
+			assertEquals(node3.stateMachine.highestAppliedIndex, highestIdx)
+			assertEquals(node3.stateMachine.appliedCommands.toList, node1.stateMachine.appliedCommands.toList)
+
+			// Verify node-3's retained snapshot FileByteSource remains intact on disk while owned, and deletes upon node stop.
+			val snapPromise = Promise[Maybe[SnapshotData[String]]]()
+			node3.sequencer.run { snapPromise.success(node3.workspace.latestSnapshot) }
+			val maybeSnap = Await.result(snapPromise.future, 1.second)
+			assert(maybeSnap.isDefined)
+			val stagedSnapshotPathOpt = maybeSnap.get.stateMachineSnapshot match {
+				case tracked: node3.TrackedByteSource =>
+					tracked.delegate match {
+						case fbs: FileByteSource => Some(fbs.path)
+						case _ => None
+					}
+				case fbs: FileByteSource => Some(fbs.path)
+				case _ => None
+			}
+			assert(stagedSnapshotPathOpt.isDefined, s"Expected FileByteSource-backed snapshot on node-3, got ${maybeSnap.get.stateMachineSnapshot}")
+			node3.stop()
+			stagedSnapshotPathOpt.foreach { path =>
+				val deleteDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+				while Files.exists(path) && System.nanoTime() < deleteDeadline do Thread.sleep(10)
+				assert(!Files.exists(path), s"Retired snapshot staging file $path was not deleted after node stop.")
+			}
 		}
 	}
 }

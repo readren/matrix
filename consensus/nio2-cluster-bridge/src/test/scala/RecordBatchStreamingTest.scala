@@ -2288,15 +2288,15 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 					var _offset: RecordIndex = 1L
 					var maybeSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
 
-					/** Invokes [[discardClientCommand]] for each evicted [[CommandRecord]] whose command instance is not aliased in `retained`. */
-					private def discardEvictedCommands(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+					/** Invokes `retire` for each evicted [[CommandRecord]] whose command instance is not aliased in `retained`. */
+					private def discardEvictedCommands(evicted: IterableOnce[Record], retained: collection.Seq[Record], retire: ClientCommand => Unit = discardClientCommand): Unit = {
 						evicted.iterator.foreach {
 							case cr: CommandRecord[ClientCommand] @unchecked =>
 								val stillRetained = retained.exists {
 									case r: CommandRecord[ClientCommand] @unchecked => r.command eq cr.command
 									case _ => false
 								}
-								if !stillRetained then discardClientCommand(cr.command)
+								if !stillRetained then retire(cr.command)
 							case _ => ()
 						}
 					}
@@ -2320,14 +2320,12 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 							discardEvictedCommands(evicted, retained)
 						}
 					}
-					override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+					override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 						val oldRecords = logBuffer.toArray
 						logBuffer.clear()
 						logBuffer.addAll(tailRecords)
-						discardEvictedCommands(oldRecords, tailRecords)
-						maybeSnapshot.foreach { old =>
-							if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-						}
+						discardEvictedCommands(oldRecords, tailRecords, retireEvictedCommand)
+						// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 						maybeSnapshot = Maybe(snapshot)
 						_offset = snapshot.lastIncludedRecordIndex + 1L
 					}
@@ -2342,9 +2340,7 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 							_offset = newOffset
 							discardEvictedCommands(evicted, logBuffer)
 						}
-						maybeSnapshot.foreach { old =>
-							if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-						}
+						// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 						maybeSnapshot = Maybe(snapshot)
 					}
 					override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = maybeSnapshot

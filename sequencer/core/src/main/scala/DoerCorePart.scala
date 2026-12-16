@@ -1662,8 +1662,8 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 
 	/** A mutable [[Capture]] that acts as a single-assignment completion promise and rendezvous point.\
 	 * A [[Captor]] starts in a pending state and can be completed with a value via [[captureSync]]/[[capture]], a failure via [[trapSync]]/[[trap]], a [[scala.util.Try]] via [[seizeSync]]/[[seize]], or wired to another [[Mono]] via [[seizeWithSync]]/[[seizeWith]].\
-	 * The first completion transition fixes the outcome, notifies all registered observers in subscription order, and clears the observer registry.\
-	 * Subsequent completion attempts are ignored, preserving the initial outcome.\
+	 * The first completion transition fixes the outcome, notifies already-registered [[MonoObserver]] instances in FIFO subscription order, clears the observer registry, and then notifies any `completionObserver` supplied to that winning call (with [[THE_PROVIDED]]).\
+	 * Subsequent completion attempts are ignored, preserving the initial outcome and notifying their `completionObserver` (with [[ANOTHER_BEFORE]] or [[ANOTHER_AFTER]]) with the already-committed outcome after the winning transition's subscribers have run.\
 	 * Observers subscribed before completion are queued and notified upon resolution; observers subscribed after completion receive the memoized outcome synchronously.\
 	 * Synchronous completion methods (`captureSync`, `trapSync`, `seizeSync`, `seizeWithSync`) must be invoked within the owning [[Doer]]'s sequential timeline ($DoSerEx), whereas asynchronous variants (`capture`, `trap`, `seize`, `seizeWith`) are thread-safe.\
 	 * @param initialState the initial completion state of the captor; defaults to [[Trial.empty]] (pending). */
@@ -1677,11 +1677,11 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		 * If this [[Captor]]'s captured value is not yet set, the provided `result` becomes its final value and is made immediately visible to all subscribers.
 		 * If it is already set, the provided `result` is ignored.
 		 *
-		 * CAUTION: This method must be called within this [[Doer]].
+		 * CAUTION: This method must be called within this [[Doer]].\
 		 * CAUTION: Deep synchronous chains of [[flatMap]] over immediately-fulfilled [[Capture]] instances during ongoing fulfillment can form a synchronous recursion (fulfill → subscribe-immediate → fulfill → …) that overflows the stack. This could be avoided in the library but is not worth. The user can prevent it easily with the help of [[Doer.currentExecutionSerial]].
 		 *
 		 * @param result the value to fulfill this [[Captor]] with.
-		 * @param completionObserver optional synchronous observer of the actual captured value and information about its origin:
+		 * @param completionObserver optional synchronous observer of the actual captured value and information about its origin, always notified after registered [[MonoObserver]] instances have been notified and cleared:
 		 *   - [[THE_PROVIDED]] if the captured value was set by this method call with the provided value;
 		 *   - [[ANOTHER_BEFORE]] if the captured value was already set when this method was called. */
 		final def captureSync(result: A, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
@@ -1704,11 +1704,11 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 		 * If this [[Captor]] is not yet fulfilled, the provided `excuse` becomes its final value and is made immediately visible to all subscribers.
 		 * If it is already fulfilled, the provided `excuse` is ignored.
 		 *
-		 * CAUTION: This method must be called within this [[Doer]].
+		 * CAUTION: This method must be called within this [[Doer]].\
 		 * CAUTION: Deep synchronous chains of [[flatMap]] over immediately-fulfilled [[Capture]] instances during ongoing fulfillment can form a synchronous recursion (fulfill → subscribe-immediate → fulfill → …) that overflows the stack. // TODO consider the trampoline solutions discussed with copilot in the session "causal anchoring dilema", near the end.
 		 *
 		 * @param excuse the exception to fail this [[Captor]] with.
-		 * @param completionObserver optional synchronous observer of the actual captured value and information about its origin:
+		 * @param completionObserver optional synchronous observer of the actual captured failure and information about its origin, always notified after registered [[MonoObserver]] instances have been notified and cleared:
 		 *   - [[THE_PROVIDED]] if the captured value was set by this method call with the provided value;
 		 *   - [[ANOTHER_BEFORE]] if the captured value was already set when this method was called. */
 		final def trapSync(excuse: Throwable, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
@@ -1725,6 +1725,10 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			this
 		}
 
+		/** Wires this [[Captor]] synchronously inside `$DoSerEx` to adopt the outcome of `completingMono` unless already completed beforehand.
+		 * @param completingMono the upstream [[Mono]] whose settlement fulfills this [[Captor]] if still pending.
+		 * @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared.
+		 * @return this [[Captor]]. */
 		final def seizeWithSync(completingMono: Mono[A], completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			if completingMono eq this then throw IllegalArgumentException("A Captor can't be fulfilled with itself.")
 			state.fold {
@@ -1763,7 +1767,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			this
 		}
 
-		/** @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
+		/** @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
 		inline def capture(result: A, inline isWithinDoSerEx: Boolean = isInSequence, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			if isWithinDoSerEx then captureSync(result, completionObserver)
 			else {
@@ -1772,7 +1776,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		/** @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
+		/** @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
 		inline def trap(excuse: Throwable, inline isWithinDoSerEx: Boolean = isInSequence, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			if isWithinDoSerEx then trapSync(excuse, completionObserver)
 			else {
@@ -1781,7 +1785,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		/** @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
+		/** @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
 		final def seizeSync(result: Try[A], completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			result match {
 				case Success(a) =>
@@ -1791,7 +1795,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		/** @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
+		/** @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ImmediateResultOrigin]]. */
 		inline def seize(result: Try[A], inline isWithinDoSerEx: Boolean = isInSequence, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			if isWithinDoSerEx then {
 				checkWithin()
@@ -1802,7 +1806,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 			}
 		}
 
-		/** @param completionObserver optional observer of the actual completion result and origin. The `originId` parameter indicates the [[ResultOrigin]]. */
+		/** @param completionObserver optional observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ResultOrigin]]. */
 		inline def seizeWith(completingMono: Mono[A], inline isWithinDoSerEx: Boolean = isInSequence, completionObserver: CompletionObserver[A] = CompletionIgnorer): this.type = {
 			if isWithinDoSerEx then seizeWithSync(completingMono, completionObserver)
 			else {
@@ -2052,7 +2056,7 @@ trait DoerCorePart { thisDoer: Doer & DoerTaskOpsPart =>
 	 *
 	 * @param task the [[Task]] to be triggered.
 	 * @param isWithinDoSerEx $isWithinDoSerEx
-	 * @param completionObserver optional synchronous observer of the actual completion result and origin. The `originId` parameter indicates the [[ImmediateResultOrigin]].
+	 * @param completionObserver optional synchronous observer of the actual completion result and origin, always notified after registered [[MonoObserver]] instances have been notified and cleared. The `originId` parameter indicates the [[ImmediateResultOrigin]].
 	 * @return a [[Captor]] that will be completed with the result of the execution triggered by this method.
 	 */
 	inline def Captor_triggerAndWire[A](

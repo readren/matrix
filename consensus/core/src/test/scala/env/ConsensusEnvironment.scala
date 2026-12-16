@@ -14,7 +14,7 @@ final case class NodeDownException(nodeId: NodeId) extends RuntimeException(s"No
 /** The discrete-event, fine-grained simulation and verification harness for [[readren.consensus.ConsensusParticipantSdm]].
  *
  * Enforces a strict three-tier architectural boundary separating physical execution from privileged correctness inspection:
- *  - **Tier 1 (Physical Environment & Subsystems)**: Node lifecycle and execution stepping (`startNode`, `crashNode`, `restartNode`, `stepNode`, `runNodeUntilIdle`), point-to-point packet transport ([[network]]), virtual time and timer management ([[clock]]), and asynchronous persistence queueing ([[storage]]).
+ *  - **Tier 1 (Physical Environment & Subsystems)**: Node lifecycle and execution stepping (`startNode`, `crashNode`, `restartNode`, `stepNode`, `runNodeUntilIdle`), point-to-point packet transport ([[network]]), virtual time and timer management ([[clock]]), asynchronous storage persistence and lifecycle queueing ([[storage]]), and asynchronous state machine queueing ([[stateMachine]]).
  *  - **Tier 2 (External Client & Control-Plane Gateway)**: Client command injection (`submitClientCommand`, `clientCommandStatus`, `allClientStats`) and cluster reconfiguration requests (`submitElectorateChange`, `electorateChangeStatus`), operating strictly on client-visible protocol responses without visibility into internal node state.
  *  - **Tier 3 (Quarantined Verification Oracle)**: Cross-node consensus safety verification isolated within [[oracle]] (`ConsensusOracle`).
  *
@@ -29,6 +29,8 @@ final case class NodeDownException(nodeId: NodeId) extends RuntimeException(s"No
  * @param remembersLastAppliedCommandIndex when true, [[EnvironmentNode.TestStateMachine.recoverIndexOfLastAppliedCommand]] returns the last applied index across restarts; when false, it resets to 0 to force snapshot installation and log replay.
  * @param maxPermitQuiescenceRetries retry quota for quiescence authorization requests to retiring participants.
  * @param downNodeDelaySteps simulation step delay before returning a failure when contacting a down or released node.
+ * @param nodeMaxRecursionDepth maximum recursive continuation depth configured on each [[EnvironmentNode]].
+ * @param localIoPolicy policy deciding per operation whether storage and state machine calls complete synchronously or defer into [[storage]] and [[stateMachine]]; defaults to [[LocalIoPolicy.AlwaysSync]] and remains randomness-agnostic.
  * @param initializer hook invoked automatically at the end of [[reset]] (with journal recording suppressed) to establish baseline cluster state. */
 class ConsensusEnvironment(
 	val clusterSize: Int,
@@ -42,6 +44,7 @@ class ConsensusEnvironment(
 	val maxPermitQuiescenceRetries: Int = 9,
 	val downNodeDelaySteps: Int = 5,
 	val nodeMaxRecursionDepth: Int = 5,
+	val localIoPolicy: LocalIoPolicy = LocalIoPolicy.AlwaysSync,
 	private val initializer: ConsensusEnvironment => Unit = _ => ()
 ) {
 	private var _retiringParticipantMaxRetries: Int = initialRetiringParticipantMaxRetries
@@ -83,8 +86,11 @@ class ConsensusEnvironment(
 	/** Virtual clock and wake-up timer subsystem (Tier 1). */
 	val clock: VirtualClock = new VirtualClock(ticksPerMilli, this)
 
-	/** Asynchronous workspace persistence queue and storage fault-injection subsystem (Tier 1). */
+	/** Asynchronous workspace persistence and lifecycle queue and storage fault-injection subsystem (Tier 1). */
 	val storage: SimulatedStorageSubsystem = new SimulatedStorageSubsystem(this)
+
+	/** Asynchronous state machine operation queue and fault-injection subsystem (Tier 1). */
+	val stateMachine: SimulatedStateMachineSubsystem = new SimulatedStateMachineSubsystem(this)
 
 	/** Point-to-point FIFO network channel and packet delivery subsystem (Tier 1). */
 	val network: SimulatedNetwork = new SimulatedNetwork(this)
@@ -101,10 +107,11 @@ class ConsensusEnvironment(
 	}
 	oracle.reset()
 
-	/** Resets all subsystems ([[clock]], [[storage]], [[network]], [[oracle]]), client/control-plane tracking tables, and [[EnvironmentNode]] instances to their initial state, then executes [[initializer]] with replay recording suppressed. */
+	/** Resets all subsystems ([[clock]], [[storage]], [[stateMachine]], [[network]], [[oracle]]), client/control-plane tracking tables, and [[EnvironmentNode]] instances to their initial state, then executes [[initializer]] with replay recording suppressed. */
 	def reset(): Unit = {
 		clock.reset()
 		storage.reset()
+		stateMachine.reset()
 		network.reset()
 		oracle.reset()
 		controlPlane.reset()
@@ -138,31 +145,35 @@ class ConsensusEnvironment(
 		}
 	}
 
-	/** Updates dynamic environment parameters and per-node automatic storage persistence thresholds.
+	/** Updates dynamic environment parameters and per-node storage persistence and lifecycle settings.
 	 * @param retiringMaxRetries optional new value for [[retiringParticipantMaxRetries]].
 	 * @param logRetention optional new value for [[logRetentionAfterSnapshot]].
 	 * @param autoSucceedUntilTerm optional term threshold for automatic storage save completion.
 	 * @param autoSucceedUntilRecordIndex optional record index threshold for automatic storage save completion.
-	 * @param targetNode specific node to apply storage thresholds to, or [[None]] (or `"all"`) to apply across all nodes. */
+	 * @param targetNode specific node to apply storage or lifecycle settings to, or [[None]] (or `"all"`) to apply across all nodes.
+	 * @param dismantleOnQuiesced optional override controlling whether targeted nodes dismantle on entering [[QUIESCED]]. */
 	def updateDynamicSettings(
 		retiringMaxRetries: Option[Int] = None,
 		logRetention: Option[Int] = None,
 		autoSucceedUntilTerm: Option[Term] = None,
 		autoSucceedUntilRecordIndex: Option[RecordIndex] = None,
-		targetNode: Option[NodeRef] = None
-	): Unit = journal.recordOrExecute(EnvOperation.UpdateDynamicSettings(retiringMaxRetries, logRetention, autoSucceedUntilTerm, autoSucceedUntilRecordIndex, targetNode.map(_.asNodeId))) {
+		targetNode: Option[NodeRef] = None,
+		dismantleOnQuiesced: Option[Boolean] = None
+	): Unit = journal.recordOrExecute(EnvOperation.UpdateDynamicSettings(retiringMaxRetries, logRetention, autoSucceedUntilTerm, autoSucceedUntilRecordIndex, targetNode.map(_.asNodeId), dismantleOnQuiesced)) {
 		retiringMaxRetries.foreach(v => _retiringParticipantMaxRetries = v)
 		logRetention.foreach(v => _logRetentionAfterSnapshot = v)
 		targetNode match {
 			case Some(ref) if ref.asNodeId.nonEmpty && ref.asNodeId != "all" =>
 				val n = node(ref)
-				autoSucceedUntilTerm.foreach(t => n.autoSucceedUntilTerm = t)
-				autoSucceedUntilRecordIndex.foreach(i => n.autoSucceedUntilRecordIndex = i)
+				autoSucceedUntilTerm.foreach(t => n._autoSucceedUntilTerm = t)
+				autoSucceedUntilRecordIndex.foreach(i => n._autoSucceedUntilRecordIndex = i)
+				dismantleOnQuiesced.foreach(d => n._dismantleOnQuiesced = d)
 			case _ =>
 				for i <- 0 until clusterSize do {
 					val n = node(i)
-					autoSucceedUntilTerm.foreach(t => n.autoSucceedUntilTerm = t)
-					autoSucceedUntilRecordIndex.foreach(i => n.autoSucceedUntilRecordIndex = i)
+					autoSucceedUntilTerm.foreach(t => n._autoSucceedUntilTerm = t)
+					autoSucceedUntilRecordIndex.foreach(i => n._autoSucceedUntilRecordIndex = i)
+					dismantleOnQuiesced.foreach(d => n._dismantleOnQuiesced = d)
 				}
 		}
 	}
@@ -203,19 +214,18 @@ class ConsensusEnvironment(
 		for id <- defaultInitialParticipants do startNode(id)
 	}
 
-	/** Simulates an abrupt crash of node `ref` by marking it down, clearing its volatile runtime instance and pending timers/persistence writes, and preserving its durable [[EnvironmentNode.TestStorage.savedMemory]]. */
+	/** Simulates an abrupt crash of node `ref` by marking it down, clearing its volatile runtime instance and pending timers, storage operations, and state machine operations, and preserving its durable [[EnvironmentNode.TestStorage.savedMemory]]. */
 	def crashNode(ref: NodeRef): Unit = journal.recordOrExecute(EnvOperation.CrashNode(ref.asNodeId)) {
 		val n = node(ref)
 		n.crash()
 		clock.cancelWakeUpsFor(n.myId)
 		storage.discardPendingPersistenceFor(n.myId)
+		stateMachine.discardPendingOperationsFor(n.myId)
 	}
 
 	/** Restarts node `ref` from its durable storage state. */
 	def restartNode(ref: NodeRef): Unit = journal.recordOrExecute(EnvOperation.RestartNode(ref.asNodeId)) {
-		val n = node(ref)
-		n.isDown = false
-		n.startIfNotRunning()
+		node(ref).restart()
 	}
 
 	/** Returns the human-readable role name of node `ref` (e.g., `"LEADER"`, `"FOLLOWER"`, `"CANDIDATE"`), or `"DOWN"` if the node is crashed or uninitialized. */

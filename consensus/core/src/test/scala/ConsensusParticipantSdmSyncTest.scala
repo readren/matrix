@@ -128,24 +128,31 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 
 	override def scalaCheckTestParameters: Parameters = super.scalaCheckTestParameters.withMinSuccessfulTests(10000)
 
-	/** Randomizable electorate parameters for a participant node. */
+	/** Randomizable configuration parameters controlling participant behavior, compaction, pipelining, and asynchronous local I/O probabilities. */
 	private case class NodeConfig(
 		remembersLastAppliedCommandIndex: Boolean,
 		logCompactionThreshold: Int,
 		maxInFlightAppendsPerPeer: Int,
-		logRetentionAfterSnapshot: Int
+		logRetentionAfterSnapshot: Int,
+		asyncStorageProbability: Float,
+		asyncStateMachineProbability: Float
 	)
 
+	/** Generates randomized [[NodeConfig]] combinations covering synchronous, mixed probabilistic, and fully asynchronous local I/O modes. */
 	private val genNodeConfig: Gen[NodeConfig] = for {
 		remembersLastAppliedCommandIndex <- Gen.oneOf(true, false)
 		logCompactionThreshold <- Gen.oneOf(3, 5)
 		maxInFlightAppendsPerPeer <- Gen.oneOf(1, 2, 9)
 		logRetentionAfterSnapshot <- Gen.oneOf(0, 1, 3)
+		asyncStorageProbability <- Gen.oneOf(0.0f, 0.25f, 0.5f, 0.75f, 1.0f)
+		asyncStateMachineProbability <- Gen.oneOf(0.0f, 0.25f, 0.5f, 0.75f, 1.0f)
 	} yield NodeConfig(
 		remembersLastAppliedCommandIndex,
 		logCompactionThreshold,
 		maxInFlightAppendsPerPeer,
-		logRetentionAfterSnapshot
+		logRetentionAfterSnapshot,
+		asyncStorageProbability,
+		asyncStateMachineProbability
 	)
 
 	/** Fault mode applied to inter-node channels during an active network partition. */
@@ -158,8 +165,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 	private val PercentageBasis: Int = 100
 
 	/** Drives a discrete-event simulation of the consensus cluster using [[ConsensusEnvironment]].\
-	 * Interleaves node execution, pseudorandom packet delivery and drops, virtual time advancement,
-	 * client command submission and retries, dynamic electorate noise, and network partitions.
+	 * Interleaves node execution, asynchronous storage and state machine completions, pseudorandom packet delivery and drops, virtual time advancement, client command submission and retries, dynamic electorate noise, and network partitions.
 	 * @param clusterSize total number of nodes participating in the simulation cluster.
 	 * @param initialConfigMask bitmask indicating which node indices belong to the initial seed electorate.
 	 * @param randomnessSeed seed value for deterministic pseudorandom number generation.
@@ -173,7 +179,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 	 * @param logCompactionThreshold log size threshold triggering background log compaction and snapshotting.
 	 * @param maxInFlightAppendsPerPeer maximum concurrent unacknowledged append RPCs permitted per follower pipeline.
 	 * @param logRetentionAfterSnapshot number of historical log entries retained behind snapshot compaction boundaries.
-	 * @param computeDomainProbability probability of arbitrating execution steps to compute instead of network.
+	 * @param computeDomainProbability relative weight determining Compute vs. Network arbitration when Local I/O is idle, and Compute / Local I/O weighting against Network when Local I/O operations are pending.
 	 * @param ticksPerNodeCycle virtual time ticks deducted per compute node execution step.
 	 * @param asymmetricSplitProbability probability of asymmetric channel cuts during network partitions.
 	 * @param bufferPartitionProbability probability of buffering rather than dropping packets during partitions.
@@ -183,6 +189,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 	 * @param emaSmoothingDecay decay factor for updating the exponential moving average of commit intervals.
 	 * @param retiringParticipantMaxRetries retry quota for unreachable retirees before decommissioning under empty electorate.
 	 * @param scribeLevel minimum Scribe logging level active during the simulation.
+	 * @param maxPermitQuiescenceRetries maximum retries permitted while authorizing quiescence.
+	 * @param asyncStorageProbability probability in [0.0f, 1.0f] that each storage operation defers asynchronously via [[SimulatedStorageSubsystem]] using the simulation PRNG (short-circuits without drawing at 0.0f and 1.0f).
+	 * @param asyncStateMachineProbability probability in [0.0f, 1.0f] that each state machine operation defers asynchronously via [[SimulatedStateMachineSubsystem]] using the simulation PRNG (short-circuits without drawing at 0.0f and 1.0f).
 	 * @return total number of dynamic noise electorate changes injected throughout the simulation. */
 	private def runSimulation(
 		clusterSize: Int,
@@ -208,10 +217,12 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 		emaSmoothingDecay: Double,
 		retiringParticipantMaxRetries: Int,
 		scribeLevel: Level,
-		maxPermitQuiescenceRetries: Int = MAX_PERMIT_QUIESCENCE_RETRIES
+		maxPermitQuiescenceRetries: Int = MAX_PERMIT_QUIESCENCE_RETRIES,
+		asyncStorageProbability: Float = 0.0f,
+		asyncStateMachineProbability: Float = 0.0f
 	): Int = {
 		scribe.Logger.root.withMinimumLevel(scribeLevel).replace()
-		scribe.info(s"\n----------------\nBegin: clusterSize=$clusterSize, initialConfig=${initialConfigMask.mkString("[", ", ", "]")}, randomnessSeed=$randomnessSeed, startWithHighestPriorityParticipant=$startWithHighestPriorityParticipant, numberOfCommandsToSend=$numberOfCommandsToSend, requestFailurePercentage=$requestFailurePercentage, responseFailurePercentage=$responseFailurePercentage, electorateChangeProbability=$electorateChangeProbability, maxRetries=$maxRetries, remembersLastAppliedCommandIndex=$remembersLastAppliedCommandIndex, logCompactionThreshold=$logCompactionThreshold, maxInFlightAppendsPerPeer=$maxInFlightAppendsPerPeer, logRetentionAfterSnapshot=$logRetentionAfterSnapshot, computeDomainProbability=$computeDomainProbability, ticksPerNodeCycle=$ticksPerNodeCycle, asymmetricSplitProbability=$asymmetricSplitProbability, bufferPartitionProbability=$bufferPartitionProbability, maxPartitionWakeUps=$maxPartitionWakeUps, partitionBaseStepsPerChannel=$partitionBaseStepsPerChannel, healedBaseStepsPerChannel=$healedBaseStepsPerChannel, emaSmoothingDecay=$emaSmoothingDecay, retiringParticipantMaxRetries=$retiringParticipantMaxRetries, scribeLevel=$scribeLevel\n($clusterSize, IArray(${initialConfigMask.mkString(", ")}), ${randomnessSeed}L, $startWithHighestPriorityParticipant, $numberOfCommandsToSend, $requestFailurePercentage, $responseFailurePercentage, ${electorateChangeProbability}f, $maxRetries, $remembersLastAppliedCommandIndex, $logCompactionThreshold, $maxInFlightAppendsPerPeer, $logRetentionAfterSnapshot, ${computeDomainProbability}f, $ticksPerNodeCycle, ${asymmetricSplitProbability}f, ${bufferPartitionProbability}f, $maxPartitionWakeUps, $partitionBaseStepsPerChannel, $healedBaseStepsPerChannel, $emaSmoothingDecay, $retiringParticipantMaxRetries),")
+		scribe.info(s"\n----------------\nBegin: clusterSize=$clusterSize, initialConfig=${initialConfigMask.mkString("[", ", ", "]")}, randomnessSeed=$randomnessSeed, startWithHighestPriorityParticipant=$startWithHighestPriorityParticipant, numberOfCommandsToSend=$numberOfCommandsToSend, requestFailurePercentage=$requestFailurePercentage, responseFailurePercentage=$responseFailurePercentage, electorateChangeProbability=$electorateChangeProbability, maxRetries=$maxRetries, remembersLastAppliedCommandIndex=$remembersLastAppliedCommandIndex, logCompactionThreshold=$logCompactionThreshold, maxInFlightAppendsPerPeer=$maxInFlightAppendsPerPeer, logRetentionAfterSnapshot=$logRetentionAfterSnapshot, computeDomainProbability=$computeDomainProbability, ticksPerNodeCycle=$ticksPerNodeCycle, asymmetricSplitProbability=$asymmetricSplitProbability, bufferPartitionProbability=$bufferPartitionProbability, maxPartitionWakeUps=$maxPartitionWakeUps, partitionBaseStepsPerChannel=$partitionBaseStepsPerChannel, healedBaseStepsPerChannel=$healedBaseStepsPerChannel, emaSmoothingDecay=$emaSmoothingDecay, retiringParticipantMaxRetries=$retiringParticipantMaxRetries, asyncStorageProbability=$asyncStorageProbability, asyncStateMachineProbability=$asyncStateMachineProbability, scribeLevel=$scribeLevel\n($clusterSize, IArray(${initialConfigMask.mkString(", ")}), ${randomnessSeed}L, $startWithHighestPriorityParticipant, $numberOfCommandsToSend, $requestFailurePercentage, $responseFailurePercentage, ${electorateChangeProbability}f, $maxRetries, $remembersLastAppliedCommandIndex, $logCompactionThreshold, $maxInFlightAppendsPerPeer, $logRetentionAfterSnapshot, ${computeDomainProbability}f, $ticksPerNodeCycle, ${asymmetricSplitProbability}f, ${bufferPartitionProbability}f, $maxPartitionWakeUps, $partitionBaseStepsPerChannel, $healedBaseStepsPerChannel, $emaSmoothingDecay, $retiringParticipantMaxRetries, ${asyncStorageProbability}f, ${asyncStateMachineProbability}f),")
 		val testCompletionHeader = "**** TEST COMPLETED! **** Stopping the Net. Result:"
 		var closingClients: Boolean = false
 		var closeClientsOnExit: () => Unit = () => ()
@@ -220,6 +231,15 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			val initialSeedSet: Set[NodeId] = (0 until clusterSize).filter(initialConfigMask).map(i => NodeId(s"p-$i")).toSet
 			val initialSeeds: Set[NodeId] = if initialSeedSet.isEmpty then Set(NodeId("p-0")) else initialSeedSet
 			val nodeMaxRecursionDepth: Int = random.between(2, 9)
+
+			// Short-circuit 0.0f and 1.0f before consulting `random` so synchronous baselines and regression seeds preserve exact RNG parity.
+			val localIoPolicy = new LocalIoPolicy {
+				override def shouldDeferStorage(nodeId: NodeId): Boolean =
+					asyncStorageProbability >= 1.0f || (asyncStorageProbability > 0.0f && random.nextFloat() < asyncStorageProbability)
+
+				override def shouldDeferStateMachine(nodeId: NodeId): Boolean =
+					asyncStateMachineProbability >= 1.0f || (asyncStateMachineProbability > 0.0f && random.nextFloat() < asyncStateMachineProbability)
+			}
 
 			val env = new ConsensusEnvironment(
 				clusterSize = clusterSize,
@@ -230,7 +250,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				initialLogRetentionAfterSnapshot = logRetentionAfterSnapshot,
 				remembersLastAppliedCommandIndex = remembersLastAppliedCommandIndex,
 				maxPermitQuiescenceRetries = maxPermitQuiescenceRetries,
-				nodeMaxRecursionDepth = nodeMaxRecursionDepth
+				nodeMaxRecursionDepth = nodeMaxRecursionDepth,
+				localIoPolicy = localIoPolicy
 			)
 
 
@@ -293,8 +314,11 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			/** Virtual steps to wait before re-submitting graceful shutdown after a conflicting in-progress electorate change is reported. */
 			val shutdownConflictBackoffSteps: Int = clusterSize * ticksPerNodeCycle
 
+			// Each deferred storage or state-machine op adds a Local I/O completion step plus a Compute continuation step on the node's StepDoer.
+			val localIoBudgetMultiplier: Int = 1 + (if asyncStorageProbability > 0.0f then 2 else 0) + (if asyncStateMachineProbability > 0.0f then 2 else 0)
+
 			/** Workload-scaled total simulation step budget bounding the main execution loop. */
-			val maxTotalSteps: Int = ((numberOfCommandsToSend * maxRetries) + (maxShutdownAttempts * clusterSize)) * (maxPartitionSteps + healedEpochStepsTarget) / clusterSize
+			val maxTotalSteps: Int = (((numberOfCommandsToSend * maxRetries) + (maxShutdownAttempts * clusterSize)) * (maxPartitionSteps + healedEpochStepsTarget) / clusterSize) * localIoBudgetMultiplier
 
 			/** Initial estimate for the exponential moving average of elapsed steps between consecutive commits. */
 			val initialEmaStepsBetweenCommits: Double = (clusterSize + 1).toDouble * 4.0
@@ -311,10 +335,10 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				if startWithHighestPriorityParticipant then ListSet.from(initialSeeds.toSeq.sorted)
 				else ListSet.from(initialSeeds.toSeq.sorted.reverse)
 
-			val adminAttemptTimeoutSteps: Int = math.max(MinimumAdminAttemptTimeoutSteps, maxInFlightSteps)
+			val adminAttemptTimeoutSteps: Int = math.max(MinimumAdminAttemptTimeoutSteps, maxInFlightSteps) * localIoBudgetMultiplier
 			val adminBackoffBaseSteps: Int = math.max(MinimumAdminBackoffBaseSteps, clusterSize * BackoffBaseStepsPerNode)
 			val adminBackoffMaximumSteps: Int = math.max(MinimumAdminBackoffMaximumSteps, maxPartitionSteps / PartitionEpochBackoffCapDivisor)
-			val adminRequestDeadlineSteps: Int = math.max(MinimumAdminRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumAdminDeadlineCycles, maxRetries / AdminRetriesPerDeadlineCycle))
+			val adminRequestDeadlineSteps: Int = math.max(MinimumAdminRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumAdminDeadlineCycles, maxRetries / AdminRetriesPerDeadlineCycle)) * localIoBudgetMultiplier
 
 			val adminSdm = new EnvClusterAdminClientSdm(
 				env = env,
@@ -326,10 +350,10 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			)
 			val adminClient = new adminSdm.ClusterAdminClient(orderedSeedParticipants)
 
-			val commandAttemptTimeoutSteps: Int = math.max(MinimumCommandAttemptTimeoutSteps, maxInFlightSteps)
+			val commandAttemptTimeoutSteps: Int = math.max(MinimumCommandAttemptTimeoutSteps, maxInFlightSteps) * localIoBudgetMultiplier
 			val commandBackoffBaseSteps: Int = math.max(MinimumCommandBackoffBaseSteps, clusterSize * BackoffBaseStepsPerNode)
 			val commandBackoffMaximumSteps: Int = math.max(MinimumCommandBackoffMaximumSteps, maxPartitionSteps / PartitionEpochBackoffCapDivisor)
-			val commandRequestDeadlineSteps: Int = math.max(MinimumCommandRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumCommandDeadlineCycles, maxRetries / CommandRetriesPerDeadlineCycle))
+			val commandRequestDeadlineSteps: Int = math.max(MinimumCommandRequestDeadlineSteps, maxInFlightSteps * math.max(MinimumCommandDeadlineCycles, maxRetries / CommandRetriesPerDeadlineCycle)) * localIoBudgetMultiplier
 
 			val commandSdm = new EnvClusterCommandClientSdm(
 				env = env,
@@ -399,7 +423,13 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 											case err =>
 												inFlightCount(i) -= 1
 												if commandFailure.isEmpty then {
-													commandFailure = Some(new AssertionError(s"Client $clientId command $serial failed (leaderHint=${client.currentLeaderHint}, backoffRounds=${commandSdm.maxActiveBackoffRounds}, presumedActive=${env.controlPlane.presumedActiveParticipants}, nonQuiesced=[${env.oracle.formatNonQuiescedNodesDiagnostic}], totalSteps=$totalSteps): $err", err))
+													val nodeDiag = env.allNodes.map { n =>
+														val sOps = env.storage.pendingOperationIdsFor(n.myId).size
+														val mOps = env.stateMachine.pendingOperationsFor(n.myId).size
+														val wUps = env.clock.pendingWakeUpsFor(n.myId).size
+														s"${n.myId}(role=${env.nodeRole(n.myId)},firstEmpty=${n.storage.savedMemory.firstEmptyRecordIndex},offset=${n.storage.savedMemory.logBufferOffset},applied=${n.machine.highestAppliedCommandIndex},sOps=$sOps,mOps=$mOps,wUps=$wUps,hasDoer=${n.stepDoer.hasPendingTasks})"
+													}.mkString("; ")
+													commandFailure = Some(new AssertionError(s"Client $clientId command $serial failed (leaderHint=${client.currentLeaderHint}, backoffRounds=${commandSdm.maxActiveBackoffRounds}, presumedActive=${env.controlPlane.presumedActiveParticipants}, nonQuiesced=[${env.oracle.formatNonQuiescedNodesDiagnostic}], totalSteps=$totalSteps, pendingPackets=${env.network.pendingPackets.size}, nodes=[$nodeDiag]): $err", err))
 												}
 										}
 									)
@@ -687,7 +717,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				}
 			}
 
-			/** Fast-forwards virtual time when compute queues and deliverable network channels are drained. */
+			/** Fast-forwards virtual time when compute queues, Local I/O queues, and deliverable network channels are drained. */
 			object QuiescenceFastForward {
 				/** Evaluates idle system state and advances virtual time directly to the earliest pending timer expiration. */
 				def advanceIfIdle(): Unit = {
@@ -696,7 +726,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 					} else {
 						env.network.activeChannelKeys
 					}
-					if activeChannels.isEmpty && !commandSdm.sequencer.hasPendingTasks && !adminSdm.sequencer.hasPendingTasks && !env.allNodes.exists(_.stepDoer.hasPendingTasks) then {
+					// Wait until pending storage and state machine operations also drain so virtual time does not expire timeouts ahead of deferred local I/O.
+					if activeChannels.isEmpty && !commandSdm.sequencer.hasPendingTasks && !adminSdm.sequencer.hasPendingTasks && !env.allNodes.exists(_.stepDoer.hasPendingTasks) && !env.storage.hasPendingOperations && !env.stateMachine.hasPendingOperations then {
 						val allActiveTimerEntries = for {
 							(nodeId, timers) <- WakeUpSynchronization.nodeTimers
 							(tokenId, remaining) <- timers
@@ -732,9 +763,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 			/** Dedicated adversarial channel picker driving temporally correlated drift and semantic packet weighting. */
 			val adversarialPicker = new AdversarialPacketPicker(env, random)
 
-			/** Arbitrates compute versus network execution and dispatches discrete event steps with adversarial traffic shaping. */
+			/** Arbitrates Compute, Local I/O, and Network execution domains and dispatches discrete event steps with adversarial traffic shaping. */
 			object DiscreteStepDispatcher {
-				/** Executes one discrete simulation step by arbitrating between node task execution and packet transmission. */
+				/** Executes one discrete simulation step by arbitrating between node task execution, asynchronous storage/state-machine completions, and packet transmission. */
 				def dispatchNext(): Unit = {
 					adversarialPicker.advanceStep()
 
@@ -744,15 +775,32 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 						env.network.activeChannelKeys
 					}
 					val currentActiveNodes = env.allNodes.filter(n => n.stepDoer.hasPendingTasks || WakeUpSynchronization.nodeTimers.get(n.myId).exists(_.nonEmpty))
+					val currentActiveIoNodes = env.allNodes.filter(n => env.storage.hasPendingOperationsFor(n.myId) || env.stateMachine.hasPendingOperationsFor(n.myId))
 					val hasNetwork = currentActiveChannels.nonEmpty
 					val hasCompute = currentActiveNodes.nonEmpty
+					val hasLocalIo = currentActiveIoNodes.nonEmpty
 
-					if hasNetwork || hasCompute then {
-						val pickCompute = if hasNetwork && hasCompute then {
-							random.nextFloat() < computeDomainProbability
-						} else hasCompute
+					if hasNetwork || hasCompute || hasLocalIo then {
+						// Selected domain codes: 0 = Compute, 1 = Network, 2 = Local I/O.
+						val selectedDomain: Int =
+							if !hasLocalIo then {
+								// Preserve bit-for-bit RNG parity with synchronous baselines and regression seeds whenever no Local I/O operations are pending.
+								val pickCompute = if hasNetwork && hasCompute then {
+									random.nextFloat() < computeDomainProbability
+								} else hasCompute
+								if pickCompute then 0 else 1
+							} else {
+								// Three-domain weighted arbitration: active Compute and active Local I/O each carry weight computeDomainProbability against active Network (1 - computeDomainProbability).
+								val computeWeight = if hasCompute then computeDomainProbability else 0.0f
+								val networkWeight = if hasNetwork then 1.0f - computeDomainProbability else 0.0f
+								val localIoWeight = computeDomainProbability
+								val roll = random.nextFloat() * (computeWeight + networkWeight + localIoWeight)
+								if roll < computeWeight then 0
+								else if roll < computeWeight + networkWeight then 1
+								else 2
+							}
 
-						if pickCompute then {
+						if selectedDomain == 0 then {
 							val chosenNode = currentActiveNodes(random.nextInt(currentActiveNodes.size))
 							if chosenNode.stepDoer.hasPendingTasks then {
 								env.stepNode(chosenNode.myId)
@@ -778,7 +826,7 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 									env.clock.triggerWakeUp(tokenId)
 								}
 							}
-						} else {
+						} else if selectedDomain == 1 then {
 							val (from, to) = adversarialPicker.selectChannel(currentActiveChannels)
 							if NetworkPartitions.isPartitionActive && NetworkPartitions.currentFaultMode == PartitionFaultMode.Drop && NetworkPartitions.severedChannels.contains((from, to)) then {
 								env.network.dropNext(from, to)
@@ -793,6 +841,21 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 									}
 								}
 							}
+						} else {
+							val chosenNode = currentActiveIoNodes(random.nextInt(currentActiveIoNodes.size))
+							val hasStorage = env.storage.hasPendingOperationsFor(chosenNode.myId)
+							val hasStateMachine = env.stateMachine.hasPendingOperationsFor(chosenNode.myId)
+							val pickStorage = if hasStorage && hasStateMachine then random.nextBoolean() else hasStorage
+							// Selecting a random pending operation ID exercises out-of-order completion interleavings; completing an op only enqueues the continuation onto chosenNode.stepDoer for a later Compute step.
+							if pickStorage then {
+								val opIds = env.storage.pendingOperationIdsFor(chosenNode.myId)
+								val chosenOpId = opIds(random.nextInt(opIds.size))
+								env.storage.completeOperation(chosenOpId)
+							} else {
+								val ops = env.stateMachine.pendingOperationsFor(chosenNode.myId)
+								val chosenOp = ops(random.nextInt(ops.size))
+								env.stateMachine.completeOperation(chosenOp.opId)
+							}
 						}
 					}
 				}
@@ -802,7 +865,8 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				completedCount(i) >= targetCommandsPerClient(i)
 			}
 
-			while (!env.oracle.areAllNodesQuiesced || !areAllCommandsCompleted) && totalSteps < maxTotalSteps do {
+			// Keep stepping until deferred Workspace.release, queued StepDoer continuations, and in-flight storage/state-machine ops finish even after areAllNodesQuiesced turns true, so post-loop checkNoResourceLeaks observes clean teardown.
+			while (!env.oracle.areAllNodesQuiesced || !areAllCommandsCompleted || env.storage.hasPendingOperations || env.stateMachine.hasPendingOperations || env.allNodes.exists(_.stepDoer.hasPendingTasks)) && totalSteps < maxTotalSteps do {
 				totalSteps += 1
 
 				if !commandClientsClosed then {
@@ -938,6 +1002,70 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 		)
 	}
 
+	test("deterministic simulation with async storage and state machine") {
+		val scribeLevel = Level.Info
+		val initialMask = IArray(true, true, true)
+		runSimulation(
+			clusterSize = 3,
+			initialConfigMask = initialMask,
+			randomnessSeed = 12345L,
+			startWithHighestPriorityParticipant = false,
+			numberOfCommandsToSend = 10,
+			requestFailurePercentage = 10,
+			responseFailurePercentage = 10,
+			electorateChangeProbability = 0.0f,
+			maxRetries = 25,
+			remembersLastAppliedCommandIndex = false,
+			logCompactionThreshold = 5,
+			maxInFlightAppendsPerPeer = 1,
+			logRetentionAfterSnapshot = 0,
+			computeDomainProbability = 0.5f,
+			ticksPerNodeCycle = 10,
+			asymmetricSplitProbability = 0.2f,
+			bufferPartitionProbability = 0.5f,
+			maxPartitionWakeUps = 3,
+			partitionBaseStepsPerChannel = 15,
+			healedBaseStepsPerChannel = 20,
+			emaSmoothingDecay = 0.8,
+			retiringParticipantMaxRetries = 25,
+			scribeLevel = scribeLevel,
+			asyncStorageProbability = 1.0f,
+			asyncStateMachineProbability = 1.0f
+		)
+	}
+
+	test("deterministic simulation with mixed async storage and state machine") {
+		val scribeLevel = Level.Info
+		val initialMask = IArray(true, true, true)
+		runSimulation(
+			clusterSize = 3,
+			initialConfigMask = initialMask,
+			randomnessSeed = 12345L,
+			startWithHighestPriorityParticipant = false,
+			numberOfCommandsToSend = 10,
+			requestFailurePercentage = 10,
+			responseFailurePercentage = 10,
+			electorateChangeProbability = 0.0f,
+			maxRetries = 25,
+			remembersLastAppliedCommandIndex = false,
+			logCompactionThreshold = 5,
+			maxInFlightAppendsPerPeer = 1,
+			logRetentionAfterSnapshot = 0,
+			computeDomainProbability = 0.5f,
+			ticksPerNodeCycle = 10,
+			asymmetricSplitProbability = 0.2f,
+			bufferPartitionProbability = 0.5f,
+			maxPartitionWakeUps = 3,
+			partitionBaseStepsPerChannel = 15,
+			healedBaseStepsPerChannel = 20,
+			emaSmoothingDecay = 0.8,
+			retiringParticipantMaxRetries = 25,
+			scribeLevel = scribeLevel,
+			asyncStorageProbability = 0.5f,
+			asyncStateMachineProbability = 0.5f
+		)
+	}
+
 	property("All invariants must comply - without electorate changes noise") {
 		val scribeLevel = Level.Info
 		Prop.forAllNoShrink(
@@ -970,7 +1098,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				healedBaseStepsPerChannel = 20,
 				emaSmoothingDecay = 0.8,
 				retiringParticipantMaxRetries = 25,
-				scribeLevel = scribeLevel
+				scribeLevel = scribeLevel,
+				asyncStorageProbability = nodeConfig.asyncStorageProbability,
+				asyncStateMachineProbability = nodeConfig.asyncStateMachineProbability
 			)
 			true
 		}
@@ -1010,7 +1140,9 @@ class ConsensusParticipantSdmSyncTest extends ScalaCheckSuite {
 				healedBaseStepsPerChannel = 20,
 				emaSmoothingDecay = 0.8,
 				retiringParticipantMaxRetries = 25,
-				scribeLevel = scribeLevel
+				scribeLevel = scribeLevel,
+				asyncStorageProbability = nodeConfig.asyncStorageProbability,
+				asyncStateMachineProbability = nodeConfig.asyncStateMachineProbability
 			)
 			pbtSamplesCount += 1
 			pbtTotalNoiseRequests += noiseCount

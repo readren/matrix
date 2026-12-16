@@ -20,6 +20,9 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 	private val _appliedCommandsByIndex: mutable.Map[RecordIndex, (NodeId, TestClientCommand)] = mutable.Map.empty
 	private val _lastAppliedIndexByNode: mutable.Map[NodeId, RecordIndex] = mutable.Map.empty
 	private val _committedRecordsByNode: mutable.Map[NodeId, mutable.ArrayBuffer[Record | None.type]] = mutable.Map.empty
+	// Latest term in which each node entered LEADER via onBecameLeader; used to distinguish same-term leader truncations from promotions after legal follower truncations.
+	private val _latestElectedTermByNode: mutable.Map[NodeId, Term] = mutable.Map.empty
+	private val _pendingTruncationChecks: mutable.Map[NodeId, mutable.ArrayBuffer[(RecordIndex, Record, Term)]] = mutable.Map.empty
 
 	/** Read-only view of the unique leader elected in each [[Term]]. */
 	def leaderByTerm: collection.Map[Term, NodeId] = _leaderByTerm
@@ -42,6 +45,8 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 		_appliedCommandsByIndex.clear()
 		_lastAppliedIndexByNode.clear()
 		_committedRecordsByNode.clear()
+		_latestElectedTermByNode.clear()
+		_pendingTruncationChecks.clear()
 		for i <- 0 until env.clusterSize do {
 			val id = NodeId(s"p-$i")
 			_committedRecordsByNode(id) = mutable.ArrayBuffer.empty
@@ -50,14 +55,40 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 
 	/** Verifies the **Leader Append-Only** invariant when `node` truncates its log suffix starting at `index`.
 	 *
-	 * Schedules the role check at the end of the current sequencer turn so that atomic role demotions (such as a leader stepping down to follower upon discovering a higher term before truncating) complete before the assertion is evaluated. */
+	 * Records checks only while `node` is in [[LEADER]], and defers evaluation until both the current sequencer turn and any pending asynchronous `Storage.save` settlement complete, distinguishing illegal same-term leader truncations from higher-term demotions or non-leader truncations followed by election.
+	 * @param node the node whose workspace log suffix was truncated.
+	 * @param index the first log [[RecordIndex]] removed by truncation.
+	 * @param firstRemovedRecord the first [[Record]] removed by truncation. */
 	private[env] def onLogTruncated(node: EnvironmentNode, index: RecordIndex, firstRemovedRecord: Record): Unit = {
-		// Defer the check to let the updating execution complete its atomic state and role changes.
-		node.stepDoer.run {
-			if node.participant != null && node.participant.getRoleOrdinal == LEADER then {
-				throw new AssertionError(s"Leader Append-Only invariant violated: Leader ${node.myId} truncated log at index $index. Removed: $firstRemovedRecord")
+		if node.participant != null && node.participant.getRoleOrdinal == LEADER then {
+			val leaderTermAtTruncation = _latestElectedTermByNode.getOrElse(node.myId, node.storage.savedMemory.currentTerm)
+			val pending = _pendingTruncationChecks.getOrElseUpdate(node.myId, mutable.ArrayBuffer.empty)
+			pending.addOne((index, firstRemovedRecord, leaderTermAtTruncation))
+			// Check at end of turn only when no async Storage.save settlement is pending; async saves flush immediately upon settlement in TestStorage.save.
+			node.stepDoer.run {
+				if !node.storage.hasPendingAsyncSaveSettlement then flushPendingLogTruncations(node)
 			}
 		}
+	}
+
+	/** Evaluates and clears all deferred **Leader Append-Only** truncation checks for `node` once persistence and synchronous role transitions have settled.
+	 * @param node the node whose settled truncations are verified. */
+	private[env] def flushPendingLogTruncations(node: EnvironmentNode): Unit = {
+		_pendingTruncationChecks.remove(node.myId).foreach { pending =>
+			if node.participant != null && node.participant.getRoleOrdinal == LEADER then {
+				val currentLeaderTerm = _latestElectedTermByNode.getOrElse(node.myId, node.storage.savedMemory.currentTerm)
+				pending.find(_._3 == currentLeaderTerm).foreach { (index, firstRemovedRecord, _) =>
+					throw new AssertionError(s"Leader Append-Only invariant violated: Leader ${node.myId} truncated log at index $index. Removed: $firstRemovedRecord")
+				}
+			}
+		}
+	}
+
+	/** Clears any deferred truncation checks and elected-term state for `nodeId` when the node crashes abruptly before persistence completes.
+	 * @param nodeId identifier of the crashed node. */
+	private[env] def clearPendingLogTruncations(nodeId: NodeId): Unit = {
+		_pendingTruncationChecks.remove(nodeId)
+		_latestElectedTermByNode.remove(nodeId)
 	}
 
 	/** Invoked whenever `node` persists its workspace to durable storage, triggering [[checkLogMatching]]. */
@@ -65,6 +96,7 @@ class ConsensusOracle(env: ConsensusEnvironment) {
 
 	/** Verifies the **Election Safety** invariant when `node` transitions to [[LEADER]] in `term`. */
 	private[env] def onBecameLeader(node: EnvironmentNode, term: Term): Unit = {
+		_latestElectedTermByNode(node.myId) = term
 		_leaderByTerm.get(term) match {
 			case Some(existing) if existing != node.myId =>
 				throw new AssertionError(s"Election Safety invariant violated: Multiple leaders elected in term $term: $existing and ${node.myId}")

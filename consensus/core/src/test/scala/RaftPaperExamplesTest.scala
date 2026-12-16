@@ -32,68 +32,59 @@ class RaftPaperExamplesTest extends FunSuite {
 		)
 
 		// 1. Leader (p-0) log: 10 entries across terms 1, 4, 5, 6
+		env.node(0).storage.seedDurableState(
+			term = 8.asInstanceOf[Term],
+			records = IArray(
+				initConfig, // index 1: term 1
+				cmd(1, 2), // index 2: term 1
+				cmd(1, 3), // index 3: term 1
+				cmd(4, 4), // index 4: term 4
+				cmd(4, 5), // index 5: term 4
+				cmd(5, 6), // index 6: term 5
+				cmd(5, 7), // index 7: term 5
+				cmd(6, 8), // index 8: term 6
+				cmd(6, 9), // index 9: term 6
+				cmd(6, 10) // index 10: term 6
+			)
+		)
 		val leaderMem = env.node(0).storage.savedMemory
-		leaderMem.currentTerm = 8.asInstanceOf[Term]
-		leaderMem.logBuffer.clear()
-		leaderMem.appendRecord(initConfig) // index 1: term 1
-		leaderMem.appendRecord(cmd(1, 2)) // index 2: term 1
-		leaderMem.appendRecord(cmd(1, 3)) // index 3: term 1
-		leaderMem.appendRecord(cmd(4, 4)) // index 4: term 4
-		leaderMem.appendRecord(cmd(4, 5)) // index 5: term 4
-		leaderMem.appendRecord(cmd(5, 6)) // index 6: term 5
-		leaderMem.appendRecord(cmd(5, 7)) // index 7: term 5
-		leaderMem.appendRecord(cmd(6, 8)) // index 8: term 6
-		leaderMem.appendRecord(cmd(6, 9)) // index 9: term 6
-		leaderMem.appendRecord(cmd(6, 10)) // index 10: term 6
 
 		// 2. Follower p-1 (scenario a): missing entry 10
-		val memA = env.node(1).storage.savedMemory
-		memA.currentTerm = 6.asInstanceOf[Term]
-		memA.logBuffer.clear()
-		for i <- 1 to 9 do memA.appendRecord(leaderMem.getRecordAt(i))
+		env.node(1).storage.seedDurableState(
+			term = 6.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 10)
+		)
 
 		// 3. Follower p-2 (scenario b): missing entries 5-10
-		val memB = env.node(2).storage.savedMemory
-		memB.currentTerm = 4.asInstanceOf[Term]
-		memB.logBuffer.clear()
-		for i <- 1 to 4 do memB.appendRecord(leaderMem.getRecordAt(i))
+		env.node(2).storage.seedDurableState(
+			term = 4.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 5)
+		)
 
 		// 4. Follower p-3 (scenario c): has 1-10, plus uncommitted entry 11 (term 6)
-		val memC = env.node(3).storage.savedMemory
-		memC.currentTerm = 6.asInstanceOf[Term]
-		memC.logBuffer.clear()
-		for i <- 1 to 10 do memC.appendRecord(leaderMem.getRecordAt(i))
-		memC.appendRecord(cmd(6, 11))
+		env.node(3).storage.seedDurableState(
+			term = 6.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 11) :+ cmd(6, 11)
+		)
 
 		// 5. Follower p-4 (scenario d): has 1-10, plus uncommitted entries 11-12 (term 7).
 		// Per Raft paper §5.3/Figure 7, server d was leader for term 7 and crashed/remained down.
-		val memD = env.node(4).storage.savedMemory
-		memD.currentTerm = 7.asInstanceOf[Term]
-		memD.logBuffer.clear()
-		for i <- 1 to 10 do memD.appendRecord(leaderMem.getRecordAt(i))
-		memD.appendRecord(cmd(7, 11))
-		memD.appendRecord(cmd(7, 12))
+		env.node(4).storage.seedDurableState(
+			term = 7.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 11) ++ IArray(cmd(7, 11), cmd(7, 12))
+		)
 
 		// 6. Follower p-5 (scenario e): entries 1-3 (term 1), entries 4-7 (term 4)
-		val memE = env.node(5).storage.savedMemory
-		memE.currentTerm = 4.asInstanceOf[Term]
-		memE.logBuffer.clear()
-		for i <- 1 to 3 do memE.appendRecord(leaderMem.getRecordAt(i))
-		memE.appendRecord(cmd(4, 4))
-		memE.appendRecord(cmd(4, 5))
-		memE.appendRecord(cmd(4, 6))
-		memE.appendRecord(cmd(4, 7))
+		env.node(5).storage.seedDurableState(
+			term = 4.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 4) ++ IArray(cmd(4, 4), cmd(4, 5), cmd(4, 6), cmd(4, 7))
+		)
 
 		// 7. Follower p-6 (scenario f): entries 1-3 (term 1), 4-6 (term 2), 7-8 (term 3)
-		val memF = env.node(6).storage.savedMemory
-		memF.currentTerm = 3.asInstanceOf[Term]
-		memF.logBuffer.clear()
-		for i <- 1 to 3 do memF.appendRecord(leaderMem.getRecordAt(i))
-		memF.appendRecord(cmd(2, 4))
-		memF.appendRecord(cmd(2, 5))
-		memF.appendRecord(cmd(2, 6))
-		memF.appendRecord(cmd(3, 7))
-		memF.appendRecord(cmd(3, 8))
+		env.node(6).storage.seedDurableState(
+			term = 3.asInstanceOf[Term],
+			records = leaderMem.getRecordsBetween(1, 4) ++ IArray(cmd(2, 4), cmd(2, 5), cmd(2, 6), cmd(3, 7), cmd(3, 8))
+		)
 
 		// Start online nodes forming the election quorum (p-3 and p-4 were offline/partitioned during election)
 		env.startNode(0)
@@ -166,33 +157,11 @@ class RaftPaperExamplesTest extends FunSuite {
 		// - Entry 2 was created by p-0 (S1) in term 2, and replicated to p-1 (S2)
 		// - p-4 (S5) has an uncommitted entry at index 2 from term 3
 		// - p-0 (S1) starts election from term 3, bumping its term to 4 upon becoming leader
-		val mem0 = env.node(0).storage.savedMemory
-		mem0.currentTerm = 3.asInstanceOf[Term]
-		mem0.logBuffer.clear()
-		mem0.appendRecord(initConfig) // index 1: term 1
-		mem0.appendRecord(cmd(2, 2)) // index 2: term 2
-
-		val mem1 = env.node(1).storage.savedMemory
-		mem1.currentTerm = 2.asInstanceOf[Term]
-		mem1.logBuffer.clear()
-		mem1.appendRecord(initConfig)
-		mem1.appendRecord(cmd(2, 2))
-
-		val mem2 = env.node(2).storage.savedMemory
-		mem2.currentTerm = 1.asInstanceOf[Term]
-		mem2.logBuffer.clear()
-		mem2.appendRecord(initConfig)
-
-		val mem3 = env.node(3).storage.savedMemory
-		mem3.currentTerm = 1.asInstanceOf[Term]
-		mem3.logBuffer.clear()
-		mem3.appendRecord(initConfig)
-
-		val mem4 = env.node(4).storage.savedMemory
-		mem4.currentTerm = 3.asInstanceOf[Term]
-		mem4.logBuffer.clear()
-		mem4.appendRecord(initConfig)
-		mem4.appendRecord(cmd(3, 2))
+		env.node(0).storage.seedDurableState(term = 3.asInstanceOf[Term], records = IArray(initConfig, cmd(2, 2)))
+		env.node(1).storage.seedDurableState(term = 2.asInstanceOf[Term], records = IArray(initConfig, cmd(2, 2)))
+		env.node(2).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(initConfig))
+		env.node(3).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(initConfig))
+		env.node(4).storage.seedDurableState(term = 3.asInstanceOf[Term], records = IArray(initConfig, cmd(3, 2)))
 
 		// Start p-0, p-1, p-2 (quorum of 3 out of 5)
 		env.startNode(0)
@@ -321,8 +290,6 @@ class RaftPaperExamplesTest extends FunSuite {
 		val snapshotData = IArray.unsafeFromArray(smBytes.toByteArray)
 
 		// Seed leader p-0 with a snapshot covering entries 1 to 5, and logBufferOffset = 6
-		val leaderMem = env.node(0).storage.savedMemory
-		leaderMem.currentTerm = 1.asInstanceOf[Term]
 		val snapshot = new SnapshotData[NodeId](
 			lastIncludedRecordIndex = 5,
 			lastIncludedRecordTerm = 1.asInstanceOf[Term],
@@ -330,28 +297,29 @@ class RaftPaperExamplesTest extends FunSuite {
 			latestElectorateChangeIndex = 1,
 			stateMachineSnapshot = BufferByteSource(snapshotData)
 		)
-		leaderMem.maybeLatestSnapshot = Maybe(snapshot)
-		leaderMem._logBufferOffset = 6
-		leaderMem.logBuffer.clear()
 		// Entry at index 6 in plain buffer
-		leaderMem.appendRecord(cmd(1, 6))
+		env.node(0).storage.seedDurableState(
+			term = 1.asInstanceOf[Term],
+			records = IArray(cmd(1, 6)),
+			snapshot = Maybe(snapshot)
+		)
 
 		// Leader p-0 and synchronized follower p-2 have already applied up through snapshot index 5
-		env.node(0).machine.highestAppliedCommandIndex = 5
-		env.node(2).machine.highestAppliedCommandIndex = 5
+		env.node(0).machine.seedAppliedWatermark(5)
+		env.node(2).machine.seedAppliedWatermark(5)
 
 		// Follower p-2 is in sync with leader
-		val mem2 = env.node(2).storage.savedMemory
-		mem2.currentTerm = 1.asInstanceOf[Term]
-		mem2.maybeLatestSnapshot = Maybe(snapshot)
-		mem2._logBufferOffset = 6
-		mem2.logBuffer.clear()
-		mem2.appendRecord(cmd(1, 6))
+		env.node(2).storage.seedDurableState(
+			term = 1.asInstanceOf[Term],
+			records = IArray(cmd(1, 6)),
+			snapshot = Maybe(snapshot)
+		)
 
 		// Follower p-1 is severely lagging: only has initial empty log (logBufferOffset = 1, last record index = 0)
-		val mem1 = env.node(1).storage.savedMemory
-		mem1.currentTerm = 1.asInstanceOf[Term]
-		mem1.logBuffer.clear()
+		env.node(1).storage.seedDurableState(
+			term = 1.asInstanceOf[Term],
+			records = IArray.empty[Record]
+		)
 
 		env.startAllNodes()
 

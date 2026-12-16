@@ -3,7 +3,7 @@ type: "Decision"
 title: "Generic Out-of-Line ByteSource Serialization and Constant-Memory Trailing Streams"
 description: "Decision to represent arbitrarily large binary streams via a foundational ByteSource trait in common and stream them out-of-line after the control package in Transmitter and Receiver without changing synchronous Serializer or Deserializer signatures."
 tags: ["design-history", "common", "nexus", "consensus", "transport", "serialization", "snapshot"]
-timestamp: "2026-12-07T21:25:00Z"
+timestamp: "2026-12-14T23:30:00Z"
 ---
 
 # Architectural Decision Record: Generic Out-of-Line ByteSource Serialization
@@ -73,8 +73,8 @@ When a single socket read delivers the final chunk sentinel of a trailing stream
 
 ### 5. `ByteSource` Ownership and Lifecycle in Consensus
 
-- **Active workspace ownership:** `Workspace` owns the `SnapshotByteSource` referenced by `workspace.latestSnapshot`. Neither `Storage.save` nor `StateMachine.installSnapshot` closes the active snapshot payload.
-- **Replacement and release:** When `Workspace.truncatePrefix` or `Workspace.resetLog` replaces an existing snapshot with a different `SnapshotByteSource` instance, or when `Workspace.release()` is invoked, the superseded `SnapshotByteSource` is closed.
+- **Active workspace ownership:** `Workspace` owns the `SnapshotByteSource` referenced by `workspace.latestSnapshot`. Neither `Storage.save` nor `StateMachine.installSnapshot` closes the active snapshot payload; `StateMachine.installSnapshot` acts strictly as a borrower, closing only the readers or channels it opens.
+- **In-place replacement vs. deferred release:** `Workspace.truncatePrefix` and `Workspace.resetLog` do not close superseded `SnapshotByteSource` instances directly; `PrimaryState` retires superseded handles strictly after replacing persistence settles (on both success and save-failure orphan paths) and after any active `StateMachine.installSnapshot` borrower finishes. `Workspace.release()` closes the active `latestSnapshot` once deferred behind any active command/snapshot applier run.
 - **Rejection cleanup:** When `onInstallSnapshot` completes without adopting the received snapshot into `Workspace` (e.g., stale term, leader role, or batch-only log fusion), the participant closes the rejected `SnapshotByteSource` immediately so its temporary staging file is deleted.
 
 ### 6. Trailing Stream Leftover Pipelining and Channel Virtualization

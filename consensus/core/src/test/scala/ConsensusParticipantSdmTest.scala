@@ -157,6 +157,9 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			clock = clock
 		)
 
+		/** Set `true` by [[quiesceAndVerifyNoResourceLeaks]] and [[stop]] so [[onNodeQuiesced]] does not restart torn-down nodes; accessed strictly on [[netSequencer]]. */
+		private var isShuttingDown: Boolean = false
+
 		/** All the mutable variables used by this [[Net]] instance are accessed within this [[ScheduSequen]]. */
 		val netSequencer: ScheduSequen = doerProvider.provide("net-sequencer")
 
@@ -193,6 +196,8 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		/** Quiesces every active [[Node]], clears lingering channel packets, and verifies zero leaked commands or unclosed snapshot sources across all nodes. */
 		def quiesceAndVerifyNoResourceLeaks(): netSequencer.Capture[Maybe[String]] = {
 			netSequencer.Capture_defer { () =>
+				// Suppress onNodeQuiesced auto-restarts while tearing down the cluster for leak inspection.
+				isShuttingDown = true
 				numberOfTravelingMessages = 0
 				for i <- 0 until clusterSize do {
 					for j <- 0 until clusterSize do channelBySenderByReceiver(i)(j).clear()
@@ -221,6 +226,8 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		/** Stops all the running [[Node]]s and clears all [[Channel]]s used to simulate the TCP communication between them. */
 		def stop(): netSequencer.Capture[Array[Unit]] = {
 			netSequencer.Capture_defer { () =>
+				// Suppress onNodeQuiesced auto-restarts during final cluster shutdown.
+				isShuttingDown = true
 				val nodesStoppers = for i <- 0 until clusterSize yield {
 					val node = getNode(i)
 					val stopsNode = node.sequencer.Capture_defer(() => if node.isDown then node.sequencer.Capture_unit else node.participant.quiesce())
@@ -593,7 +600,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		 * Called by the leading node when its [[Node.clusterBridge.onActiveElectorateChanged]] method is called.\ */
 		def onActiveElectorateChanged(change: ElectorateChange[Id], changeIndex: RecordIndex): Unit = {
 			netSequencer.run {
-				if change.term > activeElectorateChange.term || change.term == activeElectorateChange.term && changeIndex > indexOfActiveElectorateChange then {
+				if !isShuttingDown && (change.term > activeElectorateChange.term || change.term == activeElectorateChange.term && changeIndex > indexOfActiveElectorateChange) then {
 					scribe.trace(s"Net: onActiveElectorateChanged($change, index=$changeIndex) was called") // when readyToRetireParticipants=$readyToRetireParticipants, quiescedParticipants=$quiescedParticipants ")
 					activeElectorateChange = change
 					indexOfActiveElectorateChange = changeIndex
@@ -616,7 +623,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		def onNodeQuiesced(node: Node): Unit = {
 			netSequencer.run {
 				scribe.trace(s"Net: onNodeQuiesced(${node.myId}) was called") // when indexOfActiveElectorateChange=$indexOfActiveElectorateChange, readyToRetireParticipants=$readyToRetireParticipants, quiescedParticipants=$quiescedParticipants ")
-				if activeElectorateChange.isActive(node.myId) then {
+				if !isShuttingDown && activeElectorateChange.isActive(node.myId) then {
 					node.startIfNotRunning().triggerAndForget(false)
 				}
 			}
@@ -1180,8 +1187,8 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			private var _logBufferOffset: RecordIndex = 1
 			private var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
 
-			/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
-			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+			/** Invokes `retire` for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record], retire: ClientCommand => Unit = discardClientCommand): Unit = {
 				val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
 				evicted.iterator.foreach {
 					case commandRecord: CommandRecord[ClientCommand] @unchecked =>
@@ -1191,7 +1198,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 								case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
 								case _ => false
 							}
-							if !stillRetained then discardClientCommand(commandRecord.command)
+							if !stillRetained then retire(commandRecord.command)
 						}
 					case _ => ()
 				}
@@ -1277,15 +1284,13 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 				}
 			}
 
-			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 				sequencer.checkWithin()
 				val evicted = logBuffer.toArray
 				logBuffer.clear()
 				logBuffer.addAll(tailRecords)
-				discardEvicted(evicted, tailRecords)
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				discardEvicted(evicted, tailRecords, retireEvictedCommand)
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 				val newOffset = snapshot.lastIncludedRecordIndex + 1
 				_logBufferOffset = newOffset
@@ -1303,9 +1308,7 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 					_logBufferOffset = newOffset
 					discardEvicted(evicted, logBuffer)
 				}
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 			}
 
@@ -1848,6 +1851,8 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			(30, 3, false, 3592691889253758326L, false, 1, 5, 1, 0),
 			(30, 5, false, 2968913177794423906L, false, 1, 5, 1, 0),
 			(30, 4, false, 1456932037162721701L, false, 1, 5, 1, 0),
+			(30, 4, false, -6641646751628472743L, false, 0, 5, 2, 3), // Joining peer quiesced during misaligned probe and leader ignored QUIESCED rewind index
+			(30, 6, true, -3911273111002702032L, true, 1, 3, 1, 0), // Joining/QUIESCED replication rewind livelock
 		)
 
 		failingCases.foldLeft(Future.successful(())) { (previousResult, failingCase) =>

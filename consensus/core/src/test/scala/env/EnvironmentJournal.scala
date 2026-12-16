@@ -73,10 +73,34 @@ object EnvOperation {
 	/** Fails a suspended storage save operation identified by `opId` with a `RuntimeException(errorMsg)`. */
 	final case class FailStorageSave(opId: StorageOpId, errorMsg: String) extends EnvOperation
 
+	/** Completes a suspended storage lifecycle operation ([[StorageLifecycleOperationKind.Load]] or [[StorageLifecycleOperationKind.Release]]) identified by `opId`. */
+	final case class CompleteStorageLifecycleOperation(opId: StorageOpId) extends EnvOperation
+
+	/** Fails a suspended storage lifecycle operation identified by `opId` with a `RuntimeException(errorMsg)`. */
+	final case class FailStorageLifecycleOperation(opId: StorageOpId, errorMsg: String) extends EnvOperation
+
+	/** Completes the oldest suspended storage save or lifecycle operation for `node`. */
+	final case class CompleteNextStorageOperation(node: NodeId) extends EnvOperation
+
+	/** Completes all suspended storage save and lifecycle operations for `node`. */
+	final case class CompleteAllStorageOperations(node: NodeId) extends EnvOperation
+
+	/** Completes a suspended state machine operation identified by `opId`. */
+	final case class CompleteStateMachineOperation(opId: StateMachineOpId) extends EnvOperation
+
+	/** Completes the oldest suspended state machine operation for `node`. */
+	final case class CompleteNextStateMachineOperation(node: NodeId) extends EnvOperation
+
+	/** Completes all suspended state machine operations for `node`. */
+	final case class CompleteAllStateMachineOperations(node: NodeId) extends EnvOperation
+
+	/** Fails a suspended state machine operation identified by `opId` with a `RuntimeException(errorMsg)`. */
+	final case class FailStateMachineOperation(opId: StateMachineOpId, errorMsg: String) extends EnvOperation
+
 	/** Starts `node` if it is not currently running. */
 	final case class StartNode(node: NodeId) extends EnvOperation
 
-	/** Crashes `node` and discards all unexecuted tasks from its [[StepDoer]] queue. */
+	/** Crashes `node` and discards all unexecuted tasks from its [[StepDoer]] queue along with pending timers, storage operations, and state machine operations. */
 	final case class CrashNode(node: NodeId) extends EnvOperation
 
 	/** Restarts a previously crashed `node` from its durable storage state. */
@@ -101,7 +125,8 @@ object EnvOperation {
 		logRetention: Option[Int],
 		autoSucceedUntilTerm: Option[Term],
 		autoSucceedUntilRecordIndex: Option[RecordIndex],
-		targetNode: Option[NodeId]
+		targetNode: Option[NodeId],
+		dismantleOnQuiesced: Option[Boolean] = None
 	) extends EnvOperation
 
 	/** Toggles synchronous storage auto-succeed mode on `targetNode` (or across all nodes if [[None]]). */
@@ -269,13 +294,21 @@ class EnvironmentJournal(env: ConsensusEnvironment) {
 		case EnvOperation.CompleteNextStorageSave(node) => env.storage.completeNextStorageSave(node)
 		case EnvOperation.CompleteAllStorageSaves(node) => env.storage.completeAllStorageSaves(node)
 		case EnvOperation.FailStorageSave(opId, msg) => env.storage.failStorageSave(opId, new RuntimeException(msg))
+		case EnvOperation.CompleteStorageLifecycleOperation(opId) => env.storage.completeLifecycleOperation(opId)
+		case EnvOperation.FailStorageLifecycleOperation(opId, msg) => env.storage.failLifecycleOperation(opId, new RuntimeException(msg))
+		case EnvOperation.CompleteNextStorageOperation(node) => env.storage.completeNextOperation(node)
+		case EnvOperation.CompleteAllStorageOperations(node) => env.storage.completeAllOperations(node)
+		case EnvOperation.CompleteStateMachineOperation(opId) => env.stateMachine.completeOperation(opId)
+		case EnvOperation.CompleteNextStateMachineOperation(node) => env.stateMachine.completeNextOperation(node)
+		case EnvOperation.CompleteAllStateMachineOperations(node) => env.stateMachine.completeAllOperations(node)
+		case EnvOperation.FailStateMachineOperation(opId, msg) => env.stateMachine.failOperation(opId, new RuntimeException(msg))
 		case EnvOperation.StartNode(node) => env.startNode(node)
 		case EnvOperation.CrashNode(node) => env.crashNode(node)
 		case EnvOperation.RestartNode(node) => env.restartNode(node)
 		case EnvOperation.StartAllNodes => env.startAllNodes()
 		case EnvOperation.SubmitClientCommand(target, client, serial, flag) => env.submitClientCommand(target, client, serial, flag)
 		case EnvOperation.SubmitElectorateChange(target, desired, reqId) => env.submitElectorateChange(target, desired, reqId)
-		case EnvOperation.UpdateDynamicSettings(retries, retention, term, idx, target) => env.updateDynamicSettings(retries, retention, term, idx, target)
+		case EnvOperation.UpdateDynamicSettings(retries, retention, term, idx, target, dismantle) => env.updateDynamicSettings(retries, retention, term, idx, target, dismantle)
 		case EnvOperation.ToggleStorageAutoSucceed(target) => env.storage.toggleStorageAutoSucceed(target)
 		case EnvOperation.UpdateProbableParticipants(target, peers) => env.updateProbableParticipants(target, peers)
 	}

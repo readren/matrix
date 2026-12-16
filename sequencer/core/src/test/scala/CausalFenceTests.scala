@@ -1,6 +1,6 @@
 package readren.sequencer
 
-import CausalFence.{ROLLBACK_APPLIED, ROLLBACK_IGNORED, RollbackApplication}
+import CausalFence.{ARRIVED_AFTER, ROLLBACK_APPLIED, ROLLBACK_IGNORED, RollbackApplication}
 import GeneratorsForDoerTests.*
 
 import org.scalacheck.effect.PropF
@@ -417,5 +417,291 @@ trait CausalFenceTests[D <: Doer : ClassTag] { self: DoerProviderTestBase[D] =>
 			}
 			gate
 		}
+	}
+
+	test("CausalFence: causalAnchor CompletionObserver sees anchored committedState before queued downstream advance commits") {
+		val generators = getGenerators
+		import generators.*
+
+		final class StateBox(val label: String)
+		val promise = Promise[Unit]()
+		given Promise[Unit] = promise
+
+		val s0 = new StateBox("s0")
+		val s1 = new StateBox("s1")
+		val s2 = new StateBox("s2")
+
+		run {
+			val fence = CausalFence[StateBox, doer.type](doer)(s0)
+			val asyncStep = Captor[StateBox]()
+			fence.advance(_ => asyncStep)
+
+			var observerCalled = false
+			var directSubscriberCalled = false
+			val anchorCapture = fence.causalAnchor(new CompletionObserver[StateBox] {
+				override def onSuccess(anchoredState: StateBox, originId: OriginId): Unit = {
+					observerCalled = true
+					if originId != ARRIVED_AFTER then break(s"Expected ARRIVED_AFTER, got $originId")
+					else if directSubscriberCalled then break("CompletionObserver ran after direct causalAnchor subscriber")
+					else if anchoredState ne s1 then break(s"Expected anchored state s1, got ${anchoredState.label}")
+					else if !fence.committedState.is(s1) then break(s"Expected fence.committedState to be s1 inside CompletionObserver, got ${fence.committedState}")
+				}
+
+				override def onError(e: Throwable, originId: OriginId): Unit = break(s"Unexpected error in causalAnchor observer: $e")
+			})
+
+			anchorCapture.subscribeSyncCallbacks(
+				anchoredState => {
+					directSubscriberCalled = true
+					if !observerCalled then break("Direct causalAnchor subscriber ran before CompletionObserver")
+					else if (anchoredState ne s1) || !fence.committedState.is(s1) then break(s"Expected anchored state s1 in direct subscriber, got ${anchoredState.label} / ${fence.committedState}")
+				},
+				err => break(s"Unexpected error in direct causalAnchor subscriber: $err")
+			)
+
+			// Enqueue a synchronous advance producing a distinct StateBox instance directly behind the causalAnchor.
+			fence.advance(_ => Task_ready(s2)).subscribeSyncCallbacks(
+				finalState => {
+					if !observerCalled || !directSubscriberCalled then break("Expected CompletionObserver and direct subscriber to run before downstream advance completed")
+					else if (finalState ne s2) || !fence.committedState.is(s2) then break("Downstream advance did not commit s2")
+					else promise.trySuccess(())
+				},
+				err => break(s"Unexpected failure in downstream advance: $err")
+			)
+
+			// Complete the first async step on a subsequent turn so subscribers execute against the queued chain.
+			doer.executeSequentially(() => asyncStep.captureSync(s1))
+		}
+		gate
+	}
+
+	test("CausalFence: applied rollback updates committedState and isEmpty, and late speculative completion does not regress committedState") {
+		val generators = getGenerators
+		import generators.*
+
+		final class StateBox(val label: String)
+		val promise = Promise[Unit]()
+		given Promise[Unit] = promise
+
+		val s0 = new StateBox("s0")
+		val s1 = new StateBox("s1")
+		val s2 = new StateBox("s2")
+
+		run {
+			val fence = CausalFence[StateBox, doer.type](doer)(s0)
+			val speculativeStep = Captor[StateBox]()
+			var rollbackAccessor: fence.RollbackAccessor[StateBox] = null
+			val speculativeCapture = fence.advanceSpeculatively { (_, rba) =>
+				rollbackAccessor = rba
+				speculativeStep
+			}
+
+			if rollbackAccessor.stepCapture ne speculativeCapture then break("Expected rollbackAccessor.stepCapture to match advanceSpeculatively Capture")
+			else if rollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be false while speculative step is pending")
+			else {
+				var rollbackObserved = false
+				rollbackAccessor.rollback(
+					isWithinDoSerEx = true,
+					new CompletionObserver[StateBox] {
+						override def onSuccess(state: StateBox, originId: OriginId): Unit = {
+							rollbackObserved = true
+							if originId != ROLLBACK_APPLIED then break(s"Expected ROLLBACK_APPLIED, got $originId")
+							else if state ne s0 then break(s"Expected restored state s0, got ${state.label}")
+							else if !fence.committedState.is(s0) then break(s"Expected fence.committedState to be s0 inside applied rollback observer, got ${fence.committedState}")
+							else if !fence.isEmpty then break("Expected fence.isEmpty to be true once rollback settled the tail step")
+							else if !rollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be true inside applied rollback observer when no successor is queued")
+						}
+
+						override def onError(e: Throwable, originId: OriginId): Unit = break(s"Unexpected error in applied rollback observer: $e")
+					}
+				)
+
+				if !rollbackObserved then break("Expected rollback observer to execute synchronously")
+				else if !fence.isEmpty || !fence.committedState.is(s0) then break("Expected fence to be empty at s0 immediately after applied rollback while speculativeStep is still pending")
+				else {
+					fence.advance(_ => Task_ready(s2)).subscribeSyncCallbacks(
+						_ => {
+							if !fence.isEmpty || !fence.committedState.is(s2) then break("Downstream advance did not settle at s2")
+							else if rollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be false after downstream advance committed")
+							else {
+								// Late settlement of the abandoned speculative Mono must not regress committedState or isEmpty.
+								speculativeStep.captureSync(s1)
+								if !fence.isEmpty || !fence.committedState.is(s2) then break("Late speculative captureSync regressed fence state after rollback and downstream advance")
+								else {
+									val fence2 = CausalFence[StateBox, doer.type](doer)(s0)
+									val speculativeFailStep = Captor[StateBox]()
+									var rba2: fence2.RollbackAccessor[StateBox] = null
+									fence2.advanceSpeculatively { (_, r) =>
+										rba2 = r
+										speculativeFailStep
+									}
+									rba2.rollback(isWithinDoSerEx = true)
+									fence2.advance(_ => Task_ready(s2)).subscribeSyncCallbacks(
+										_ => {
+											speculativeFailStep.trapSync(new RuntimeException("late speculative failure"))
+											if !fence2.isEmpty || !fence2.committedState.is(s2) then break("Late speculative trapSync regressed fence2 state")
+											else promise.trySuccess(())
+										},
+										err => break(s"Unexpected failure in fence2 downstream advance: $err")
+									)
+								}
+							}
+						},
+						err => break(s"Unexpected failure in downstream advance: $err")
+					)
+				}
+			}
+		}
+		gate
+	}
+
+	test("CausalFence: ignored rollback after downstream advance does not regress committedState or isEmpty") {
+		val generators = getGenerators
+		import generators.*
+
+		final class StateBox(val label: String)
+		val promise = Promise[Unit]()
+		given Promise[Unit] = promise
+
+		val s0 = new StateBox("s0")
+		val s1 = new StateBox("s1")
+		val s2 = new StateBox("s2")
+
+		run {
+			val fence = CausalFence[StateBox, doer.type](doer)(s0)
+			val speculativeStep = Captor[StateBox]()
+			var rollbackAccessor: fence.RollbackAccessor[StateBox] = null
+			fence.advanceSpeculatively { (_, rba) =>
+				rollbackAccessor = rba
+				speculativeStep
+			}
+
+			speculativeStep.captureSync(s1)
+			fence.advance(_ => Task_ready(s2)).subscribeSyncCallbacks(
+				_ => {
+					var ignoredObserved = false
+					rollbackAccessor.rollback(
+						isWithinDoSerEx = true,
+						new CompletionObserver[StateBox] {
+							override def onSuccess(state: StateBox, originId: OriginId): Unit = {
+								ignoredObserved = true
+								if originId != ROLLBACK_IGNORED then break(s"Expected ROLLBACK_IGNORED, got $originId")
+								else if state ne s1 then break(s"Expected settled step state s1, got ${state.label}")
+							}
+
+							override def onError(e: Throwable, originId: OriginId): Unit = break(s"Unexpected error in ignored rollback observer: $e")
+						}
+					)
+					if !ignoredObserved then break("Expected ignored rollback observer to execute")
+					else if rollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be false after downstream advance")
+					else if !fence.isEmpty || !fence.committedState.is(s2) then break("Ignored rollback regressed fence state after downstream advance")
+					else promise.trySuccess(())
+				},
+				err => break(s"Unexpected failure in downstream advance: $err")
+			)
+		}
+		gate
+	}
+
+	test("CausalFence: applied rollback CompletionObserver runs after direct subscribers and downstream advances, and isSettledAtFenceTail reports false when a successor is queued") {
+		val generators = getGenerators
+		import generators.*
+
+		final class StateBox(val label: String)
+		val promise = Promise[Unit]()
+		given Promise[Unit] = promise
+
+		val s0 = new StateBox("s0")
+		val s2 = new StateBox("s2")
+
+		run {
+			// Part 1: Synchronous downstream advance queued behind the rolled-back speculative step.
+			val syncFence = CausalFence[StateBox, doer.type](doer)(s0)
+			val syncSpeculativeStep = Captor[StateBox]()
+			var syncRollbackAccessor: syncFence.RollbackAccessor[StateBox] = null
+			val syncStepCapture = syncFence.advanceSpeculatively { (_, rba) =>
+				syncRollbackAccessor = rba
+				syncSpeculativeStep
+			}
+
+			val syncOrder = scala.collection.mutable.ArrayBuffer.empty[String]
+			syncStepCapture.subscribeSyncCallbacks(
+				restored => {
+					syncOrder += "directSubscriber"
+					if restored ne s0 then break(s"Expected direct subscriber to see s0, got ${restored.label}")
+				},
+				err => break(s"Unexpected error in direct subscriber: $err")
+			)
+			syncFence.advance { prev =>
+				syncOrder += "downstreamUpdater"
+				if prev ne s0 then break(s"Expected downstream updater to see s0, got ${prev.label}")
+				Task_ready(s2)
+			}.subscribeSyncCallbacks(
+				committed => {
+					syncOrder += "downstreamSubscriber"
+					if committed ne s2 then break(s"Expected downstream subscriber to see s2, got ${committed.label}")
+				},
+				err => break(s"Unexpected error in downstream advance: $err")
+			)
+
+			syncRollbackAccessor.rollback(
+				isWithinDoSerEx = true,
+				new CompletionObserver[StateBox] {
+					override def onSuccess(state: StateBox, originId: OriginId): Unit = {
+						syncOrder += "rollbackObserver"
+						if originId != ROLLBACK_APPLIED then break(s"Expected ROLLBACK_APPLIED, got $originId")
+						else if state ne s0 then break(s"Expected rollback observer state s0, got ${state.label}")
+						else if syncRollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be false after synchronous downstream advance")
+						else if !syncFence.committedState.is(s2) then break(s"Expected syncFence.committedState to be s2, got ${syncFence.committedState}")
+					}
+
+					override def onError(e: Throwable, originId: OriginId): Unit = break(s"Unexpected error in rollback observer: $e")
+				}
+			)
+
+			val expectedOrder = Seq("directSubscriber", "downstreamUpdater", "downstreamSubscriber", "rollbackObserver")
+			if syncOrder.toSeq != expectedOrder then break(s"Unexpected Option B dispatch order: expected $expectedOrder, got ${syncOrder.toSeq}")
+			else {
+				// Part 2: Asynchronous downstream advance queued behind the rolled-back step starts before rollbackObserver runs,
+				// leaving committed == stepCapture while isEmpty == false; isSettledAtFenceTail must still return false.
+				val asyncFence = CausalFence[StateBox, doer.type](doer)(s0)
+				val asyncSpeculativeStep = Captor[StateBox]()
+				val downstreamAsyncStep = Captor[StateBox]()
+				var asyncRollbackAccessor: asyncFence.RollbackAccessor[StateBox] = null
+				asyncFence.advanceSpeculatively { (_, rba) =>
+					asyncRollbackAccessor = rba
+					asyncSpeculativeStep
+				}
+
+				var downstreamAsyncStarted = false
+				asyncFence.advance { prev =>
+					downstreamAsyncStarted = true
+					if prev ne s0 then break(s"Expected async downstream updater to see s0, got ${prev.label}")
+					downstreamAsyncStep
+				}
+
+				var asyncRollbackObserved = false
+				asyncRollbackAccessor.rollback(
+					isWithinDoSerEx = true,
+					new CompletionObserver[StateBox] {
+						override def onSuccess(state: StateBox, originId: OriginId): Unit = {
+							asyncRollbackObserved = true
+							if originId != ROLLBACK_APPLIED then break(s"Expected ROLLBACK_APPLIED, got $originId")
+							else if state ne s0 then break(s"Expected restored state s0, got ${state.label}")
+							else if !downstreamAsyncStarted then break("Expected async downstream updater to have started before rollbackObserver ran")
+							else if asyncFence.committed ne asyncRollbackAccessor.stepCapture then break("Expected asyncFence.committed to still equal stepCapture while downstream async step is pending")
+							else if asyncFence.isEmpty then break("Expected asyncFence.isEmpty to be false while downstream async step is pending")
+							else if asyncRollbackAccessor.isSettledAtFenceTail then break("Expected isSettledAtFenceTail to be false when an async downstream step has already started")
+						}
+
+						override def onError(e: Throwable, originId: OriginId): Unit = break(s"Unexpected error in async rollback observer: $e")
+					}
+				)
+
+				if !asyncRollbackObserved then break("Expected async rollback observer to execute synchronously")
+				else promise.trySuccess(())
+			}
+		}
+		gate
 	}
 }

@@ -43,8 +43,11 @@ extension (ref: ClientRef) {
 /** Unique identifier for packets in [[SimulatedNetwork]]. */
 type PacketId = Int
 
-/** Unique identifier for pending persistence operations in [[SimulatedStorageSubsystem]]. */
+/** Unique identifier for pending persistence and storage lifecycle operations in [[SimulatedStorageSubsystem]]. */
 type StorageOpId = Int
+
+/** Unique identifier for pending state machine operations in [[SimulatedStateMachineSubsystem]]. */
+type StateMachineOpId = Int
 
 /** Unique identifier for pending wake-up tokens in [[VirtualClock]]. */
 type WakeUpTokenId = Int
@@ -278,3 +281,28 @@ final case class ElectorateChangeHandle(
 	submissionTime: VirtualTime,
 	attemptId: Int = 0
 )
+
+/** Policy governing whether local storage and state machine operations complete synchronously or defer onto [[SimulatedStorageSubsystem]] and [[SimulatedStateMachineSubsystem]].\
+ * Keep implementations deterministic and pure across [[ConsensusEnvironment.reset]] whenever [[EnvironmentJournal.undo]] or [[EnvironmentJournal.restoreTag]] is used; forward-only simulation drivers may close over their own PRNG. */
+trait LocalIoPolicy {
+	/** Returns `true` when the next storage operation (`load`, `save`, or `release`) on `nodeId` should suspend asynchronously instead of completing inline. */
+	def shouldDeferStorage(nodeId: NodeId): Boolean
+
+	/** Returns `true` when the next [[readren.consensus.ConsensusParticipantSdm.StateMachine]] operation on `nodeId` should suspend asynchronously instead of completing inline. */
+	def shouldDeferStateMachine(nodeId: NodeId): Boolean
+}
+
+/** Standard [[LocalIoPolicy]] presets for purely synchronous and purely asynchronous local I/O simulation. */
+object LocalIoPolicy {
+	/** Policy that completes all storage lifecycle operations and default state machine operations synchronously. */
+	object AlwaysSync extends LocalIoPolicy {
+		override def shouldDeferStorage(nodeId: NodeId): Boolean = false
+		override def shouldDeferStateMachine(nodeId: NodeId): Boolean = false
+	}
+
+	/** Policy that defers all storage saves, storage loads, workspace releases, and default state machine operations into the local I/O queues. */
+	object AlwaysAsync extends LocalIoPolicy {
+		override def shouldDeferStorage(nodeId: NodeId): Boolean = true
+		override def shouldDeferStateMachine(nodeId: NodeId): Boolean = true
+	}
+}

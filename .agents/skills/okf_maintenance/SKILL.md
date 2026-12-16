@@ -89,8 +89,8 @@ Before concluding any analysis, research, or implementation task:
 
 - **Knowledge Extraction from Every Session**: Debugging, log analysis, single-issue analysis, and Q&A sessions frequently reveal unwritten invariants, edge cases, and state machine rules. Always synthesize and extract that knowledge into
   substantive `doc/architecture/` documents (e.g. concept files, ADRs, or reference specifications).
-- **Invariant Focus**: Write only about the current stable architecture, constraints, API protocols, and guidelines. Express documentation in terms of high-level concepts and system dynamics—never include code implementation details, or
-  internal variable names.
+- **Invariant Focus**: Write only about the current stable architecture, constraints, API protocols, and guidelines. Express documentation in terms of high-level concepts and system dynamics—never include code implementation details, or internal variable names.
+- **No Data Personification**: Never write passive data (messages, RPC payloads, snapshots, records, or bare flags) as grammatical subjects performing actions; explicitly name the actual component, handler, method, or control-flow construct (such as a guard or check) that performs the action.
 - **No Bug Diaries**: Never document individual bugs, transient code fixes, specific log filenames (e.g. `scratch_2.log`), line-number stack traces, or session action logs (e.g., "Analyzed error in scratch_2.log", "Formulated suggestions
   during session"). Always phrase updates as timeless documentation of system architecture and component behaviors.
 - **Log Scope**: `doc/architecture/log.md` must describe what system documentation was created or updated (e.g., "Documented retirement snapshot fallback invariants in `doc/architecture/lazy-multi-raft-consensus.md`"), never the history of

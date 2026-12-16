@@ -3,8 +3,38 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-12T19:40:31Z"
+timestamp: "2026-12-15T16:15:00Z"
 ---
+
+## [2026-12-15T16:15:00Z]
+
+- Updated [sequencer-core.md](sequencer-core.md) (`Subscription & Muxing`) to specify the subscriber-first `Captor` completion notification contract (`MonoObserver` FIFO broadcast and registry clear always precede `CompletionObserver` notification across all completion origins).
+- Updated [adr-causal-fence-state-synchronization.md](adr-causal-fence-state-synchronization.md) Section 1 to document `causalAnchor`'s first-subscriber FIFO anchoring guarantee, uniform post-dispatch `CompletionObserver` semantics for speculative rollback (`ROLLBACK_APPLIED` and `ROLLBACK_IGNORED`), and `RollbackAccessor.isSettledAtFenceTail`.
+
+## [2026-12-15T00:36:00Z]
+
+- Updated [sequencer-core.md](sequencer-core.md) (`Subscription & Muxing`) to document the `Captor` two-phase winning completion notification order (`CompletionObserver` notified prior to FIFO `MonoObserver` dispatch on winning completions, and post-subscriber on losing completions).
+- Updated [adr-causal-fence-state-synchronization.md](adr-causal-fence-state-synchronization.md) Section 1 to document `CompletionObserver` causal-window boundaries for `causalAnchor` and speculative rollback (`ROLLBACK_APPLIED` vs. `ROLLBACK_IGNORED`), and monotonic committed-link advancement when speculative rollbacks settle.
+
+## [2026-12-15T01:00:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 6.III (`Out-of-Band Leader Commit Absorption Invariant`) and Section 10 (`Active Electorate Replication Resilience over Quiescence`) to specify deferred commit absorption for misaligned non-stale probes on `Joining` participants and pessimistic-baseline rewinding when an active peer reports a concrete rewind index while transitioning to `Quiesced`.
+
+## [2026-12-14T23:30:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 8.II and 8.III and [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md) Section 5 to formalize borrow-aware `Workspace.resetLog` command retirement, Persistence-First Snapshot Acceptance & Applier Decoupling, Commit Floor for Snapshot Replacement, Causal Fence Boundary for Log-Replacement-Aware Command Application, Compaction vs. Snapshot Replacement & StateMachine Serialization, the `Starting` Recovery Barrier, and Borrow-Aware Snapshot Lifecycle & Post-Persistence Retirement.
+
+## [2026-12-14T17:20:00Z]
+
+- Updated [consensus-test-framework.md](consensus-test-framework.md) Section 3 to specify the randomness-agnostic `LocalIoPolicy` (`AlwaysSync`, `AlwaysAsync`, and driver-supplied per-operation deferral policies) in `SimulatedDomain`, `EnvironmentNode`, and `ConsensusEnvironment`.
+
+## [2026-12-14T14:40:00Z]
+
+- Updated [consensus-test-framework.md](consensus-test-framework.md) Sections 2, 3, 4, 6, and 7 to align Tier 1 capabilities, `SimulatedDomain` (`StateMachineOpId`), `EnvironmentNode` async delegation, three-domain arbitration rationale and execution semantics (Compute, Local I/O, Network), Local I/O fast-forwarding guards, and reset completeness invariants with asynchronous storage lifecycle and state machine queues.
+
+## [2026-12-14T12:00:00Z]
+
+- Updated [consensus-test-framework.md](consensus-test-framework.md) Sections 3 and 4 to specify `SimulatedStateMachineSubsystem`, asynchronous storage lifecycle (`Load`/`Release`) queueing in `SimulatedStorageSubsystem`, and the Local I/O Domain in discrete-step domain arbitration and execution.
 
 ## [2026-12-12T19:40:31Z]
 

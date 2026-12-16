@@ -35,15 +35,19 @@ class EnvironmentNode(
 		val rawBytes: Array[Byte],
 		onClose: TrackedSnapshotByteSource => Unit
 	) extends ByteSource {
-		var closeCount: Int = 0
+		private var _closeCount: Int = 0
+
+		/** Number of times [[close]] has been invoked on this snapshot source. */
+		def closeCount: Int = _closeCount
+
 		private val delegate = new BufferByteSource(java.nio.ByteBuffer.wrap(rawBytes))
 		override val size: Long = delegate.size
 		override def openAsyncReader(): ByteSource.AsyncReader = delegate.openAsyncReader()
 		override def openChannel(): java.nio.channels.ReadableByteChannel = delegate.openChannel()
 		override def transferTo(target: java.nio.channels.WritableByteChannel): Long = delegate.transferTo(target)
 		override def close(): Unit = {
-			closeCount += 1
-			if closeCount == 1 then onClose(this)
+			_closeCount += 1
+			if _closeCount == 1 then onClose(this)
 			delegate.close()
 		}
 	}
@@ -130,22 +134,37 @@ class EnvironmentNode(
 	val stepDoer: StepDoer = new StepDoer(s"doer-$myId")
 	override val sequencer: Doer = stepDoer
 
+	// Mutated inside package env by ConsensusEnvironment.updateDynamicSettings; read during onQuiesced to choose dismantle vs. retained QUIESCED mode.
+	private[env] var _dismantleOnQuiesced: Boolean = true
+
 	/** True when this node should dismantle its [[ConsensusParticipant]] instance upon entering [[QUIESCED]]. */
-	var dismantleOnQuiesced: Boolean = true
+	def dismantleOnQuiesced: Boolean = _dismantleOnQuiesced
+
+	// Shared lifecycle flag mutated by crash(), startIfNotRunning(), restart(), and release().
+	private var _isDown: Boolean = true
 
 	/** True when this node is currently crashed, unstarted, or dismantled after quiescence. */
-	var isDown: Boolean = true
+	def isDown: Boolean = _isDown
+
 	private var _participant: ConsensusParticipant = null
 	private var crashGeneration: Int = 0
 
 	/** Simulates an abrupt node crash by advancing [[crashGeneration]], dismantling volatile runtime state, discarding queued tasks, and clearing in-memory resource tracking. */
 	private[env] def crash(): Unit = {
 		crashGeneration += 1
-		isDown = true
+		_isDown = true
 		_participant = null
 		clusterBridge.removeBound()
 		stepDoer.forgetPendingTasks()
 		clearInMemoryResourceTrackingOnCrash()
+		env.oracle.clearPendingLogTruncations(myId)
+		storage.resetPendingAsyncSaveSettlements()
+	}
+
+	/** Marks this node available and starts its [[ConsensusParticipant]] from durable storage. */
+	private[env] def restart(): Unit = {
+		_isDown = false
+		startIfNotRunning()
 	}
 
 	/** The active [[ConsensusParticipant]] instance running on this node, or `null` if uninitialized or released. */
@@ -153,15 +172,97 @@ class EnvironmentNode(
 
 	/** Returns the causally consistent [[RoleDiagnostic]] snapshot of the active participant role, or [[None]] if the node is down. */
 	def inspectRole: Option[RoleDiagnostic] = {
-		if isDown || _participant == null then None
+		if _isDown || _participant == null then None
 		else Some(_participant.inspectRole)
 	}
 
+	// Mutated inside package env by ConsensusEnvironment.updateDynamicSettings and SimulatedStorageSubsystem.toggleStorageAutoSucceed.
+	private[env] var _autoSucceedUntilTerm: Term = Int.MaxValue.asInstanceOf[Term]
+
 	/** Term threshold below which [[TestStorage.save]] completes synchronously; saves at or above this term are queued in [[SimulatedStorageSubsystem]]. */
-	var autoSucceedUntilTerm: Term = Int.MaxValue.asInstanceOf[Term]
+	def autoSucceedUntilTerm: Term = _autoSucceedUntilTerm
+
+	// Mutated inside package env by ConsensusEnvironment.updateDynamicSettings and SimulatedStorageSubsystem.toggleStorageAutoSucceed.
+	private[env] var _autoSucceedUntilRecordIndex: RecordIndex = Long.MaxValue
 
 	/** Record index threshold up to which [[TestStorage.save]] completes synchronously; saves exceeding this index are queued in [[SimulatedStorageSubsystem]]. */
-	var autoSucceedUntilRecordIndex: RecordIndex = Long.MaxValue
+	def autoSucceedUntilRecordIndex: RecordIndex = _autoSucceedUntilRecordIndex
+
+	/** Enqueues a deferred [[TestStateMachine]] operation into [[SimulatedStateMachineSubsystem]] and completes or fails its [[StepDoer.Captor]] only while the current [[crashGeneration]] matches.\
+	 * @param kind the [[StateMachineOperationKind]] classifying the suspended operation.
+	 * @param body synchronous state-machine execution thunk run inside [[stepDoer]] when completed. */
+	private def queueAsyncStateMachineOp[A](kind: StateMachineOperationKind)(body: () => A): sequencer.Capture[A] = {
+		val opId = env.stateMachine.nextOperationId()
+		// Capture shared crashGeneration (also incremented by crash()) so stale completions/failures cannot affect a restarted participant.
+		val gen = crashGeneration
+		val captor = sequencer.Captor[A]()
+		val pending = PendingStateMachineOperation(
+			opId = opId,
+			nodeId = myId,
+			kind = kind,
+			completeOp = () => {
+				// completeOp runs outside stepDoer; avoid scheduling dead work if a crash already occurred.
+				if crashGeneration == gen then {
+					stepDoer.executeSequentially(() => {
+						// Re-check crashGeneration inside stepDoer because crash() may interleave between enqueue and execution.
+						if crashGeneration == gen then {
+							try captor.captureSync(body())
+							catch { case err: Throwable => captor.trapSync(err) }
+						}
+					})
+				}
+			},
+			failOp = err => {
+				// failOp runs outside stepDoer; skip scheduling if a crash already invalidated this generation.
+				if crashGeneration == gen then {
+					stepDoer.executeSequentially(() => {
+						// Re-check crashGeneration on stepDoer before failing the captor.
+						if crashGeneration == gen then captor.trapSync(err)
+					})
+				}
+			}
+		)
+		env.stateMachine.registerPendingOperation(pending)
+		captor
+	}
+
+	/** Enqueues a deferred [[TestStorage.load]] or [[TestWorkspace.release]] lifecycle operation into [[SimulatedStorageSubsystem]] with generation-guarded completion.\
+	 * @param kind the [[StorageLifecycleOperationKind]] (`Load` or `Release`) classifying the suspended operation.
+	 * @param body synchronous storage lifecycle thunk run inside [[stepDoer]] when completed. */
+	private def queueAsyncStorageLifecycleOp[A](kind: StorageLifecycleOperationKind)(body: () => A): sequencer.Capture[A] = {
+		val opId = env.storage.nextStorageOpId()
+		// Capture shared crashGeneration (also incremented by crash()) so stale completions/failures cannot affect a restarted participant.
+		val gen = crashGeneration
+		val captor = sequencer.Captor[A]()
+		val pending = PendingStorageLifecycleOperation(
+			opId = opId,
+			nodeId = myId,
+			kind = kind,
+			completeOp = () => {
+				// completeOp runs outside stepDoer; skip scheduling if a crash already invalidated this generation.
+				if crashGeneration == gen then {
+					stepDoer.executeSequentially(() => {
+						// Re-check crashGeneration inside stepDoer because crash() may interleave between enqueue and execution.
+						if crashGeneration == gen then {
+							try captor.captureSync(body())
+							catch { case err: Throwable => captor.trapSync(err) }
+						}
+					})
+				}
+			},
+			failOp = err => {
+				// failOp runs outside stepDoer; skip scheduling if a crash already occurred.
+				if crashGeneration == gen then {
+					stepDoer.executeSequentially(() => {
+						// Re-check crashGeneration on stepDoer before failing the captor.
+						if crashGeneration == gen then captor.trapSync(err)
+					})
+				}
+			}
+		)
+		env.storage.registerPendingLifecycleOperation(pending)
+		captor
+	}
 
 	/** Simulated state machine instance for this node. */
 	val machine: TestStateMachine = new TestStateMachine()
@@ -186,7 +287,7 @@ class EnvironmentNode(
 					maybeSeeds,
 					List(notificationListener)
 				)
-				isDown = false
+				_isDown = false
 			}
 		})
 		if !stepDoer.isInSequence then stepDoer.walk()
@@ -196,7 +297,7 @@ class EnvironmentNode(
 	def release(): Unit = {
 		stepDoer.executeSequentially(() => {
 			_participant = null
-			isDown = true
+			_isDown = true
 			env.controlPlane.onNodeQuiesced(myId)
 		})
 		if !stepDoer.isInSequence then stepDoer.walk()
@@ -204,81 +305,196 @@ class EnvironmentNode(
 
 	/** In-memory [[StateMachine]] implementation tracking applied command watermarks and reporting command applications to [[ConsensusOracle]]. */
 	class TestStateMachine extends StateMachine {
+		// Shared mutable watermarks mutated by applyClientCommand, recoverIndexOfLastAppliedCommand, installSnapshot, and seedAppliedWatermark.
+		private var _highestAppliedCommandSerial: Int = 0
+
 		/** Highest client command serial number applied by this state machine. */
-		var highestAppliedCommandSerial: Int = 0
+		def highestAppliedCommandSerial: Int = _highestAppliedCommandSerial
+
+		private var _highestAppliedCommandIndex: RecordIndex = 0
 
 		/** Highest log [[RecordIndex]] applied by this state machine. */
-		var highestAppliedCommandIndex: RecordIndex = 0
+		def highestAppliedCommandIndex: RecordIndex = _highestAppliedCommandIndex
+
+		/** Seeds applied state-machine watermarks prior to node startup for pre-populated snapshot fixtures.\
+		 * @param index highest applied log [[RecordIndex]].
+		 * @param serial highest applied client command serial number. */
+		def seedAppliedWatermark(index: RecordIndex, serial: Int = 0): Unit = {
+			require(isDown, s"Cannot seed applied watermark while node $myId is running")
+			_highestAppliedCommandIndex = index
+			_highestAppliedCommandSerial = serial
+		}
+
+		private var _applyClientCommandInterceptor: (RecordIndex, ClientCommand, () => StateMachineResponse) => sequencer.Capture[StateMachineResponse] =
+			defaultApplyClientCommandInterceptor
+
+		/** Default implementation of [[applyClientCommand]] honoring [[ConsensusEnvironment.localIoPolicy]]. */
+		private def defaultApplyClientCommandInterceptor(index: RecordIndex, command: ClientCommand, applyDefault: () => StateMachineResponse): sequencer.Capture[StateMachineResponse] = {
+			if !env.localIoPolicy.shouldDeferStateMachine(myId) then sequencer.Keeper(applyDefault())
+			else queueAsyncStateMachineOp(StateMachineOperationKind.ApplyClientCommand(index, command.serial))(applyDefault)
+		}
+
+		/** Registers a custom interceptor hook overriding [[applyClientCommand]] completion behavior for targeted tests (bypassing [[ConsensusEnvironment.localIoPolicy]] while installed). */
+		def setApplyClientCommandInterceptor(hook: (RecordIndex, ClientCommand, () => StateMachineResponse) => sequencer.Capture[StateMachineResponse]): Unit = {
+			_applyClientCommandInterceptor = hook
+		}
+
+		private var _takeSnapshotInterceptor: (() => SnapshotByteSource) => sequencer.Capture[SnapshotByteSource] =
+			defaultTakeSnapshotInterceptor
+
+		/** Default implementation of [[takeSnapshot]] honoring [[ConsensusEnvironment.localIoPolicy]]. */
+		private def defaultTakeSnapshotInterceptor(produceDefault: () => SnapshotByteSource): sequencer.Capture[SnapshotByteSource] = {
+			if !env.localIoPolicy.shouldDeferStateMachine(myId) then sequencer.Keeper(produceDefault())
+			else queueAsyncStateMachineOp(StateMachineOperationKind.TakeSnapshot)(produceDefault)
+		}
+
+		/** Registers a custom interceptor hook overriding [[takeSnapshot]] completion behavior for targeted tests (bypassing [[ConsensusEnvironment.localIoPolicy]] while installed). */
+		def setTakeSnapshotInterceptor(hook: (() => SnapshotByteSource) => sequencer.Capture[SnapshotByteSource]): Unit = {
+			_takeSnapshotInterceptor = hook
+		}
+
+		private var _installSnapshotInterceptor: (SnapshotByteSource, () => Unit) => sequencer.Capture[Unit] =
+			defaultInstallSnapshotInterceptor
+
+		/** Default implementation of [[installSnapshot]] honoring [[ConsensusEnvironment.localIoPolicy]]. */
+		private def defaultInstallSnapshotInterceptor(data: SnapshotByteSource, installDefault: () => Unit): sequencer.Capture[Unit] = {
+			if !env.localIoPolicy.shouldDeferStateMachine(myId) then {
+				installDefault()
+				sequencer.Capture_ready(Doer.successUnit)
+			} else queueAsyncStateMachineOp(StateMachineOperationKind.InstallSnapshot)(installDefault)
+		}
+
+		/** Registers a custom interceptor hook overriding [[installSnapshot]] completion behavior for targeted tests (bypassing [[ConsensusEnvironment.localIoPolicy]] while installed). */
+		def setInstallSnapshotInterceptor(hook: (SnapshotByteSource, () => Unit) => sequencer.Capture[Unit]): Unit = {
+			_installSnapshotInterceptor = hook
+		}
+
+		/** Restores all state-machine interceptor hooks to their default handlers honoring [[ConsensusEnvironment.localIoPolicy]]. */
+		def clearInterceptors(): Unit = {
+			_applyClientCommandInterceptor = defaultApplyClientCommandInterceptor
+			_takeSnapshotInterceptor = defaultTakeSnapshotInterceptor
+			_installSnapshotInterceptor = defaultInstallSnapshotInterceptor
+		}
 
 		override def applyClientCommand(index: RecordIndex, command: ClientCommand): sequencer.Capture[StateMachineResponse] = {
 			sequencer.checkWithin()
+			// discardedCommands is also mutated by discardClientCommand (truncation, resetLog, release); check both at invocation and upon async completion to detect use-after-discard.
 			assert(!discardedCommands.containsKey(command), s"Node $myId applied an already-discarded command $command at index $index")
-			if index > highestAppliedCommandIndex then highestAppliedCommandIndex = index
-			if command.serial > highestAppliedCommandSerial then highestAppliedCommandSerial = command.serial
-			env.oracle.onCommandApplied(thisNode, command, index)
-			sequencer.Keeper(command.serial)
+			_applyClientCommandInterceptor(
+				index,
+				command,
+				() => {
+					sequencer.checkWithin()
+					// Re-verify discardedCommands in case Workspace resetLog or release evicted this command while applyClientCommand was pending.
+					assert(!discardedCommands.containsKey(command), s"Node $myId applied an already-discarded command $command at index $index")
+					// Shared watermarks also mutated by recoverIndexOfLastAppliedCommand, installSnapshot, and seedAppliedWatermark.
+					if index > _highestAppliedCommandIndex then _highestAppliedCommandIndex = index
+					if command.serial > _highestAppliedCommandSerial then _highestAppliedCommandSerial = command.serial
+					env.oracle.onCommandApplied(thisNode, command, index)
+					command.serial
+				}
+			)
 		}
 
 		override def recoverIndexOfLastAppliedCommand: sequencer.Capture[RecordIndex] = {
 			sequencer.checkWithin()
-			if env.remembersLastAppliedCommandIndex then sequencer.Keeper(highestAppliedCommandIndex)
-			else {
-				highestAppliedCommandSerial = 0
-				highestAppliedCommandIndex = 0
-				sequencer.Keeper(0)
+			val recoverDefault = () => {
+				sequencer.checkWithin()
+				// Shared watermarks also mutated by applyClientCommand, installSnapshot, and seedAppliedWatermark.
+				if env.remembersLastAppliedCommandIndex then _highestAppliedCommandIndex
+				else {
+					_highestAppliedCommandSerial = 0
+					_highestAppliedCommandIndex = 0
+					0L
+				}
 			}
+			if !env.localIoPolicy.shouldDeferStateMachine(myId) then sequencer.Keeper(recoverDefault())
+			else queueAsyncStateMachineOp(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand)(recoverDefault)
 		}
 
 		override def takeSnapshot(): sequencer.Capture[SnapshotByteSource] = {
 			sequencer.checkWithin()
-			val bytes = java.io.ByteArrayOutputStream()
-			val out = java.io.ObjectOutputStream(bytes)
-			out.writeInt(highestAppliedCommandSerial)
-			out.writeLong(highestAppliedCommandIndex)
-			out.flush()
-			val snap = new TrackedSnapshotByteSource(bytes.toByteArray, s => liveSnapshots.remove(s))
-			registerLiveSnapshot(snap)
-			sequencer.Keeper(snap)
+			// Capture shared mutable watermarks synchronously at invocation because concurrent applyClientCommand or installSnapshot completions may mutate them while takeSnapshot is pending.
+			val capturedSerial = _highestAppliedCommandSerial
+			val capturedIndex = _highestAppliedCommandIndex
+			_takeSnapshotInterceptor { () =>
+				sequencer.checkWithin()
+				val bytes = java.io.ByteArrayOutputStream()
+				val out = java.io.ObjectOutputStream(bytes)
+				out.writeInt(capturedSerial)
+				out.writeLong(capturedIndex)
+				out.flush()
+				val snap = new TrackedSnapshotByteSource(bytes.toByteArray, s => liveSnapshots.remove(s))
+				registerLiveSnapshot(snap)
+				snap
+			}
 		}
 
 		override def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit] = {
 			sequencer.checkWithin()
-			data match {
-				case tracked: TrackedSnapshotByteSource =>
-					assert(tracked.closeCount == 0, s"Node $myId installed an already-closed snapshot")
-				case _ => ()
-			}
-			val channel = data.openChannel()
-			val in = java.io.ObjectInputStream(java.nio.channels.Channels.newInputStream(channel))
-			try {
-				highestAppliedCommandSerial = in.readInt()
-				highestAppliedCommandIndex = in.readLong()
-			} finally {
-				in.close()
-			}
-			sequencer.Capture_ready(Doer.successUnit)
+			_installSnapshotInterceptor(
+				data,
+				() => {
+					sequencer.checkWithin()
+					data match {
+						case tracked: TrackedSnapshotByteSource =>
+							// tracked.closeCount is also mutated by Workspace resetLog/truncatePrefix/release; checking on completion catches premature disposal while installSnapshot was pending.
+							assert(tracked.closeCount == 0, s"Node $myId installed an already-closed snapshot")
+						case _ => ()
+					}
+					val channel = data.openChannel()
+					val in = java.io.ObjectInputStream(java.nio.channels.Channels.newInputStream(channel))
+					try {
+						// Shared watermarks also mutated by applyClientCommand, recoverIndexOfLastAppliedCommand, and seedAppliedWatermark.
+						_highestAppliedCommandSerial = in.readInt()
+						_highestAppliedCommandIndex = in.readLong()
+					} finally {
+						in.close()
+					}
+				}
+			)
 		}
 	}
 
 	/** In-memory [[Workspace]] implementation backing [[TestStorage]] and notifying [[ConsensusOracle]] upon suffix truncation. */
 	class TestWorkspace extends Workspace {
-		/** Current consensus term stored in this workspace. */
-		var currentTerm: Term = PRE_INIT
+		// Private mutable workspace state updated via Workspace protocol methods and pre-start TestStorage.seedDurableState.
+		private var _currentTerm: Term = PRE_INIT
 
-		/** Candidate voted for in [[currentTerm]], or [[Maybe.empty]] if none. */
-		var _votedFor: Maybe[ParticipantId] = Maybe.empty
+		/** Current consensus term stored in this workspace. */
+		def currentTerm: Term = _currentTerm
+
+		private var _votedFor: Maybe[ParticipantId] = Maybe.empty
 
 		/** Contiguous in-memory log buffer starting at [[_logBufferOffset]]. */
 		val logBuffer: mutable.ArrayBuffer[Record] = mutable.ArrayBuffer.empty
 
-		/** Log index of the first entry in [[logBuffer]] (base 1). */
-		var _logBufferOffset: RecordIndex = 1
+		private var _logBufferOffset: RecordIndex = 1
+		private var _maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
 
 		/** Most recent compaction or installed snapshot stored in this workspace. */
-		var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
+		def maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = _maybeLatestSnapshot
 
-		/** Invokes [[discardClientCommand]] for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
-		private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+		/** Replaces durable fixture state atomically while keeping [[_logBufferOffset]] aligned with `snapshot` and closing any superseded snapshot. */
+		private[EnvironmentNode] def seedState(
+			term: Term,
+			records: IterableOnce[Record],
+			snapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty,
+			votedFor: Maybe[ParticipantId] = Maybe.empty
+		): Unit = {
+			_currentTerm = term
+			_votedFor = votedFor
+			_maybeLatestSnapshot.foreach { old =>
+				if snapshot.fold(true)(s => old.stateMachineSnapshot ne s.stateMachineSnapshot) then old.stateMachineSnapshot.close()
+			}
+			_maybeLatestSnapshot = snapshot
+			_logBufferOffset = snapshot.fold(1L)(_.lastIncludedRecordIndex + 1)
+			logBuffer.clear()
+			logBuffer.addAll(records)
+		}
+
+		/** Invokes `retire` for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+		private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record], retire: ClientCommand => Unit = discardClientCommand): Unit = {
 			val evictedSeen = new java.util.IdentityHashMap[ClientCommand, java.lang.Boolean]()
 			evicted.iterator.foreach {
 				case commandRecord: CommandRecord[ClientCommand] @unchecked =>
@@ -288,17 +504,17 @@ class EnvironmentNode(
 							case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
 							case _ => false
 						}
-						if !stillRetained then discardClientCommand(commandRecord.command)
+						if !stillRetained then retire(commandRecord.command)
 					}
 				case _ => ()
 			}
 		}
 
-		override def getCurrentTerm: Term = currentTerm
+		override def getCurrentTerm: Term = _currentTerm
 
 		override def setCurrentTerm(term: Term): Unit = {
-			if term != currentTerm then _votedFor = Maybe.empty
-			currentTerm = term
+			if term != _currentTerm then _votedFor = Maybe.empty
+			_currentTerm = term
 		}
 
 		override def getVotedFor: Maybe[ParticipantId] = _votedFor
@@ -308,7 +524,7 @@ class EnvironmentNode(
 		}
 
 		override def setTermAndVote(term: Term, votedFor: Maybe[ParticipantId]): Unit = {
-			currentTerm = term
+			_currentTerm = term
 			_votedFor = votedFor
 		}
 
@@ -316,7 +532,7 @@ class EnvironmentNode(
 
 		override def firstEmptyRecordIndex: RecordIndex = _logBufferOffset + logBuffer.size
 
-		override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = maybeLatestSnapshot
+		override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = _maybeLatestSnapshot
 
 		override def getRecordAt(index: RecordIndex): Record = {
 			logBuffer((index - _logBufferOffset).toInt)
@@ -350,15 +566,13 @@ class EnvironmentNode(
 			}
 		}
 
-		override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+		override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 			val evicted = logBuffer.toArray
 			logBuffer.clear()
 			logBuffer.addAll(tailRecords)
-			discardEvicted(evicted, tailRecords)
-			maybeLatestSnapshot.foreach { old =>
-				if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-			}
-			maybeLatestSnapshot = Maybe(snapshot)
+			discardEvicted(evicted, tailRecords, retireEvictedCommand)
+			// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
+			_maybeLatestSnapshot = Maybe(snapshot)
 			_logBufferOffset = snapshot.lastIncludedRecordIndex + 1
 		}
 
@@ -373,26 +587,33 @@ class EnvironmentNode(
 				_logBufferOffset = newOffset
 				discardEvicted(evicted, logBuffer)
 			}
-			maybeLatestSnapshot.foreach { old =>
-				if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-			}
-			maybeLatestSnapshot = Maybe(snapshot)
+			// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
+			_maybeLatestSnapshot = Maybe(snapshot)
 		}
 
 		override def release(): sequencer.Capture[Unit] = {
-			val remaining = logBuffer.toArray
-			logBuffer.clear()
-			discardEvicted(remaining, Array.empty[Record])
-			maybeLatestSnapshot.foreach(_.stateMachineSnapshot.close())
-			maybeLatestSnapshot = Maybe.empty
-			sequencer.Capture_unit
+			sequencer.checkWithin()
+			// Deferred execution still runs inside stepDoer so discardEvicted satisfies sequencer.checkWithin() while mutating shared logBuffer and _maybeLatestSnapshot.
+			val executeRelease = () => {
+				sequencer.checkWithin()
+				val remaining = logBuffer.toArray
+				// logBuffer and _maybeLatestSnapshot are also mutated by appendRecord, truncateSuffix, truncatePrefix, and resetLog.
+				logBuffer.clear()
+				discardEvicted(remaining, Array.empty[Record])
+				_maybeLatestSnapshot.foreach(_.stateMachineSnapshot.close())
+				_maybeLatestSnapshot = Maybe.empty
+			}
+			if !env.localIoPolicy.shouldDeferStorage(myId) then {
+				executeRelease()
+				sequencer.Capture_unit
+			} else queueAsyncStorageLifecycleOp(StorageLifecycleOperationKind.Release)(executeRelease)
 		}
 
 		/** Creates an isolated deep copy of this workspace to prevent aliasing between working memory and durable storage.
 		 * @param registerInNodeTracker when `true`, registers cloned commands and snapshots as live resources owned by the loading node; when `false`, copies into un-tracked durable storage. */
 		def deepCopy(registerInNodeTracker: Boolean = false): TestWorkspace = {
 			val cp = new TestWorkspace()
-			cp.currentTerm = this.currentTerm
+			cp._currentTerm = this._currentTerm
 			cp._votedFor = this._votedFor
 			cp._logBufferOffset = this._logBufferOffset
 			this.logBuffer.foreach {
@@ -403,7 +624,7 @@ class EnvironmentNode(
 				case other =>
 					cp.logBuffer.addOne(other)
 			}
-			cp.maybeLatestSnapshot = this.maybeLatestSnapshot.map { snap =>
+			cp._maybeLatestSnapshot = this._maybeLatestSnapshot.map { snap =>
 				val rawBytes = readAllBytesFrom(snap.stateMachineSnapshot)
 				val copiedSource: ByteSource =
 					if registerInNodeTracker then {
@@ -423,25 +644,60 @@ class EnvironmentNode(
 		}
 	}
 
-	/** Simulated [[Storage]] implementation supporting both synchronous auto-succeed writes and deferred persistence queueing via [[SimulatedStorageSubsystem]]. */
+	/** Simulated [[Storage]] implementation supporting synchronous auto-succeed mode as well as deferred `load` and `save` operations via [[SimulatedStorageSubsystem]]. */
 	class TestStorage extends Storage {
+		// Shared durable snapshot written only by save() completion and seedDurableState(), and read by load() and oracle assertions.
+		private var _savedMemory: TestWorkspace = new TestWorkspace()
+
+		// Counts deferred save operations whose StepDoer settlement callback has not yet executed on stepDoer.
+		private var _pendingAsyncSaveSettlements: Int = 0
+
+		/** True while any deferred [[save]] has not yet settled its continuation on [[stepDoer]]. */
+		private[env] def hasPendingAsyncSaveSettlement: Boolean = _pendingAsyncSaveSettlements > 0
+
+		/** Resets pending async save settlement tracking when this node crashes abruptly. */
+		private[env] def resetPendingAsyncSaveSettlements(): Unit = {
+			_pendingAsyncSaveSettlements = 0
+		}
+
 		/** Durable snapshot of the most recently completed workspace save. */
-		var savedMemory: TestWorkspace = new TestWorkspace()
+		def savedMemory: TestWorkspace = _savedMemory
+
+		/** Seeds durable storage state before node startup while preserving snapshot-to-log-offset consistency.\
+		 * @param term durable consensus term.
+		 * @param records log records starting at `snapshot.lastIncludedRecordIndex + 1` (or `1` when empty).
+		 * @param snapshot optional durable snapshot.
+		 * @param votedFor optional voted-for candidate in `term`. */
+		def seedDurableState(
+			term: Term,
+			records: IterableOnce[Record],
+			snapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty,
+			votedFor: Maybe[ParticipantId] = Maybe.empty
+		): Unit = {
+			require(isDown, s"Cannot seed durable state while node $myId is running")
+			_savedMemory.seedState(term, records, snapshot, votedFor)
+		}
 
 		override def load: sequencer.Capture[TestWorkspace] = {
 			sequencer.checkWithin()
-			sequencer.Keeper(savedMemory.deepCopy(registerInNodeTracker = true))
+			// Deep-copy _savedMemory when the load completes so reloaded state reflects writes saved before load finishes without aliasing.
+			if !env.localIoPolicy.shouldDeferStorage(myId) then sequencer.Keeper(_savedMemory.deepCopy(registerInNodeTracker = true))
+			else queueAsyncStorageLifecycleOp(StorageLifecycleOperationKind.Load)(() => _savedMemory.deepCopy(registerInNodeTracker = true))
 		}
 
 		override def save(workspace: TestWorkspace): sequencer.Capture[Unit] = {
 			sequencer.checkWithin()
-			val exceedsThreshold = workspace.getCurrentTerm >= autoSucceedUntilTerm || workspace.firstEmptyRecordIndex > autoSucceedUntilRecordIndex
-			if !exceedsThreshold then {
-				savedMemory = workspace.deepCopy(registerInNodeTracker = false)
+			// Threshold-based fault injection and localIoPolicy-driven async storage deferral operate orthogonally; either triggers queued persistence.
+			val exceedsThreshold = workspace.getCurrentTerm >= _autoSucceedUntilTerm || workspace.firstEmptyRecordIndex > _autoSucceedUntilRecordIndex
+			val shouldDefer = exceedsThreshold || env.localIoPolicy.shouldDeferStorage(myId)
+			if !shouldDefer then {
+				_savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 				env.oracle.onStorageSaved(thisNode)
 				sequencer.Capture_ready(Doer.successUnit)
 			} else {
+				_pendingAsyncSaveSettlements += 1
 				val opId = env.storage.nextStorageOpId()
+				// Capture shared crashGeneration (also incremented by crash()) to ignore stale save completions/failures after crash.
 				val gen = crashGeneration
 				val captor = sequencer.Captor[Unit]()
 				val pending = PendingPersistence(
@@ -453,18 +709,30 @@ class EnvironmentNode(
 					records = workspace.getRecordsBetween(workspace.logBufferOffset, workspace.firstEmptyRecordIndex),
 					snapshot = workspace.latestSnapshot,
 					completeOp = () => {
+						// Guard against crashes before writing shared _savedMemory and re-check inside stepDoer before completing captor.
 						if crashGeneration == gen then {
-							savedMemory = workspace.deepCopy(registerInNodeTracker = false)
+							_savedMemory = workspace.deepCopy(registerInNodeTracker = false)
 							env.oracle.onStorageSaved(thisNode)
 							stepDoer.executeSequentially(() => {
-								if crashGeneration == gen then captor.captureSync(())
+								if crashGeneration == gen then {
+									captor.captureSync(())
+									// Decrement settlement counter only after captor subscribers execute role transitions.
+									_pendingAsyncSaveSettlements -= 1
+									// Flush deferred Leader Append-Only checks strictly after all chained CausalFence async saves settle.
+									if !hasPendingAsyncSaveSettlement then env.oracle.flushPendingLogTruncations(thisNode)
+								}
 							})
 						}
 					},
 					failOp = err => {
+						// Guard both outer scheduling and inner stepDoer execution against interleaved crash().
 						if crashGeneration == gen then {
 							stepDoer.executeSequentially(() => {
-								if crashGeneration == gen then captor.trapSync(err)
+								if crashGeneration == gen then {
+									captor.trapSync(err)
+									_pendingAsyncSaveSettlements -= 1
+									if !hasPendingAsyncSaveSettlement then env.oracle.flushPendingLogTruncations(thisNode)
+								}
 							})
 						}
 					}
@@ -479,8 +747,23 @@ class EnvironmentNode(
 	class TestClusterBridge extends ClusterBridge {
 		override val boundParticipantId: ParticipantId = myId
 
+		// Mutated only by setBound() and removeBound() when starting or crashing/dismantling this node.
+		private var _boundParticipantInboundPort: ParticipantInboundPort = uninitialized
+
 		/** Inbound protocol port bound by the active [[ConsensusParticipant]]. */
-		var boundParticipantInboundPort: ParticipantInboundPort = uninitialized
+		def boundParticipantInboundPort: ParticipantInboundPort = _boundParticipantInboundPort
+
+		private var _onInboundSnapshotCloned: TrackedSnapshotByteSource => Unit = _ => ()
+
+		/** Registers an observation callback invoked whenever an inbound `onInstallSnapshot` request clones a [[TrackedSnapshotByteSource]]. */
+		def setOnInboundSnapshotCloned(hook: TrackedSnapshotByteSource => Unit): Unit = {
+			_onInboundSnapshotCloned = hook
+		}
+
+		/** Clears any registered inbound snapshot observation callback. */
+		def clearOnInboundSnapshotCloned(): Unit = {
+			_onInboundSnapshotCloned = _ => ()
+		}
 
 		/** Memorized set of other cluster nodes currently known by the cluster tier to be up and intended for consensus.
 		 *
@@ -498,7 +781,7 @@ class EnvironmentNode(
 		}
 
 		override def setBound(participantInboundPort: ParticipantInboundPort): Unit = {
-			this.boundParticipantInboundPort = new ParticipantInboundPort {
+			this._boundParticipantInboundPort = new ParticipantInboundPort {
 				private def cloneAndTrackBatch(batch: IArray[Record]): IArray[Record] = {
 					batch.map {
 						case cr: CommandRecord[TestClientCommand] @unchecked =>
@@ -527,6 +810,7 @@ class EnvironmentNode(
 				override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term): sequencer.Capture[AppendResult] = {
 					val clonedSource = new TrackedSnapshotByteSource(readAllBytesFrom(snapshot.stateMachineSnapshot), s => liveSnapshots.remove(s))
 					registerLiveSnapshot(clonedSource)
+					_onInboundSnapshotCloned(clonedSource)
 					val clonedSnap = SnapshotData(
 						snapshot.lastIncludedRecordIndex,
 						snapshot.lastIncludedRecordTerm,
@@ -546,7 +830,7 @@ class EnvironmentNode(
 		}
 
 		override def removeBound(): Unit = {
-			this.boundParticipantInboundPort = null
+			this._boundParticipantInboundPort = null
 		}
 
 		override def onActiveElectorateChanged(change: ElectorateChange[ParticipantId], changeIndex: RecordIndex, roleOrdinal: RoleOrdinal): Unit = {

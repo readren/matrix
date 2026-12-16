@@ -3,7 +3,7 @@ type: "Component"
 title: "Sequencer Core Component"
 description: "Core execution model, Task hierarchy, and Capture (Captor) implementation details."
 tags: ["sequencer", "task", "captor", "flux", "testing"]
-timestamp: "2026-12-05T22:20:00Z"
+timestamp: "2026-12-15T16:15:00Z"
 ---
 
 # Sequencer Core Component
@@ -36,6 +36,7 @@ the [Multi-Raft System Architecture](system-architecture.md) and [Lazy Raft Cons
 * **FIFO Subscription Order**: To guarantee that observers are notified in subscription order (FIFO), `addTarget` must not occupy an empty `maybeFirstTarget` if `maybeFollowingTargets` contains elements. Instead, it must append the new
   observer to the end of `maybeFollowingTargets`, allowing deferred compaction to promote the oldest active observer to `maybeFirstTarget` once the iteration exits.
 * **Inheritance Model & Encapsulation**: To avoid extra allocations, `DefaultCapture` directly extends `Muxer[A, MonoObserver]` instead of containing it as a component. Because `Muxer` is invariant on `A`, `DefaultCapture` bypasses standard Scala variance limits using `@uncheckedVariance` on the parent type. Both `Capture` and `DefaultCapture` are `sealed` with all `Capture` contract methods marked `final`, while `Captor` remains `open` solely for zero-allocation intrusive subclassing and encapsulates its latch state as `private` behind `final` completion methods. To prevent external `Captor` subclasses from bypassing single-assignment latching or mutating the observer registry directly, all mutable and traversal operations on `Muxer` are scoped `private[sequencer]` and `final` (with read-only registry inspection kept `protected final`), ensuring type-unsafe and lifecycle-breaking operations stay inaccessible outside the `readren.sequencer` package.
+* **Captor Completion Notification Order**: A `Captor` enforces a subscriber-first completion contract. The winning transition latches the outcome, broadcasts to all already-registered `MonoObserver` subscribers in FIFO subscription order, clears the observer registry, and then notifies any `CompletionObserver` supplied to that winning call (with `THE_PROVIDED`). Subsequent (losing) completion attempts do not mutate state or re-broadcast; they immediately notify their `CompletionObserver` (with `ANOTHER_BEFORE` or `ANOTHER_AFTER`) with the already-committed outcome after the winning transition's subscribers have run. Thus, `CompletionObserver` execution is uniformly post-dispatch across all completion origins, preserving strict subscriber-first priority without preemption.
 
 ## Monotonic Convergence
 

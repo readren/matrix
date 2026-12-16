@@ -19,16 +19,15 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 	//// PERSISTENCE SPI ////
 
-	/**
-	 * Specifies the unit of work that a consensus participant requires to manage its persistent state.
+	/** Specifies the unit of work that a consensus participant requires to manage its persistent state.
 	 *
 	 * == Ownership Invariant ==
 	 * A [[Workspace]] is the sole owner of both its active snapshot ([[latestSnapshot]]) and every [[CommandRecord.command]] adopted via [[appendRecord]] or [[resetLog]].\
-	 * Implementations must release associated resources (invoking [[discardClientCommand]] for in-memory workspaces, or unlinking WAL/staging storage for durable workspaces) when entries are truncated via [[truncateSuffix]] or [[truncatePrefix]], replaced via [[resetLog]], superseded after durable persistence, or purged via [[release]].
+	 * Implementations must release associated resources (invoking [[discardClientCommand]] or the caller-supplied retirement callback for in-memory workspaces, or unlinking WAL/staging storage for durable workspaces) when entries are truncated via [[truncateSuffix]] or [[truncatePrefix]], replaced via [[resetLog]], or purged via [[release]].\
+	 * For snapshots, [[resetLog]] and [[truncatePrefix]] must not close superseded [[SnapshotByteSource]] instances directly because post-persistence, borrow-aware retirement is managed by [[PrimaryState]]; conversely, [[release]] retains responsibility for closing the active [[latestSnapshot]] once deferred behind any active applier.
 	 *
 	 * Instances of this trait must be accessed only within a `primaryStateUpdater` passed to the
-	 * [[sequencer.CausalFence.advance]] method of the [[sequencer.CausalFence]] instance.
-	 */
+	 * [[sequencer.CausalFence.advance]] method of the [[sequencer.CausalFence]] instance. */
 	trait Workspace {
 
 		/** The current term according to this participant.
@@ -66,18 +65,25 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		/** Discards all records in the log buffer starting from the specified index (inclusive), releasing any adopted [[CommandRecord.command]] resources in the truncated suffix. */
 		def truncateSuffix(fromIndex: RecordIndex): Unit
 
-		/** Replaces the whole log with the provided snapshot and tail records, closing any superseded snapshot and releasing any replaced [[CommandRecord.command]] resources while transferring ownership of `snapshot` and `tailRecords` to this [[Workspace]]. */
-		def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit
+		/** Replaces the whole log with the provided snapshot and tail records while transferring ownership of `snapshot` and `tailRecords` to this [[Workspace]].\
+		 * Implementations must not close any superseded [[SnapshotByteSource]]; post-persistence, borrow-aware snapshot retirement is managed by the caller.\
+		 * In-memory implementations must route non-aliased evicted [[CommandRecord.command]] values through `retireEvictedCommand` rather than calling [[discardClientCommand]] directly, so an actively borrowed command is deferred until state-machine application settles.
+		 * @param snapshot the replacement [[SnapshotData]] establishing the new log baseline.
+		 * @param tailRecords records following `snapshot` to populate the reset log buffer.
+		 * @param retireEvictedCommand callback invoked for each non-aliased evicted command in in-memory workspaces. */
+		def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit
 
-		/** Truncates the log by replacing its earlier records with the provided snapshot, closing any superseded snapshot and releasing any compacted [[CommandRecord.command]] resources.\
-		 * After this call, [[logBufferOffset]] must return `snapshot.lastIncludedRecordIndex + 1`.
-		 * @param snapshot the consolidated [[SnapshotData]] to replace the truncated records */
+		/** Truncates the log by replacing its earlier records with the provided snapshot and releasing any compacted [[CommandRecord.command]] resources.\
+		 * After this call, [[logBufferOffset]] must return `snapshot.lastIncludedRecordIndex + 1`.\
+		 * Implementations must not close any superseded [[SnapshotByteSource]]; post-persistence, borrow-aware snapshot retirement is managed by the caller.
+		 * @param snapshot the consolidated [[SnapshotData]] to replace the truncated records. */
 		def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit
 
-		/** @return the [[SnapshotData]] produced by the last call to [[truncatePrefix]]. */
+		/** Returns the [[SnapshotData]] stored by the last call to [[truncatePrefix]] or [[resetLog]].
+		 * @return the active [[SnapshotData]], or [[Maybe.empty]] if no snapshot is present. */
 		def latestSnapshot: Maybe[SnapshotData[ParticipantId]]
 
-		/** Called to inform that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained snapshot and releasing all retained [[CommandRecord.command]] resources. */
+		/** Called to inform that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained [[latestSnapshot]] and releasing all retained [[CommandRecord.command]] resources. */
 		def release(): sequencer.Capture[Unit]
 	}
 
@@ -99,9 +105,9 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 	//// REPORTING ////
 
-	/** Report receptacle mutated during record fusion to communicate state updates. */
+	/** Report receptacle mutated during record fusion or snapshot replacement to communicate state updates. */
 	trait FusionReport {
-		/** True if records were appended to the local log buffer. */
+		/** True if records were appended to the local log buffer or the log was replaced by a snapshot. */
 		var isFused: Boolean = false
 		/** True if ownership of the incoming batch has been resolved (skipped prefix discarded and adopted suffix stored in the workspace). */
 		var isBatchConsumed: Boolean = false
@@ -109,11 +115,12 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		var isTermUpdated: Boolean = false
 		/** True if the local snapshot was updated and tail records were appended. */
 		var isSnapshotUpdated: Boolean = false
-		/** True if the received snapshot is useful but the commands applier is currently running. */
-		var haveToWaitCommandApplier: Boolean = false
 	}
 
 	//// PRIMARY STATE ////
+
+	/** Zero-allocation no-op callback used when a workspace persistence operation needs no pre-propagation settlement hook. */
+	private val NoOpSettled: () => Unit = () => ()
 
 	/** A view of the participant’s current primary state (log, term, snapshot), and trivially derived state.
 	 *
@@ -128,11 +135,15 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 	 *
 	 * @param workspace the underlying persistence unit holding term, vote, and log buffer.
 	 * @param storage the persistence storage SPI used to persist workspace mutations.
-	 * @param releaseWorkspace coordinates purging `workspace` safely once no command applier is active. */
+	 * @param releaseWorkspace coordinates purging `workspace` safely once no command or snapshot applier is active.
+	 * @param onSnapshotSourceRetired callback invoked on [[sequencer]] to retire a superseded [[SnapshotByteSource]] once replacement persistence settles.
+	 * @param onClientCommandRetired callback invoked on [[sequencer]] to retire an evicted [[ClientCommand]] from [[Workspace.resetLog]] without discarding an actively borrowed command. */
 	final class PrimaryState(
 		@publicInBinary protected val workspace: WS,
 		storage: Storage,
-		releaseWorkspace: WS => sequencer.Capture[Unit] = _.release()
+		releaseWorkspace: WS => sequencer.Capture[Unit] = _.release(),
+		onSnapshotSourceRetired: SnapshotByteSource => Unit = _.close(),
+		onClientCommandRetired: ClientCommand => Unit = discardClientCommand
 	) extends LogTermLookup { thisPrimaryState =>
 
 		/** The [[Term]] of this [[PrimaryState]]. Immutable after construction. */
@@ -360,12 +371,15 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		}
 
 		/** Truncates the log by replacing earlier records (up to and including the provided [[RecordIndex]]) with the provided snapshot.\
-		 * The snapshot must be taken immediately after the last applied command of the removed records.
+		 * The snapshot must be taken immediately after the last applied command of the removed records.\
+		 * Any distinct previously stored [[SnapshotByteSource]] is retired via `onSnapshotSourceRetired` only after [[Storage.save]] settles.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
 		def withLogTruncated(term: Term, lastIncludedRecordIndex: RecordIndex, stateMachineSnapshot: SnapshotByteSource)(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			if term > workspace.getCurrentTerm then workspace.setTermAndVote(term, Maybe.empty)
 			else workspace.setCurrentTerm(term)
 			val lastIncludedRecordTerm = getRecordTermAt(lastIncludedRecordIndex)
+			// Capture the displaced snapshot before truncatePrefix replaces workspace.latestSnapshot without closing it.
+			val previousSnapshotSource = workspace.latestSnapshot.map(_.stateMachineSnapshot)
 
 			val snapshot = if _indexOfLatestElectorateChange <= lastIncludedRecordIndex then {
 				new SnapshotData[ParticipantId](lastIncludedRecordIndex, lastIncludedRecordTerm, _maybeLatestElectorateChange.get, _indexOfLatestElectorateChange, stateMachineSnapshot)
@@ -386,19 +400,26 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 			}
 
 			workspace.truncatePrefix(snapshot)
-			saveWorkspace()
+			saveWorkspace(previousSnapshotSource, Maybe(stateMachineSnapshot))
 		}
 
 		/** Replaces the whole log with the provided snapshot followed by the provided records.\
-		 * The snapshot must have been taken immediately after the last applied command of the removed records.
+		 * The snapshot must have been taken immediately after the last applied command of the removed records.\
+		 * Any distinct previously stored [[SnapshotByteSource]] is retired via `onSnapshotSourceRetired` only after [[Storage.save]] settles, while `snapshot` itself is closed on save failure by deferred [[Workspace.release]].
+		 * @param term the candidate term; updates the workspace term only when strictly greater than [[Workspace.getCurrentTerm]] so stale-term committed-prefix ingestion remains term-monotonic.
+		 * @param snapshot the replacement [[SnapshotData]] to install as the new log baseline.
+		 * @param tailRecords records following `snapshot` to append after reset.
+		 * @param onSaveSettled optional callback invoked on [[sequencer]] when [[Storage.save]] settles (success or error), strictly before downstream [[PrimaryState]] observers run.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
-		def withLogReplaced(term: Term, snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record])(using Trace.Context): sequencer.Capture[PrimaryState] = {
-			workspace.resetLog(snapshot, tailRecords)
+		def withLogReplaced(term: Term, snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], onSaveSettled: () => Unit = NoOpSettled)(using Trace.Context): sequencer.Capture[PrimaryState] = {
+			// Capture the displaced snapshot before resetLog replaces workspace.latestSnapshot without closing it.
+			val previousSnapshotSource = workspace.latestSnapshot.map(_.stateMachineSnapshot)
+			workspace.resetLog(snapshot, tailRecords, onClientCommandRetired)
 			if term > workspace.getCurrentTerm then workspace.setTermAndVote(term, Maybe.empty)
-			saveWorkspace()
+			saveWorkspace(previousSnapshotSource, Maybe(snapshot.stateMachineSnapshot), onSaveSettled)
 		}
 
-		/** @return the [[SnapshotData]] produced by the last call to [[truncatePrefix]], or [[Maybe.empty]] if none exists.
+		/** Returns the [[SnapshotData]] stored by the last call to [[truncatePrefix]] or [[resetLog]], or [[Maybe.empty]] if none exists.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
 		inline def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = workspace.latestSnapshot
 
@@ -418,20 +439,43 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 			}
 		}
 
-		/** Saves the [[Workspace]] of this [[PrimaryState]] in persistent storage.
+		/** Saves the [[Workspace]] of this [[PrimaryState]] in persistent storage, running `onSaveSettled` and snapshot/workspace cleanup before propagating the [[PrimaryState]] outcome.
+		 * @param previousSnapshotSource snapshot source present in [[workspace]] before this mutation, if any.
+		 * @param adoptedSnapshotSource replacement snapshot source introduced by this mutation, if any.
+		 * @param onSaveSettled callback invoked when `storage.save` settles, strictly before downstream [[sequencer.CausalFence]] subscribers execute.
 		 * @return the [[sequencer.Capture]] that yields the saved [[PrimaryState]].
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
-		private def saveWorkspace()(using Trace.Context): sequencer.Capture[PrimaryState] = {
+		private def saveWorkspace(
+			previousSnapshotSource: Maybe[SnapshotByteSource] = Maybe.empty,
+			adoptedSnapshotSource: Maybe[SnapshotByteSource] = Maybe.empty,
+			onSaveSettled: () => Unit = NoOpSettled
+		)(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			new sequencer.Captor[PrimaryState] with sequencer.MonoObserver[Unit] { thisCaptor =>
 				{ // Constructor
-					storage.save(workspace).triggerSync(thisCaptor)
+					try storage.save(workspace).triggerSync(thisCaptor)
+					catch {
+						case NonFatal(e) => onError(e)
+					}
 				}
 
+				/** Completes persistence settlement hooks, retires any displaced snapshot source borrow-safely, and publishes the updated [[PrimaryState]]. */
 				override def onSuccess(a: Unit): Unit = {
-					thisCaptor.captureSync(new PrimaryState(workspace, storage, releaseWorkspace))
+					// Run onSaveSettled strictly before captureSync so downstream CausalFence observers (such as handleAppendOutcome or reanchorAndContinue) see isLogReplacementInFlight cleared.
+					onSaveSettled()
+					if previousSnapshotSource.isDefined && !adoptedSnapshotSource.is(previousSnapshotSource.get) then {
+						onSnapshotSourceRetired(previousSnapshotSource.get)
+					}
+					thisCaptor.captureSync(new PrimaryState(workspace, storage, releaseWorkspace, onSnapshotSourceRetired, onClientCommandRetired))
 				}
 
+				/** Runs settlement hooks, retires any orphaned prior snapshot, releases the workspace, and traps the [[sequencer.CausalFence]] on save failure. */
 				override def onError(e: Throwable): Unit = {
+					// Clear in-flight replacement state before trapping the fence.
+					onSaveSettled()
+					// resetLog/truncatePrefix replaced workspace.latestSnapshot with adoptedSnapshotSource without closing previousSnapshotSource, and trapSync below prevents StatefulRole.handleExit from running on the fence; retire the orphaned previousSnapshotSource borrow-safely while releaseWorkspace closes adoptedSnapshotSource.
+					if previousSnapshotSource.isDefined && !adoptedSnapshotSource.is(previousSnapshotSource.get) then {
+						onSnapshotSourceRetired(previousSnapshotSource.get)
+					}
 					releaseWorkspace(workspace)
 					thisCaptor.trapSync(e)
 				}

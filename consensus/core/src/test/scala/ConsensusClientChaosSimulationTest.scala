@@ -905,7 +905,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 				maxInFlightAppendsPerPeer = 2
 			)
 			// Keep retired p-0, p-1, p-2 reachable in QUIESCED so they answer ElectorateChangeResponse.Stopped rather than failing as down.
-			for i <- 0 to 2 do env.node(i).dismantleOnQuiesced = false
+			for i <- 0 to 2 do env.updateDynamicSettings(dismantleOnQuiesced = Some(false), targetNode = Some(i))
 			env.startAllNodes()
 
 			val driver = new ChaosSimulationDriver(
@@ -1002,7 +1002,7 @@ class ConsensusClientChaosSimulationTest extends FunSuite {
 				initialRetiringParticipantMaxRetries = 25
 			)
 			// p-0..p-2 dismantle on quiescence (simulating terminated seed nodes); p-3..p-5 stay reachable in QUIESCED to answer Stopped.
-			for i <- 3 to 5 do env.node(i).dismantleOnQuiesced = false
+			for i <- 3 to 5 do env.updateDynamicSettings(dismantleOnQuiesced = Some(false), targetNode = Some(i))
 			env.startAllNodes()
 
 			val driver = new ChaosSimulationDriver(

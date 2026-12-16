@@ -97,6 +97,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		def takeSnapshot(): sequencer.Capture[SnapshotByteSource]
 
 		/** Installs a snapshot received from the leader, replacing the current state machine state.\
+		 * Implementations act strictly as a borrower of `data` for the lifetime of the returned [[sequencer.Capture]]: they must close any reader or channel they open, complete all reads before fulfilling the returned [[sequencer.Capture]], and never invoke `data.close()` (symmetric with [[applyClientCommand]]).
 		 * @param data the serialized state machine state.
 		 * @return a [[sequencer.Capture]] that completes when the snapshot has been installed. */
 		def installSnapshot(data: SnapshotByteSource): sequencer.Capture[Unit]
@@ -250,20 +251,40 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		private inline val AO_IS_UNREACHABLE = -1
 		private inline val AO_STALE = -2
 
-		/** Decorates persistence storage to handle save failures by transitioning this participant to [[Quiesced]]. */
+		/** Decorates persistence storage so failures during [[Storage.save]] transition this participant to [[Quiesced]]. */
 		private val coordinatingStorage: Storage = new Storage {
-			override def load: sequencer.Capture[WS] = storage.load
+			/** Pre-allocated no-op success consumer for [[sequencer.Capture.andThen]] to avoid per-save closure allocations. */
+			private val ignoreUnit: Unit => Unit = _ => ()
 
+			/** Transitions this participant to [[Quiesced]] when persistence fails, invoked on [[sequencer]] by both failed captures and synchronous [[Storage.save]] throws. */
+			private val onSaveFailure: Throwable => Unit = e => {
+				Trace.init(() => s"$boundParticipantId: onStorageSaveFailure") {
+					Trace.error(s"$boundParticipantId: Unexpected error while saving the workspace. This participant's consensus service is unable to continue following the leader and will quiesce.", e)
+					become(Quiesced(Failure(e)))
+				}
+			}
+
+			/** Invokes [[Storage.load]] while converting synchronous non-fatal throws into a failed [[sequencer.Capture]]. */
+			override def load: sequencer.Capture[WS] = {
+				try storage.load
+				catch {
+					case NonFatal(e) => sequencer.Failed(e)
+				}
+			}
+
+			/** Invokes [[Storage.save]] while converting synchronous non-fatal throws via [[onSaveFailure]] into a failed [[sequencer.Capture]].
+			 * @param workspace the mutated [[Workspace]] to persist.
+			 * @return a [[sequencer.Capture]] completing when persistence finishes or failing with the persistence error. */
 			override def save(workspace: WS): sequencer.Capture[Unit] = {
-				storage.save(workspace).andThen(
-					_ => (),
-					e => {
-						Trace.init(() => s"$boundParticipantId: onStorageSaveFailure") {
-							Trace.error(s"$boundParticipantId: Unexpected error while saving the workspace. This participant's consensus service is unable to continue following the leader and will quiesce.", e)
-							become(Quiesced(Failure(e)))
-						}
+				// Separate obtaining the Capture from subscribing with andThen so synchronous Storage.save throws invoke onSaveFailure once and return Failed(e) for PrimaryState.saveWorkspace.
+				val saveCapture =
+					try storage.save(workspace)
+					catch {
+						case NonFatal(e) =>
+							onSaveFailure(e)
+							return sequencer.Failed(e)
 					}
-				)
+				saveCapture.andThen(ignoreUnit, onSaveFailure)
 			}
 		}
 
@@ -295,7 +316,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			releaseCapture
 		}
 
-		/** Quietly invokes [[discardClientCommand]] for a single [[ClientCommand]] without letting non-fatal user exceptions disrupt consensus transitions. */
+		/** Quietly invokes [[discardClientCommand]] for a single [[ClientCommand]] without letting non-fatal user exceptions disrupt consensus transitions.
+		 * @param command the [[ClientCommand]] whose host-managed resources should be released. */
 		private def discardCommandQuietly(command: ClientCommand): Unit = {
 			try discardClientCommand(command)
 			catch {
@@ -303,7 +325,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			}
 		}
 
-		/** Quietly invokes [[discardClientCommand]] for every [[CommandRecord]] contained in `records`. */
+		/** Quietly invokes [[discardClientCommand]] for every [[CommandRecord]] contained in `records`.
+		 * @param records the log records whose command payloads should be released. */
 		private def discardCommandRecordsQuietly(records: IArray[Record]): Unit = {
 			var i = 0
 			while i < records.length do {
@@ -338,8 +361,90 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		private var stateInfoExposedInLastInteraction: StateInfo = StateInfo(PRE_INIT, ER_NONE, PRE_INIT, 0, PRE_INIT, 0)
 
 
-		/** CAUTION: [[PrimaryState]] mutations depend on the value of this variable. Therefore, this variable value must be in sync with the [[PrimaryState]] by means of the [[StatefulRole.primaryStateFence]] game changing invariant. */
+		/** Single-flight completion handle for the active decoupled command/snapshot application run; does not block [[StatefulRole.onInstallSnapshot]] persistence. */
 		private var decoupledCommandsApplierCompletion: sequencer.Capture[Unit] = sequencer.Capture_unit
+
+		/** True while [[PrimaryState.withLogReplaced]] has mutated the live [[Workspace]] and is awaiting [[Storage.save]] settlement.\
+		 * Observed by [[DecoupledApplierRun]] to avoid reading replaced log entries or adopting an unpersisted snapshot before persistence settles. */
+		private var isLogReplacementInFlight: Boolean = false
+
+		/** Pre-allocated settlement callback passed to [[PrimaryState.withLogReplaced]] to clear [[isLogReplacementInFlight]] strictly before downstream [[sequencer.CausalFence]] observers run. */
+		private val clearLogReplacementInFlight: () => Unit = () => isLogReplacementInFlight = false
+
+		/** Snapshot byte source currently borrowed by an active [[StateMachine.installSnapshot]] execution, if any. */
+		private var borrowedSnapshotSource: Maybe[SnapshotByteSource] = Maybe.empty
+
+		/** True when [[retireSnapshotSource]] was requested while [[borrowedSnapshotSource]] was actively borrowed, deferring `close()` until [[endSnapshotBorrow]]. */
+		private var isBorrowedSnapshotRetired: Boolean = false
+
+		/** Client command currently borrowed by an active [[StateMachine.applyClientCommand]] execution, if any. */
+		private var borrowedClientCommand: Maybe[ClientCommand] = Maybe.empty
+
+		/** True when [[retireClientCommand]] was requested by [[Workspace.resetLog]] while [[borrowedClientCommand]] was actively borrowed, deferring [[discardClientCommand]] until [[endClientCommandBorrow]]. */
+		private var isBorrowedClientCommandRetired: Boolean = false
+
+		/** Completion handle tracking an active [[StateMachine.takeSnapshot]] call so [[StateMachine.installSnapshot]] never runs concurrently with it. */
+		private var inFlightTakeSnapshotCompletion: sequencer.Capture[Unit] = sequencer.Capture_unit
+
+		/** Marks `snapshotSource` as actively borrowed by [[StateMachine.installSnapshot]] on [[sequencer]].
+		 * @param snapshotSource the [[SnapshotByteSource]] passed to [[StateMachine.installSnapshot]]. */
+		private def beginSnapshotBorrow(snapshotSource: SnapshotByteSource): Unit = {
+			checkWithin()
+			// Single-flight applier invariant forbids overlapping StateMachine.installSnapshot calls.
+			assert(borrowedSnapshotSource.isEmpty, "Concurrent StateMachine.installSnapshot borrow attempted.")
+			borrowedSnapshotSource = Maybe(snapshotSource)
+			isBorrowedSnapshotRetired = false
+		}
+
+		/** Retires a displaced [[SnapshotByteSource]] after persistence settles, deferring closure until [[endSnapshotBorrow]] if currently borrowed by [[StateMachine.installSnapshot]]. */
+		private val retireSnapshotSource: SnapshotByteSource => Unit = snapshotSource => {
+			checkWithin()
+			// Pointer identity distinguishes the single active borrower from superseded intermediate snapshots.
+			if borrowedSnapshotSource.is(snapshotSource) then isBorrowedSnapshotRetired = true
+			else snapshotSource.close()
+		}
+
+		/** Ends the active [[StateMachine.installSnapshot]] borrow of `snapshotSource`, closing it immediately if [[retireSnapshotSource]] was invoked during the borrow.
+		 * @param snapshotSource the [[SnapshotByteSource]] whose borrow has ended. */
+		private def endSnapshotBorrow(snapshotSource: SnapshotByteSource): Unit = {
+			checkWithin()
+			assert(borrowedSnapshotSource.is(snapshotSource), "Mismatched endSnapshotBorrow.")
+			// Read retirement flag before clearing borrow state because retireSnapshotSource may have flipped it while installSnapshot was pending.
+			val shouldClose = isBorrowedSnapshotRetired
+			borrowedSnapshotSource = Maybe.empty
+			isBorrowedSnapshotRetired = false
+			if shouldClose then snapshotSource.close()
+		}
+
+		/** Marks `command` as actively borrowed by [[StateMachine.applyClientCommand]] on [[sequencer]].
+		 * @param command the [[ClientCommand]] passed to [[StateMachine.applyClientCommand]]. */
+		private def beginClientCommandBorrow(command: ClientCommand): Unit = {
+			checkWithin()
+			// Single-flight applier invariant forbids overlapping StateMachine.applyClientCommand calls.
+			assert(borrowedClientCommand.isEmpty, "Concurrent StateMachine.applyClientCommand borrow attempted.")
+			borrowedClientCommand = Maybe(command)
+			isBorrowedClientCommandRetired = false
+		}
+
+		/** Retires an evicted [[ClientCommand]] from [[Workspace.resetLog]], deferring [[discardClientCommand]] until [[endClientCommandBorrow]] if currently borrowed by [[StateMachine.applyClientCommand]]. */
+		private val retireClientCommand: ClientCommand => Unit = command => {
+			checkWithin()
+			// Pointer identity protects the single actively borrowed command while all non-borrowed evicted commands discard immediately.
+			if borrowedClientCommand.is(command) then isBorrowedClientCommandRetired = true
+			else discardCommandQuietly(command)
+		}
+
+		/** Ends the active [[StateMachine.applyClientCommand]] borrow of `command`, discarding it if [[retireClientCommand]] was invoked during the borrow.
+		 * @param command the [[ClientCommand]] whose borrow has ended. */
+		private def endClientCommandBorrow(command: ClientCommand): Unit = {
+			checkWithin()
+			assert(borrowedClientCommand.is(command), "Mismatched endClientCommandBorrow.")
+			// Read retirement flag before clearing borrow state because Workspace.resetLog may have invoked retireClientCommand while applyClientCommand was pending.
+			val shouldDiscard = isBorrowedClientCommandRetired
+			borrowedClientCommand = Maybe.empty
+			isBorrowedClientCommandRetired = false
+			if shouldDiscard then discardCommandQuietly(command)
+		}
 
 		private val notificationListeners: java.util.WeakHashMap[NotificationListener, None.type] = new util.WeakHashMap()
 
@@ -538,8 +643,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @param leaderCommit highest commit index reported by the sending peer.
 			 * @param termAtLeaderCommit term of the record at `leaderCommit`.
 			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands has already been resolved by a prior fusion or log-replacement pass and must not be discarded again on rejection or role re-dispatch.
+			 * @param isSnapshotAlreadyConsumed `true` when `snapshot` has already been adopted into [[Workspace]] by a prior log-replacement pass and must not be closed again on role re-dispatch.
 			 * @return a [[sequencer.Capture]] yielding the [[AppendResult]]. */
-			def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult]
+			def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false, isSnapshotAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult]
 
 			def requestElectorateChange(requestId: ElectorateChangeRequestId, desiredParticipants: Set[ParticipantId])(using Trace.Context): sequencer.Capture[ElectorateChangeResponse[ParticipantId]]
 
@@ -839,19 +945,11 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				primaryStateFence.advanceIfWith(handler).transformWith(handler)
 			}
 
-			/** Handles an [[ParticipantInboundPort.onInstallSnapshot]] RPC from a peer by replacing the local log and the [[StateMachine]]' state with the snapshot data; provided some conditions are met.
-			 *
-			 * This method performs the following steps:
-			 *   - Rejects the request if the primary state is inaccessible or the leader's term is stale.
-			 *   - Updates the [[PrimaryState]] by truncating the [[Workspace]]' log, updating the snapshot and current term, and appending the provided records after the snapshot point.
-			 *   - Persists the updated [[PrimaryState]].
-			 *   - Installs the snapshot into the state machine.
-			 *   - Updates the `commitIndex`, and `highestAppliedCommandIndex`.
-			 *   - Derives the electorate from the updated [[PrimaryState]] and [[commitIndex]]
-			 *   - Updates the role accordingly.
-			 * If the [[StateMachine]]'s commands applier is running, then waits the applier to finish before doing anything other than updating the [[PrimaryState.currentTerm]] with is updated immediately without wait.
-			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands was already resolved before re-dispatching to this role. */
-			override final def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			/** Handles a [[ParticipantInboundPort.onInstallSnapshot]] RPC from a peer by replacing the local log immediately inside [[primaryStateFence]] and scheduling decoupled [[StateMachine]] snapshot installation when conditions are met.\
+			 * Persists [[PrimaryState.withLogReplaced]] without awaiting any in-flight command or snapshot applier run, flooring `commitIndex` at the snapshot's last included index and letting the decoupled applier re-anchor and install the latest persisted snapshot.
+			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands was already resolved before re-dispatching to this role.
+			 * @param isSnapshotAlreadyConsumed `true` when `snapshot` was already adopted into [[Workspace]] before re-dispatching to this role. */
+			override final def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false, isSnapshotAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				Trace.trace(s"onInstallSnapshot(inquirerId=$inquirerId, inquirerTerm=$inquirerTerm, $snapshot, ${batch.mkString("[", ", ", "]")}, leaderCommit=$leaderCommit, termAtCommitIndex=$termAtLeaderCommit) called")
 				val handler = new primaryStateFence.Updater[PrimaryState] with FusionReport with sequencer.MonoTransformer[PrimaryState, sequencer.Capture[AppendResult]] {
 					override def update(primaryState0: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
@@ -870,38 +968,39 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							snapshot.lastIncludedRecordIndex < primaryState0.firstEmptyRecordIndex
 								&& primaryState0.getRecordTermAt(snapshot.lastIncludedRecordIndex) == snapshot.lastIncludedRecordTerm
 							) then primaryState0.tryFusingRecords(inquirerTerm, snapshot.lastIncludedRecordIndex, snapshot.lastIncludedRecordTerm, batch, commitIndex, this)
-						// The following `if` breaks determinism unless the commands applier completion is externally synchronized with the primary state mutations.
-						// If the snapshot is useful but the commands applier is running:
-						else if decoupledCommandsApplierCompletion.isPending then {
-							haveToWaitCommandApplier = true
-							if inquirerTerm > currentTerm then {
-								isTermUpdated = true
-								Maybe(primaryState0.withTermUpdated(inquirerTerm))
-							} else Maybe.empty
-						}
-						// Else, update the snapshot, truncate the log, update the term, and append the tail records.
+						// Else, replace the log immediately inside primaryStateFence without waiting for any active DecoupledApplierRun; clearLogReplacementInFlight runs inside saveWorkspace before downstream observers execute.
 						else {
 							isSnapshotUpdated = true
 							isFused = true
 							isBatchConsumed = true
 							if inquirerTerm > currentTerm then isTermUpdated = true
-							Maybe(primaryState0.withLogReplaced(currentTerm.max(inquirerTerm), snapshot, batch))
+							// Guard DecoupledApplierRun against reading mutated Workspace state until Storage.save settles and clears isLogReplacementInFlight.
+							isLogReplacementInFlight = true
+							try {
+								Maybe(primaryState0.withLogReplaced(currentTerm.max(inquirerTerm), snapshot, batch, clearLogReplacementInFlight))
+							} catch {
+								case NonFatal(e) =>
+									isLogReplacementInFlight = false
+									throw e
+							}
 						}
 					}
 
 					override def mapSuccess(primaryState1: PrimaryState): sequencer.Capture[AppendResult] = {
 						val batchConsumed = isBatchAlreadyConsumed || isBatchConsumed
-						if currentRole ne thisStatefulRole then currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, batchConsumed)
+						val snapshotConsumed = isSnapshotAlreadyConsumed || isSnapshotUpdated
+						if currentRole ne thisStatefulRole then currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, batchConsumed, snapshotConsumed)
 						else {
-							// Release the StateMachine snapshot if it won't be used (avoid closing if already adopted by primaryState1).
-							if !isSnapshotUpdated && !haveToWaitCommandApplier && !primaryState1.latestSnapshot.exists(_.stateMachineSnapshot eq snapshot.stateMachineSnapshot) then snapshot.stateMachineSnapshot.close()
-							// Update the derived state, apply committed commands, and yield the response to the inquirer.
+							// Close the incoming snapshot immediately only if it was not adopted into Workspace.
+							if !snapshotConsumed && !primaryState1.latestSnapshot.exists(_.stateMachineSnapshot eq snapshot.stateMachineSnapshot) then snapshot.stateMachineSnapshot.close()
+							// Update derived state, trigger the decoupled snapshot-aware applier if idle, and yield the response to the inquirer.
 							handleAppendOutcome(primaryState1, inquirerId, inquirerTerm, Maybe(snapshot), snapshot.lastIncludedRecordIndex, snapshot.lastIncludedRecordTerm, batch, leaderCommit, termAtLeaderCommit, this, batchConsumed)
 						}
 					}
 
 					override def mapError(e: Throwable): sequencer.Capture[AppendResult] = {
-						if !isSnapshotUpdated then snapshot.stateMachineSnapshot.close()
+						// If snapshot was already adopted by withLogReplaced, saveWorkspace.onError defers closing it via releaseWorkspaceCallback.
+						if !isSnapshotAlreadyConsumed && !isSnapshotUpdated then snapshot.stateMachineSnapshot.close()
 						if !isBatchAlreadyConsumed && !isBatchConsumed then discardCommandRecordsQuietly(batch)
 						sequencer.Failed(e)
 					}
@@ -911,24 +1010,24 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 			/** Finalizes the participant's state and formulates the response after either [[onAppendRecords]] or [[onInstallSnapshot]] has been invoked.
 			 *
-			 * This method synchronizes the derived state (role, commit index, active electorate) with the outcome of a primary state mutation (log fusion or snapshot installation) and handles any necessary side effects like triggering the command applier or role transitions.
+			 * This method synchronizes the derived state (role, commit index, active electorate) with the outcome of a primary state mutation (log fusion or snapshot replacement) and handles any necessary side effects like triggering the command applier or role transitions.
 			 *
 			 * Specifically, it performs the following:
-			 *  - Updates the local `commitIndex` based on the leader's commit and the local log's first empty index.
+			 *  - Updates the local `commitIndex` based on the leader's commit and the local log's first empty index (floored by `snapshot.lastIncludedRecordIndex` when a snapshot was adopted).
 			 *  - Updates the current role (e.g., becoming [[Follower]], [[Isolated]], or [[Retiring]]) based on the new electorate and term.
-			 *  - Notifies listeners of commit index changes and starts the [[decoupledCommandsApplier]] if needed.
-			 *  - If the mutation was rejected or deferred (e.g., waiting for the command applier), it schedules a retry or calculates a "smart rejection" hint (`successOrIndexForNextAttempt`) to help the leader reach a verifiable point in the log.
+			 *  - Notifies listeners of commit index changes and starts the decoupled applier if idle.
+			 *  - If the mutation was rejected, handles term supersession, out-of-band commit absorption, and calculates a "smart rejection" hint (`successOrIndexForNextAttempt`) to help the leader reach a verifiable point in the log.
 			 *
-			 * @param primaryState1    The [[PrimaryState]] resulting from the mutation attempt.
-			 * @param inquirerId       The identifier of the participant that initiated the replication.
-			 * @param inquirerTerm     The term of the inquirer.
-			 * @param maybeSnapshot    The snapshot data received, if any (only provided during snapshot installation).
-			 * @param prevRecordIndex  The index of the record immediately before the received batch.
-			 * @param prevRecordTerm   The term of the record at `prevRecordIndex`.
-			 * @param batch            The batch of records received.
-			 * @param leaderCommit     The highest commit index known by the leader.
+			 * @param primaryState1 The [[PrimaryState]] resulting from the mutation attempt.
+			 * @param inquirerId The identifier of the participant that initiated the replication.
+			 * @param inquirerTerm The term of the inquirer.
+			 * @param maybeSnapshot The snapshot data received, if any (only provided during snapshot installation).
+			 * @param prevRecordIndex The index of the record immediately before the received batch.
+			 * @param prevRecordTerm The term of the record at `prevRecordIndex`.
+			 * @param batch The batch of records received.
+			 * @param leaderCommit The highest commit index known by the leader.
 			 * @param termAtLeaderCommit The term of the record at the leader's commit index.
-			 * @param fusionReport     A report describing what happened during the primary state update.
+			 * @param fusionReport A report describing what happened during the primary state update.
 			 * @param isBatchAlreadyConsumed `true` when ownership of `batch` commands has already been resolved by fusion or log replacement and must not be discarded again.
 			 * @return A [[sequencer.Capture]] yielding the [[AppendResult]] to be sent back to the leader. */
 			private def handleAppendOutcome(primaryState1: PrimaryState, inquirerId: ParticipantId, inquirerTerm: Term, maybeSnapshot: Maybe[SnapshotData[ParticipantId]], prevRecordIndex: RecordIndex, prevRecordTerm: Term, batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, fusionReport: FusionReport, isBatchAlreadyConsumed: Boolean)(using Trace.Context): sequencer.Capture[AppendResult] = {
@@ -942,7 +1041,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						}
 					}
 					val previousCommitIndex = commitIndex
-					val newCommitIndex = if leaderCommit < primaryState1.firstEmptyRecordIndex then leaderCommit else primaryState1.firstEmptyRecordIndex - 1
+					// Snapshot replacement establishes a commit floor at lastIncludedRecordIndex even if leaderCommit arrived lower or unadjusted.
+					val snapshotCommitFloor = if fusionReport.isSnapshotUpdated then maybeSnapshot.get.lastIncludedRecordIndex else 0L
+					val newCommitIndex = (if leaderCommit < primaryState1.firstEmptyRecordIndex then leaderCommit else primaryState1.firstEmptyRecordIndex - 1).max(snapshotCommitFloor)
 					// If the commitIndex is bumped, update it.
 					if newCommitIndex > previousCommitIndex then commitIndex = newCommitIndex
 					// Derive the active electorate from the updated primary state and commitIndex.
@@ -974,206 +1075,429 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					if newCommitIndex > previousCommitIndex then {
 						// Notify the commitIndex bump.
 						notifyListeners(_.onCommitIndexChanged(previousCommitIndex, newCommitIndex, currentRole.ordinal, primaryState1.currentTerm))
-						// Start the "apply committed commands" process if it isn't already started.
-						if decoupledCommandsApplierCompletion.isCompleted && currentRole.isInstanceOf[StatefulRole] then startApplyingCommittedCommands(primaryState1, fusionReport.isSnapshotUpdated)
+					}
+					// Trigger the decoupled applier if idle whenever commitIndex advanced or a new snapshot was adopted; an already-running applier re-checks both before completing.
+					if (newCommitIndex > previousCommitIndex || fusionReport.isSnapshotUpdated) && decoupledCommandsApplierCompletion.isCompleted && currentRole.isInstanceOf[StatefulRole] then {
+						startApplyingCommittedCommands(primaryState1, fusionReport.isSnapshotUpdated)
 					}
 					sequencer.Keeper(AppendResult_Accepted(primaryState1.currentTerm, currentRole.ordinal))
 				}
 				// If the snapshot was not updated nor a record was fused, then:
 				else {
-					// Apply the role transition for an adopted higher term immediately (stepping down a superseded leader or switching a follower's followee) before either deferring behind a running commands-applier or evaluating out-of-band commit absorption.
+					// Apply the role transition for an adopted higher term immediately (stepping down a superseded leader or switching a follower's followee) before evaluating out-of-band commit absorption.
 					if fusionReport.isTermUpdated then thisStatefulRole.handleTermUpdated(primaryState1, Maybe(inquirerId))
-					// If the received snapshot is useful but not installed because the commands-applier is running, then wait it to finish and then restart. // TODO Is it necessary to signal the commands-applier to stop because whatever it is doing will be discarded?
-					if fusionReport.haveToWaitCommandApplier then {
-						decoupledCommandsApplierCompletion.transformWith(new sequencer.MonoTransformer[Unit, sequencer.Capture[AppendResult]] {
-							override def mapSuccess(dummy: Unit): sequencer.Capture[AppendResult] = {
-								maybeSnapshot.fold(currentRole.onAppendRecords(inquirerId, inquirerTerm, prevRecordIndex, prevRecordTerm, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)) { snapshot =>
-									currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
+					// None of the incoming records were adopted into `Workspace`; discard unconsumed command payloads now unless an earlier attempt already took ownership.
+					if !isBatchAlreadyConsumed && !fusionReport.isBatchConsumed then discardCommandRecordsQuietly(batch)
+					// Out-of-band commit absorption: even when the append is rejected (e.g., stale inquirer term or active leader role), Raft's Log Matching Property guarantees our prefix up to `leaderCommit` matches the sender's whenever our local term at `leaderCommit` equals `termAtLeaderCommit`. Advancing `commitIndex` here lets a newly elected higher-term leader or lagging node absorb prior-term commitments (such as an excluding configuration change) without waiting for a new-term quorum under Raft §5.4.2.
+					// Defer absorption on a Joining participant when a non-stale probe fails alignment with unseen suffix entries (`prevRecordIndex + batch.length > leaderCommit`), because those missing entries may contain a newer re-including electorate change that supersedes a historical excluding SoleElectorateChange at `leaderCommit`; rejecting lets the leader rewind and deliver the matching suffix first, while stale-term ghost probes continue absorbing immediately.
+					if leaderCommit > commitIndex
+						&& primaryState1.firstEmptyRecordIndex > leaderCommit
+						&& primaryState1.getRecordTermAt(leaderCommit) == termAtLeaderCommit
+						&& !(currentRole.ordinal == JOINING && inquirerTerm >= primaryState1.currentTerm && prevRecordIndex + batch.length > leaderCommit)
+					then {
+						val previousCommitIndex = commitIndex
+						commitIndex = leaderCommit
+						notifyListeners(_.onCommitIndexChanged(previousCommitIndex, leaderCommit, currentRole.ordinal, primaryState1.currentTerm))
+						currentRole match {
+							// Reconcile the leader's active electorate (transitioning to a ghost or vanishing ghost leader if excluded), apply committed commands, and drive remaining replication/retirement pipelines.
+							case leader: Leader => leader.onCommitIndexAbsorbed(primaryState1)
+							case _ =>
+								val electorate1 = deriveElectorateFrom(primaryState1)
+								if !electorate1.isBoundIncluded then {
+									// Transition to `Retiring` before building the rejection below so the response truthfully advertises `RETIRING` and `excludingElectorateIndex + 1`.
+									currentRole match {
+										case stateful: StatefulRole => stateful.retireDueToExclusion(primaryState1, electorate1)
+										case _ => ()
+									}
+								} else if decoupledCommandsApplierCompletion.isCompleted && currentRole.isInstanceOf[StatefulRole] then {
+									startApplyingCommittedCommands(primaryState1, mustInstallSnapshot = false)
 								}
+						}
+					}
+					currentRole match {
+						// Report `RETIRING` with `excludingElectorateIndex + 1` so the sender knows this peer already committed its exclusion and needs no further records.
+						case retiring: Retiring =>
+							sequencer.Keeper(AppendResult_Rejected(retiring.finalTerm, retiring.excludingElectorateIndex + 1, retiring.ordinal))
+						case _ =>
+							// This point is reached if either the inquirer's term is stale, earlier records are needed, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
+							val successOrIndexForNextAttempt: RecordIndex =
+								if primaryState1.firstEmptyRecordIndex < prevRecordIndex then primaryState1.firstEmptyRecordIndex // This happens when no snapshot was received and earlier records are needed. Tell the leader to start from the local log's first empty index.
+								else if prevRecordIndex + batch.length < primaryState1.logBufferOffset - 1L then primaryState1.firstEmptyRecordIndex // This happens when the batch fully predates the local latest snapshot. Suggesting firstEmptyRecordIndex helps the inquirer to jump to a verifiable point.
+								else if prevRecordIndex > 0L then prevRecordIndex // This happens when the terms do not match.
+								else 1L // This happens when the terms do not match at the first record of the log.
+							sequencer.Keeper(AppendResult_Rejected(primaryState1.currentTerm, successOrIndexForNextAttempt, currentRole.ordinal))
+					}
+				}
+			}
+
+
+			/** Applies committed [[CommandRecord]]s and installs persisted snapshots silently and in a decoupled manner until reaching [[commitIndex]].\
+			 * If a log replacement arrives while command application or snapshot installation is in flight, this process avoids reading mutated workspace state while persistence is pending, re-anchors on [[primaryStateFence]], installs the latest persisted snapshot (skipping obsolete log entries and superseded intermediate snapshots), and continues until caught up.\
+			 * Mutates [[PrimaryState]] via [[startLogCompaction]] when the compaction threshold is exceeded upon finishing application, preserving the Decoupled Mutation Contract.
+			 * @param primaryState0 the current causally anchored [[PrimaryState]].
+			 * @param mustInstallSnapshot instructs to reset the [[StateMachine]] state from the latest snapshot in the current [[Workspace]]. */
+			final def startApplyingCommittedCommands(primaryState0: PrimaryState, mustInstallSnapshot: Boolean)(using Trace.Context): Unit = {
+				assert(decoupledCommandsApplierCompletion.isCompleted)
+
+				val applierRun = new DecoupledApplierRun(primaryState0)
+				// Publish completion handle before starting so synchronous completions or re-entrant checks observe the active run.
+				decoupledCommandsApplierCompletion = applierRun
+				applierRun.start(mustInstallSnapshot)
+			}
+
+			/** Single-flight decoupled command and snapshot applier combining the completion [[sequencer.Captor]] with the [[sequencer.MonoObserver]] to avoid per-command heap allocations.\
+			 * Reads committed records from [[activePrimaryState]] strictly while `isLogReplacementInFlight` is false and no newer snapshot supersedes [[highestAppliedCommandIndex]], re-anchoring on [[primaryStateFence]] whenever a log replacement or snapshot installation completes.
+			 * @param initialPrimaryState the causally anchored [[PrimaryState]] captured when the applier started. */
+			private final class DecoupledApplierRun(initialPrimaryState: PrimaryState)(using Trace.Context)
+				extends sequencer.Captor[Unit]
+				with sequencer.MonoObserver[StateMachineResponse] { thisApplier =>
+
+				/** Current anchored [[PrimaryState]] used to read committed records; replaced strictly by [[reanchorAndContinue]]. */
+				private var activePrimaryState: PrimaryState = initialPrimaryState
+				/** Log index of the [[CommandRecord]] currently in flight inside [[StateMachine.applyClientCommand]]. */
+				private var inFlightCommandIndex: RecordIndex = 0L
+				/** Term of the [[CommandRecord]] currently in flight inside [[StateMachine.applyClientCommand]]. */
+				private var inFlightCommandTerm: Term = PRE_INIT
+				/** Borrowed [[ClientCommand]] currently in flight inside [[StateMachine.applyClientCommand]], or `null` when idle. */
+				private var inFlightCommand: ClientCommand | Null = null
+				/** Sequencer execution serial captured immediately before invoking [[StateMachine.applyClientCommand]] to bound synchronous recursion depth. */
+				private var previousExecutionSerial: Long = 0L
+				/** Consecutive synchronous command applications executed within the same sequencer turn. */
+				private var recursionDepth: Int = 0
+
+				/** Starts decoupled execution from either snapshot installation or tail command application.\
+				 * Re-anchors immediately if [[isLogReplacementInFlight]] is set so workspace reads never observe an unpersisted log reset.
+				 * @param mustInstallSnapshot when `true`, forces installation from [[PrimaryState.latestSnapshot]] before applying tail records. */
+				def start(mustInstallSnapshot: Boolean): Unit = {
+					if isLogReplacementInFlight then reanchorAndContinue(0)
+					else if mustInstallSnapshot || activePrimaryState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
+						startFromSnapshot(activePrimaryState.latestSnapshot.get, 0)
+					} else {
+						applyNextCommand()
+					}
+				}
+
+				/** Re-anchors on [[primaryStateFence]] after a concurrent log replacement or snapshot installation and dispatches the next applier step against the committed state.
+				 * @param snapshotInstallDepth count of consecutive synchronous snapshot installations used to bound stack depth. */
+				private def reanchorAndContinue(snapshotInstallDepth: Int): Unit = {
+					primaryStateFence.causalAnchor().triggerSync(new sequencer.MonoObserver[PrimaryState] {
+						override def onSuccess(anchoredState: PrimaryState): Unit = {
+							activePrimaryState = anchoredState
+							// currentRole may have transitioned to Retiring or Quiesced while awaiting the anchor.
+							if !currentRole.isInstanceOf[StatefulRole] then {
+								thisApplier.captureSync(())
+							} else if anchoredState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
+								val latestSnapshotData = anchoredState.latestSnapshot.get
+								if snapshotInstallDepth < MAX_RECURSION_DEPTH then {
+									startFromSnapshot(latestSnapshotData, snapshotInstallDepth)
+								} else {
+									// Yield a sequencer turn to keep stack depth O(1) when StateMachine.installSnapshot completes synchronously in a tight loop.
+									sequencer.run {
+										if currentRole.isInstanceOf[StatefulRole] then reanchorAndContinue(0)
+										else thisApplier.captureSync(())
+									}
+								}
+							} else if commitIndex > highestAppliedCommandIndex then {
+								recursionDepth = 0
+								applyNextCommand()
+							} else {
+								if highestAppliedCommandIndex - anchoredState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+								thisApplier.captureSync(())
+							}
+						}
+
+						override def onError(e: Throwable): Unit = {
+							if e.isInstanceOf[GracefullyReleased] then {
+								thisApplier.captureSync(())
+							} else {
+								// Storage.save failure already transitioned to Quiesced via coordinatingStorage; fail without installing any unpersisted snapshot.
+								Trace.error("Failure anchoring primary state in decoupled command applier:", e)
+								thisApplier.trapSync(e)
+							}
+						}
+					})
+				}
+
+				/** Installs `snapshotData` onto [[machine]] under borrow tracking and [[StateMachine.takeSnapshot]] serialization, then re-anchors to check for newer snapshots or tail commands.
+				 * @param snapshotData persisted [[SnapshotData]] to install.
+				 * @param snapshotInstallDepth current consecutive snapshot installation depth. */
+				private def startFromSnapshot(snapshotData: SnapshotData[ParticipantId], snapshotInstallDepth: Int): Unit = {
+					val snapshotSource = snapshotData.stateMachineSnapshot
+					// Borrow snapshotSource prior to any async wait so superseding replacements defer closing it until installation finishes.
+					beginSnapshotBorrow(snapshotSource)
+
+					/** Invokes [[StateMachine.installSnapshot]] for `snapshotSource`, releasing the borrow on synchronous throw, success, or failure. */
+					def invokeInstallSnapshot(): Unit = {
+						val installCapture = try {
+							machine.installSnapshot(snapshotSource)
+						} catch {
+							case NonFatal(e) =>
+								endSnapshotBorrow(snapshotSource)
+								Trace.error("Failure while starting snapshot installation on the state machine:", e)
+								become(Quiesced(Failure(e)))
+								thisApplier.trapSync(e)
+								return
+						}
+						installCapture.triggerSync(new sequencer.MonoObserver[Unit] {
+							override def onSuccess(a: Unit): Unit = {
+								endSnapshotBorrow(snapshotSource)
+								notifyListeners(_.onCommandApplied(snapshotData.lastIncludedRecordIndex, snapshotData.lastIncludedRecordTerm))
+								// highestAppliedCommandIndex is also read by handleAppendOutcome, Starting, and LogCompactionRun; update strictly after installSnapshot succeeds.
+								highestAppliedCommandIndex = snapshotData.lastIncludedRecordIndex
+								reanchorAndContinue(snapshotInstallDepth + 1)
 							}
 
-							override def mapError(e: Throwable): sequencer.Capture[AppendResult] = {
-								maybeSnapshot.foreach(_.stateMachineSnapshot.close())
-								if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
-								sequencer.Failed(e)
+							override def onError(e: Throwable): Unit = {
+								endSnapshotBorrow(snapshotSource)
+								Trace.error("Failure while or after installing a snapshot to the state machine:", e)
+								become(Quiesced(Failure(e)))
+								thisApplier.trapSync(e)
 							}
 						})
 					}
-					// Else, surely either the inquirer's term is stale, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
-					else {
-						// None of the incoming records were adopted into `Workspace`; discard unconsumed command payloads now unless an earlier attempt already took ownership.
-						if !isBatchAlreadyConsumed && !fusionReport.isBatchConsumed then discardCommandRecordsQuietly(batch)
-						// Out-of-band commit absorption: even when the append is rejected (e.g., stale inquirer term or active leader role), Raft's Log Matching Property guarantees our prefix up to `leaderCommit` matches the sender's whenever our local term at `leaderCommit` equals `termAtLeaderCommit`. Advancing `commitIndex` here lets a newly elected higher-term leader or lagging node absorb prior-term commitments (such as an excluding configuration change) without waiting for a new-term quorum under Raft §5.4.2.
-						if leaderCommit > commitIndex
-							&& primaryState1.firstEmptyRecordIndex > leaderCommit
-							&& primaryState1.getRecordTermAt(leaderCommit) == termAtLeaderCommit
-						then {
-							val previousCommitIndex = commitIndex
-							commitIndex = leaderCommit
-							notifyListeners(_.onCommitIndexChanged(previousCommitIndex, leaderCommit, currentRole.ordinal, primaryState1.currentTerm))
-							currentRole match {
-								// Reconcile the leader's active electorate (transitioning to a ghost or vanishing ghost leader if excluded), apply committed commands, and drive remaining replication/retirement pipelines.
-								case leader: Leader => leader.onCommitIndexAbsorbed(primaryState1)
-								case _ =>
-									val electorate1 = deriveElectorateFrom(primaryState1)
-									if !electorate1.isBoundIncluded then {
-										// Transition to `Retiring` before building the rejection below so the response truthfully advertises `RETIRING` and `excludingElectorateIndex + 1`.
-										currentRole match {
-											case stateful: StatefulRole => stateful.retireDueToExclusion(primaryState1, electorate1)
-											case _ => ()
-										}
-									} else if decoupledCommandsApplierCompletion.isCompleted && currentRole.isInstanceOf[StatefulRole] then {
-										startApplyingCommittedCommands(primaryState1, mustInstallSnapshot = false)
-									}
+
+					// Serialize against any in-flight StateMachine.takeSnapshot() before calling installSnapshot.
+					if inFlightTakeSnapshotCompletion.isPending then {
+						inFlightTakeSnapshotCompletion.triggerSync(new sequencer.MonoObserver[Unit] {
+							override def onSuccess(a: Unit): Unit = {
+								if !currentRole.isInstanceOf[StatefulRole] then {
+									endSnapshotBorrow(snapshotSource)
+									thisApplier.captureSync(())
+								} else if isBorrowedSnapshotRetired || isLogReplacementInFlight then {
+									// A newer snapshot superseded or is replacing this one while takeSnapshot was running; skip directly to re-anchoring.
+									endSnapshotBorrow(snapshotSource)
+									reanchorAndContinue(snapshotInstallDepth)
+								} else {
+									invokeInstallSnapshot()
+								}
 							}
+
+							override def onError(e: Throwable): Unit = {
+								endSnapshotBorrow(snapshotSource)
+								if !currentRole.isInstanceOf[StatefulRole] then {
+									thisApplier.captureSync(())
+								} else {
+									reanchorAndContinue(snapshotInstallDepth)
+								}
+							}
+						})
+					} else {
+						invokeInstallSnapshot()
+					}
+				}
+
+				/** Advances through committed non-command records in an iterative loop and dispatches the next committed [[CommandRecord]] to [[StateMachine.applyClientCommand]]. */
+				private def applyNextCommand(): Unit = {
+					// commitIndex can advance asynchronously via handleAppendOutcome or Leader.updateCommitIndex between iterations.
+					while highestAppliedCommandIndex < commitIndex do {
+						if !currentRole.isInstanceOf[StatefulRole] then {
+							thisApplier.captureSync(())
+							return
 						}
-						currentRole match {
-							// Report `RETIRING` with `excludingElectorateIndex + 1` so the sender knows this peer already committed its exclusion and needs no further records.
-							case retiring: Retiring =>
-								sequencer.Keeper(AppendResult_Rejected(retiring.finalTerm, retiring.excludingElectorateIndex + 1, retiring.ordinal))
+						// Abort log reads immediately if an in-flight or persisted log replacement invalidated activePrimaryState's offset.
+						if isLogReplacementInFlight || activePrimaryState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
+							reanchorAndContinue(0)
+							return
+						}
+						val indexOfCommandToApply = highestAppliedCommandIndex + 1
+						activePrimaryState.getRecordAt(indexOfCommandToApply) match {
+							case command: CommandRecord[ClientCommand] @unchecked =>
+								inFlightCommandIndex = indexOfCommandToApply
+								inFlightCommandTerm = command.term
+								inFlightCommand = command.command
+								previousExecutionSerial = sequencer.currentExecutionSerial
+								// Protect command from eager discard if a concurrent Workspace.resetLog evicts it while applyClientCommand is pending.
+								beginClientCommandBorrow(command.command)
+								val applyCapture = try {
+									machine.applyClientCommand(indexOfCommandToApply, command.command)
+								} catch {
+									case NonFatal(e) =>
+										inFlightCommand = null
+										endClientCommandBorrow(command.command)
+										Trace.error("Failure while starting command application on the state machine:", e)
+										become(Quiesced(Failure(e)))
+										thisApplier.trapSync(e)
+										return
+								}
+								// Return immediately after triggerSync because synchronous completion invokes onSuccess/onError inline.
+								applyCapture.triggerSync(thisApplier)
+								return
 							case _ =>
-								// This point is reached if either the inquirer's term is stale, earlier records are needed, the terms at prevRecordIndex do not match, the batch fully predates the local latest snapshot, or the cluster is in an illegal state with two leaders. So, respond with a rejection asking for earlier records, pointing to the first record that is missing.
-								val successOrIndexForNextAttempt: RecordIndex =
-									if primaryState1.firstEmptyRecordIndex < prevRecordIndex then primaryState1.firstEmptyRecordIndex // This happens when no snapshot was received and earlier records are needed. Tell the leader to start from the local log's first empty index.
-									else if prevRecordIndex + batch.length < primaryState1.logBufferOffset - 1L then primaryState1.firstEmptyRecordIndex // This happens when the batch fully predates the local latest snapshot. Suggesting firstEmptyRecordIndex helps the inquirer to jump to a verifiable point.
-									else if prevRecordIndex > 0L then prevRecordIndex // This happens when the terms do not match.
-									else 1L // This happens when the terms do not match at the first record of the log.
-								sequencer.Keeper(AppendResult_Rejected(primaryState1.currentTerm, successOrIndexForNextAttempt, currentRole.ordinal))
+								highestAppliedCommandIndex = indexOfCommandToApply
 						}
 					}
-				}
-			}
-
-
-			/** Applies committed [[CommandRecord]]s silently and in a decoupled manner until reaching [[commitIndex]].\
-			 * This method assumes that the [[PrimaryState]]'s log is not truncated while this method is running: log truncation must wait until the [[decoupledCommandsApplierCompletion]] is fulfilled.\
-			 * This method mutates the [[PrimaryState]] when the compaction threshold is reached upon finishing command application, but the mutation is done in a decoupled maneer to satisfry the Decoupled Mutation Contract.
-			 * @param primaryState0 the current [[PrimaryState]].
-			 * @param mustInstallSnapshot instructs to reset the [[StateMachine]]' state from the latest snapshot in the current [[Workspace]]. */
-			protected final def startApplyingCommittedCommands(primaryState0: PrimaryState, mustInstallSnapshot: Boolean)(using Trace.Context): Unit = {
-				assert(decoupledCommandsApplierCompletion.isCompleted)
-
-				val completionCovenant = sequencer.Captor[Unit]()
-				decoupledCommandsApplierCompletion = completionCovenant
-
-				def applyBehind(primaryState1: PrimaryState): Unit = {
-					applyCommittedCommands(primaryState1, Long.MaxValue, 0).triggerSync(new sequencer.MonoObserver[Unit] {
-						override def onSuccess(dummy: Unit): Unit = {
-							// If log compaction is needed, compact it in a decoupled way.
-							if highestAppliedCommandIndex - primaryState1.logBufferOffset > logCompactionThreshold && currentRole.isInstanceOf[StatefulRole] then startLogCompaction()
-							completionCovenant.captureSync(())
-						}
-
-						override def onError(e: Throwable): Unit = {
-							Trace.error("Failure while applying commands to the state machine:", e) // TODO create a test that covers this fatal case
-							become(Quiesced(Failure(e)))
-							completionCovenant.trapSync(e)
-						}
-					})
-				}
-
-				/** Resets the [[StateMachine]]' state from the latest snapshot in the log, and updates the [[highestAppliedCommandIndex]] accordingly.\
-				 * Also notifies about the command application to the [[PrimaryState]] observers. */
-				def startFromSnapshot(snapshotData: SnapshotData[ParticipantId]): Unit = {
-					val installCompletedCapture = for {
-						_ <- machine.installSnapshot(snapshotData.stateMachineSnapshot)
-						primaryState1 <- {
-							notifyListeners(_.onCommandApplied(snapshotData.lastIncludedRecordIndex, snapshotData.lastIncludedRecordTerm))
-							highestAppliedCommandIndex = snapshotData.lastIncludedRecordIndex
-							primaryStateFence.causalAnchor()
-						}
-					} yield applyBehind(primaryState1)
-					installCompletedCapture.triggerSync(new sequencer.MonoObserver[Unit] {
-						override def onSuccess(a: Unit): Unit = ()
-
-						override def onError(e: Throwable): Unit = {
-							Trace.error("Failure while or after installing a snapshot to the state machine:", e) // TODO create a test that covers this fatal case
-							become(Quiesced(Failure(e)))
-							completionCovenant.trapSync(e)
-						}
-					})
-				}
-
-				// If instructed to install the latest snapshot or the `highestAppliedCommandIndex` predates the latest snapshot, then reset the state machine's state with it and start applying the commands after the snapshot point.
-				if mustInstallSnapshot || primaryState0.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then startFromSnapshot(primaryState0.latestSnapshot.get)
-				// Otherwise, start applying the commands after the highest applied one.
-				else applyBehind(primaryState0)
-			}
-
-			/** Applies to the [[StateMachine]] the already committed but still not applied commands whose index is lower or equal to the provided bound.\
-			 * They are applied one after the other as long as the [[currentRole]] is stateful, assuming the log isn't truncated while this method is running.
-			 * @param primaryState any reference to an [[PrimaryState]] instance produced by [[primaryStateFence]]. It is not necessary it be the current, causally anchored one. It is used to read committed records, which don't mutate.
-			 * @param upTo the upper inclusive bound of [[RecordIndex]] to apply, together with [[commitIndex]]. */
-			private def applyCommittedCommands(primaryState: PrimaryState, upTo: RecordIndex, recursionDepth: Int)(using Trace.Context): sequencer.Capture[Unit] = {
-				val indexOfCommandToApply = highestAppliedCommandIndex + 1
-				if indexOfCommandToApply > upTo || indexOfCommandToApply > commitIndex then sequencer.Capture_unit
-				else {
-					primaryState.getRecordAt(indexOfCommandToApply) match {
-						case command: CommandRecord[ClientCommand] @unchecked =>
-							val previousExecutionSerial = sequencer.currentExecutionSerial
-							for {
-								smr <- machine.applyClientCommand(indexOfCommandToApply, command.command)
-								_ <- {
-									notifyListeners(_.onCommandApplied(indexOfCommandToApply, command.term))
-									highestAppliedCommandIndex = indexOfCommandToApply
-									currentRole.handleCommandRecordApplied(indexOfCommandToApply, smr)
-									// It is not necessary to have an updated primary state here because committed records are never mutated, and we are not mutating the primary state here. We only need to know if the current role is stateful.
-									if currentRole.isInstanceOf[StatefulRole] then {
-										if sequencer.currentExecutionSerial != previousExecutionSerial then applyCommittedCommands(primaryState, upTo, 0)
-										else if recursionDepth < MAX_RECURSION_DEPTH then applyCommittedCommands(primaryState, upTo, recursionDepth + 1)
-										else sequencer.Captor_defer(() => applyCommittedCommands(primaryState, upTo, 0))
-									} else sequencer.Capture_unit
-								}
-							} yield ()
-						case _ =>
-							highestAppliedCommandIndex = indexOfCommandToApply
-							applyCommittedCommands(primaryState, upTo, recursionDepth + 1)
+					if !currentRole.isInstanceOf[StatefulRole] then {
+						thisApplier.captureSync(())
+					} else if isLogReplacementInFlight || activePrimaryState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
+						reanchorAndContinue(0)
+					} else {
+						if highestAppliedCommandIndex - activePrimaryState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+						thisApplier.captureSync(())
 					}
 				}
+
+				/** Handles completion of [[StateMachine.applyClientCommand]], ending the command borrow, notifying listeners, and continuing tail application or re-anchoring on [[primaryStateFence]].
+				 * @param smr the [[StateMachineResponse]] returned for [[inFlightCommandIndex]]. */
+				override def onSuccess(smr: StateMachineResponse): Unit = {
+					val appliedIndex = inFlightCommandIndex
+					val appliedTerm = inFlightCommandTerm
+					val appliedCommand = inFlightCommand.nn
+					inFlightCommand = null
+					// End borrow before updating highestAppliedCommandIndex so any deferred eviction discards cleanly before further progress.
+					endClientCommandBorrow(appliedCommand)
+					notifyListeners(_.onCommandApplied(appliedIndex, appliedTerm))
+					highestAppliedCommandIndex = appliedIndex
+					currentRole.handleCommandRecordApplied(appliedIndex, smr)
+					// currentRole, isLogReplacementInFlight, and activePrimaryState.latestSnapshot may all have changed while applyClientCommand was in flight.
+					if !currentRole.isInstanceOf[StatefulRole] then {
+						thisApplier.captureSync(())
+					} else if isLogReplacementInFlight || activePrimaryState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
+						reanchorAndContinue(0)
+					} else if commitIndex > highestAppliedCommandIndex then {
+						if sequencer.currentExecutionSerial != previousExecutionSerial then {
+							recursionDepth = 0
+							applyNextCommand()
+						} else if recursionDepth < MAX_RECURSION_DEPTH then {
+							recursionDepth += 1
+							applyNextCommand()
+						} else {
+							recursionDepth = 0
+							sequencer.run { applyNextCommand() }
+						}
+					} else {
+						if highestAppliedCommandIndex - activePrimaryState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+						thisApplier.captureSync(())
+					}
+				}
+
+				/** Ends any active command borrow and quiesces this participant when [[StateMachine.applyClientCommand]] fails.
+				 * @param e the failure reported by [[StateMachine.applyClientCommand]]. */
+				override def onError(e: Throwable): Unit = {
+					val failedCommand = inFlightCommand
+					inFlightCommand = null
+					if failedCommand ne null then endClientCommandBorrow(failedCommand.nn)
+					Trace.error("Failure while applying commands to the state machine:", e)
+					become(Quiesced(Failure(e)))
+					thisApplier.trapSync(e)
+				}
 			}
 
-			/** Starts a process that compacts the log.
-			 * Assumes the [[machine]] supports calls to [[StateMachine.applyClientCommand]] while [[StateMachine.takeSnapshot]] is running.
-			 * @return a [[sequencer.Capture]] that yields the current [[PrimaryState]] with the log truncated. */
+			/** Starts a decoupled log-compaction run if no [[StateMachine.takeSnapshot]] execution is already in flight.\
+			 * Coordinates [[inFlightTakeSnapshotCompletion]] so [[StateMachine.installSnapshot]] never overlaps [[StateMachine.takeSnapshot]], and commits via conditional [[sequencer.CausalFence.advanceIfWith]] so compactions superseded by [[onInstallSnapshot]] close and discard their snapshots without failing on out-of-bounds truncation. */
 			protected final def startLogCompaction()(using Trace.Context): Unit = {
-				// Decouple the execution to avoid synchronous mutations of the primary state which would violating the "decoupled mutation contract".
+				if inFlightTakeSnapshotCompletion.isPending then return
+				// Decouple execution onto a dedicated sequencer turn to preserve the Decoupled Mutation Contract.
 				sequencer.run {
-					val completionCapture = for {
-						primaryState0 <- primaryStateFence.causalAnchor() // This anchor is necessary because highestAppliedCommandIndex is derived from the primary state.
-						lastIncludedIndex = highestAppliedCommandIndex - logRetentionAfterSnapshot.min(logCompactionThreshold)
-						snapshot <- {
-							Trace.trace(s"$boundParticipantId: Starting log compaction up to index $lastIncludedIndex at term ${primaryState0.currentTerm}.")
-							machine.takeSnapshot()
-						}
-						primaryState2 <- {
-							val compactor = new primaryStateFence.UnconditionalUpdater[PrimaryState] with sequencer.MonoObserver[PrimaryState] {
-								private var handedToPrimaryState: Boolean = false
+					if currentRole.isInstanceOf[StatefulRole] && inFlightTakeSnapshotCompletion.isCompleted then {
+						new LogCompactionRun().start()
+					}
+				}
+			}
 
-								override def update(primaryState1: PrimaryState): sequencer.Mono[PrimaryState] = {
-									val result = primaryState1.withLogTruncated(primaryState1.currentTerm, lastIncludedIndex, snapshot)
-									handedToPrimaryState = true
-									result
-								}
+			/** Single-flight decoupled log compaction runner implementing Hazard A-2 bounds verification and [[StateMachine.takeSnapshot]] serialization without closure-captured heap boxes. */
+			private final class LogCompactionRun(using Trace.Context)
+				extends primaryStateFence.Updater[PrimaryState]
+				with sequencer.MonoObserver[PrimaryState] { thisCompaction =>
 
-								override def onSuccess(primaryState2: PrimaryState): Unit = ()
+				/** Target last-included record index computed from [[highestAppliedCommandIndex]] after anchoring on [[primaryStateFence]]. */
+				private var lastIncludedIndex: RecordIndex = 0L
+				/** Snapshot byte source produced by [[StateMachine.takeSnapshot]], or `null` if not yet generated. */
+				private var compactionSnapshot: SnapshotByteSource | Null = null
+				/** Set `true` only once [[PrimaryState.withLogTruncated]] adopts [[compactionSnapshot]] into [[Workspace]] inside [[update]]. */
+				private var isCompactionAdopted: Boolean = false
 
-								override def onError(e: Throwable): Unit = {
-									if !handedToPrimaryState then snapshot.close()
+				/** Anchors on [[primaryStateFence]] to capture a consistent compaction bound before invoking [[StateMachine.takeSnapshot]]. */
+				def start(): Unit = {
+					primaryStateFence.causalAnchor().triggerSync(new sequencer.MonoObserver[PrimaryState] {
+						override def onSuccess(primaryState0: PrimaryState): Unit = {
+							// currentRole or inFlightTakeSnapshotCompletion may have changed while awaiting primaryStateFence.
+							if currentRole.isInstanceOf[StatefulRole] && inFlightTakeSnapshotCompletion.isCompleted then {
+								lastIncludedIndex = highestAppliedCommandIndex - logRetentionAfterSnapshot.min(logCompactionThreshold)
+								// Skip if a concurrent snapshot replacement already advanced past lastIncludedIndex or log retention leaves nothing to compact.
+								if lastIncludedIndex >= primaryState0.logBufferOffset && lastIncludedIndex > primaryState0.latestSnapshotLastIncludedRecordIndex then {
+									Trace.trace(s"$boundParticipantId: Starting log compaction up to index $lastIncludedIndex at term ${primaryState0.currentTerm}.")
+									val takeSnapshotCovenant = sequencer.Captor[Unit]()
+									// Publish takeSnapshotCovenant before calling takeSnapshot() so concurrent snapshot installation waits for capture completion.
+									inFlightTakeSnapshotCompletion = takeSnapshotCovenant
+									val takeCapture = try {
+										machine.takeSnapshot()
+									} catch {
+										case NonFatal(e) =>
+											takeSnapshotCovenant.captureSync(())
+											Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
+											become(Quiesced(Failure(e)))
+											return
+									}
+									takeCapture.triggerSync(new sequencer.MonoObserver[SnapshotByteSource] {
+										override def onSuccess(snapshot: SnapshotByteSource): Unit = {
+											compactionSnapshot = snapshot
+											// Settle inFlightTakeSnapshotCompletion immediately when takeSnapshot() finishes, prior to persistence, so queued snapshot installations are unblocked cleanly.
+											takeSnapshotCovenant.captureSync(())
+											primaryStateFence.advanceIfWith(thisCompaction).triggerSync(thisCompaction)
+										}
+
+										override def onError(e: Throwable): Unit = {
+											takeSnapshotCovenant.captureSync(())
+											if !e.isInstanceOf[GracefullyReleased] then {
+												Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
+												become(Quiesced(Failure(e)))
+											}
+										}
+									})
 								}
 							}
-							primaryStateFence.advanceWith(compactor).andThen(compactor)
 						}
-					} yield Trace.trace(s"$boundParticipantId: Compacted log up to index $lastIncludedIndex at term ${primaryState2.currentTerm}.")
-					completionCapture.triggerSyncCallbacks(
-						_ => (),
-						{
-							case _: GracefullyReleased =>
+
+						override def onError(e: Throwable): Unit = {
+							if e.isInstanceOf[GracefullyReleased] then {
 								Trace.debug(s"$boundParticipantId: Log compaction cancelled because workspace was gracefully released.")
-							case e =>
+							} else {
 								Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
 								become(Quiesced(Failure(e)))
+							}
 						}
-					)
+					})
+				}
+
+				/** Conditionally truncates the log prefix up to [[lastIncludedIndex]] inside [[primaryStateFence]] if no superseding snapshot replacement has already moved past it.
+				 * @param primaryState1 the committed [[PrimaryState]] observed when entering [[primaryStateFence]].
+				 * @return `Some` persistence capture when truncation proceeds, or [[Maybe.empty]] if superseded or exited. */
+				override def update(primaryState1: PrimaryState): Maybe[sequencer.Mono[PrimaryState]] = {
+					// Re-verify bounds inside primaryStateFence because an intervening onInstallSnapshot may have replaced the log past lastIncludedIndex while takeSnapshot() was running.
+					if currentRole.isInstanceOf[StatefulRole]
+						&& lastIncludedIndex >= primaryState1.logBufferOffset
+						&& lastIncludedIndex > primaryState1.latestSnapshotLastIncludedRecordIndex
+					then {
+						val saveCapture = primaryState1.withLogTruncated(primaryState1.currentTerm, lastIncludedIndex, compactionSnapshot.nn)
+						// Mark adopted only after withLogTruncated hands compactionSnapshot to Workspace so synchronous exceptions still close compactionSnapshot in onError.
+						isCompactionAdopted = true
+						Maybe(saveCapture)
+					} else Maybe.empty
+				}
+
+				/** Traces compaction completion or closes [[compactionSnapshot]] when [[update]] skipped compaction due to supersession or role exit.
+				 * @param primaryState2 the resulting [[PrimaryState]] after conditional fence advancement. */
+				override def onSuccess(primaryState2: PrimaryState): Unit = {
+					if isCompactionAdopted then {
+						Trace.trace(s"$boundParticipantId: Compacted log up to index $lastIncludedIndex at term ${primaryState2.currentTerm}.")
+					} else {
+						// Compaction was skipped due to role exit or superseding snapshot replacement; close the unadopted snapshot handle immediately.
+						if compactionSnapshot ne null then compactionSnapshot.nn.close()
+						Trace.trace(s"$boundParticipantId: Skipped stale log compaction up to index $lastIncludedIndex because log replacement moved past it.")
+					}
+				}
+
+				/** Closes any unadopted [[compactionSnapshot]] and quiesces on non-release compaction failures.
+				 * @param e the failure reported by [[primaryStateFence.advanceIfWith]]. */
+				override def onError(e: Throwable): Unit = {
+					// If advanceIfWith failed before withLogTruncated adopted compactionSnapshot (for example via GracefullyReleased), close the unadopted snapshot handle here.
+					if !isCompactionAdopted && (compactionSnapshot ne null) then compactionSnapshot.nn.close()
+					if e.isInstanceOf[GracefullyReleased] then {
+						Trace.debug(s"$boundParticipantId: Log compaction cancelled because workspace was gracefully released.")
+					} else {
+						Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
+						become(Quiesced(Failure(e)))
+					}
 				}
 			}
 
@@ -1522,18 +1846,18 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 			 * @param maybeLeaderId the identifier of the leader, if known. */
 			def handleTermUpdated(primaryState: PrimaryState, maybeLeaderId: Maybe[ParticipantId])(using Context): Unit = ()
 
-			/** Becomes [[Retiring]] after completing the pending work of the [[currentRole]].
-			 * Only the [[Leader]] role may have pending work as of this writting. See [[Leader.retireDueToExclusion]] */
+			/** Retires this participant after observing an active [[Electorate]] that excludes it.\
+			 * Transitions directly to [[Retiring]] when `excludingElectorate` is a [[SoleElectorate]] whose preceding electorate included this participant (requiring quiescence authorization), and transitions directly to [[Quiesced]] otherwise (when excluded by an earlier superseded change, never admitted as a [[Joining]] participant, or absent from a [[JointElectorate]]). Overridden by [[Leader.retireDueToExclusion]] for active leaders. */
 			def retireDueToExclusion(primaryState: PrimaryState, excludingElectorate: Electorate)(using Trace.Context): Unit = {
 				excludingElectorate match {
 					case sole: SoleElectorate =>
 						if sole.backingElectorateChange.oldParticipants.contains(boundParticipantId) then {
 							become(Retiring(primaryState.currentTerm, sole.term, sole.changeIndex, sole.members))
 						} else {
-							become(Quiesced(Success(s"Excluded by a configuration change compacted prior to active sole electorate at index ${sole.changeIndex}.")))
+							become(Quiesced(Success(s"Not a member of the active sole electorate at index ${sole.changeIndex} or its preceding electorate.")))
 						}
 					case joint: JointElectorate =>
-						become(Quiesced(Success(s"Excluded by a configuration change compacted prior to active joint electorate at index ${joint.changeIndex}.")))
+						become(Quiesced(Success(s"Not a member of the active joint electorate at index ${joint.changeIndex}.")))
 				}
 			}
 		}
@@ -1578,8 +1902,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				sequencer.Keeper(AppendResult_Rejected(PRE_INIT, Long.MaxValue, ordinal))
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
-				snapshot.stateMachineSnapshot.close()
+			/** Rejects inbound snapshot installations immediately while closing `snapshot` and discarding `batch` commands unless ownership was already transferred before re-dispatching to [[Quiesced]]. */
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false, isSnapshotAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
+				if !isSnapshotAlreadyConsumed then snapshot.stateMachineSnapshot.close()
 				if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 				sequencer.Keeper(AppendResult_Rejected(PRE_INIT, Long.MaxValue, ordinal))
 			}
@@ -1689,16 +2014,17 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				false
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			/** Evaluates an inbound snapshot installation against post-exclusion log entries, promoting back to [[Starting]] on re-inclusion or rejecting with the exclusion boundary while releasing unadopted payloads. */
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false, isSnapshotAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				// Check if the received records or the snapshot contain a later [[ElectorateChange]] that includes this participant.
 				if doesAnElectorateChangeExistIn(snapshot.lastIncludedRecordIndex + 1, batch)
 					|| snapshot.latestElectorateChangeIndex > excludingElectorateIndex && snapshot.latestElectorateChange.newParticipants.contains(boundParticipantId)
 				then {
-					// If yes, become starting and redirect the append records request to the new role.
-					become(Starting).onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
+					// If yes, become starting and redirect the install snapshot request to the new role.
+					become(Starting).onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed, isSnapshotAlreadyConsumed)
 				} else {
-					// If not, release snapshot, discard batch commands, and return a rejection.
-					snapshot.stateMachineSnapshot.close()
+					// If not, release snapshot if unadopted, discard batch commands if unconsumed, and return a rejection.
+					if !isSnapshotAlreadyConsumed then snapshot.stateMachineSnapshot.close()
 					if !isBatchAlreadyConsumed then discardCommandRecordsQuietly(batch)
 					sequencer.Keeper(AppendResult_Rejected(finalTerm, excludingElectorateIndex + 1, ordinal))
 				}
@@ -1721,7 +2047,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 		/** The behavior when the participant has the [[STARTING]] role. This is a transitory role during which the participant state is initialized.
 		 * When initialization is completed it transitions to the [[Isolated]] or [[Joining]] state. */
-		private final class Starting extends Role {
+		private final class Starting extends Role { thisStarting =>
 			override val ordinal: RoleOrdinal = STARTING
 			override val rank: ElectionRank = ElectionRank_from(STARTING)
 			/** Is fulfilled after initializing this [[ConsensusParticipant]] and becoming another [[Role]]: [[Joining]], [[Isolated]], or [[Quiesced]]. */
@@ -1731,65 +2057,121 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				Trace.step("Starting.onEnter") {
 					notifyListeners(_.onStarting(previous.ordinal))
 
+					/** Handles an unexpected startup failure while awaiting barriers, loading the workspace, or recovering the state-machine watermark.\
+					 * Transitions to [[Quiesced]] only if this [[Starting]] instance is still the [[currentRole]].
+					 * @param e the failure observed during startup. */
 					def handleStartupError(e: Throwable): Unit = {
 						Trace.error(s"$boundParticipantId: Unexpected error while loading the consensus-service's workspace or recovering state machine:", e)
-						become(Quiesced(Failure(e)))
+						if currentRole eq thisStarting then become(Quiesced(Failure(e)))
 						startingCompletedCovenant.captureSync(Maybe.empty)
 					}
 
-					storage.load.triggerSync(new sequencer.MonoObserver[WS] {
-						override def onSuccess(loadedWorkspace: WS): Unit = {
-							machine.recoverIndexOfLastAppliedCommand.triggerSync(new sequencer.MonoObserver[RecordIndex] {
-								override def onSuccess(recoveredHighestAppliedCommandIndex: RecordIndex): Unit = {
-									val primaryState = new PrimaryState(loadedWorkspace, coordinatingStorage, releaseWorkspaceCallback)
-									val indexOfLatestElectorateChange = primaryState.indexOfLatestElectorateChange
-									val snapshotCommitIndex = loadedWorkspace.latestSnapshot.fold(0L)(_.lastIncludedRecordIndex)
-									highestAppliedCommandIndex = recoveredHighestAppliedCommandIndex
-									commitIndex = recoveredHighestAppliedCommandIndex.max(snapshotCommitIndex)
-									if indexOfLatestElectorateChange == 0 then {
-										loadedWorkspace.setTermAndVote(PRE_INIT, Maybe.empty)
-										if maybeInitialParticipants.isDefined && !maybeInitialParticipants.get.contains(boundParticipantId) then {
+					// Await any prior workspace release, decoupled command/snapshot applier, and takeSnapshot execution before touching durable storage or StateMachine state.
+					val barrierCapture = for {
+						_ <- workspaceReleaseCompletion.reconcile
+						_ <- decoupledCommandsApplierCompletion.reconcile
+						_ <- inFlightTakeSnapshotCompletion.reconcile
+					} yield ()
+
+					barrierCapture.triggerSync(new sequencer.MonoObserver[Unit] {
+						override def onSuccess(dummy: Unit): Unit = {
+							// currentRole may have transitioned to Quiesced via quiesce() while awaiting the startup barrier.
+							if currentRole ne thisStarting then {
+								startingCompletedCovenant.captureSync(Maybe.empty)
+							} else {
+								// Separate invoking storage.load from triggerSync so synchronous non-fatal throws transition cleanly via handleStartupError.
+								val loadCapture =
+									try storage.load
+									catch {
+										case NonFatal(e) =>
+											handleStartupError(e)
+											return
+									}
+								loadCapture.triggerSync(new sequencer.MonoObserver[WS] {
+									override def onSuccess(loadedWorkspace: WS): Unit = {
+										if currentRole ne thisStarting then {
 											workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
-											become(Quiesced(Success(s"Start-up aborted because this ConsensusParticipant instance does not belong to the initial cluster-electorate.")))
 											startingCompletedCovenant.captureSync(Maybe.empty)
 										} else {
-											val isSeed = maybeInitialParticipants.isDefined
-											val newParticipants = maybeInitialParticipants.getOrElse(Set.empty)
-											val rulingElectorateChange = new JointElectorateChange[ParticipantId](PRE_INIT, "Initial-Electorate", Set.empty, newParticipants)
-											val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
-											latestDerivedElectorate = Maybe(electorate)
-											val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
-											notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, isSeed))
-											if isSeed then become(Isolated(primaryStateFence))
-											else become(Joining(primaryStateFence))
-											startingCompletedCovenant.captureSync(Maybe(primaryState))
-										}
-									} else {
-										val rulingElectorateChange = primaryState.latestElectorateChange.get match {
-											// If the top electorate change in the log is a sole-kind one, then the previous joint electorate change rules until the commitIndex crosses the index of the top sole-kind one.
-											case sec: SoleElectorateChange[ParticipantId] @unchecked =>
-												if commitIndex >= indexOfLatestElectorateChange then sec
-												else sec.recreateCouple
+											// Separate invoking recoverIndexOfLastAppliedCommand from triggerSync so synchronous non-fatal throws release loadedWorkspace and quiesce cleanly.
+											val recoverCapture =
+												try machine.recoverIndexOfLastAppliedCommand
+												catch {
+													case NonFatal(e) =>
+														// Schedule workspace release before calling handleStartupError because machine.recoverIndexOfLastAppliedCommand threw before PrimaryState took ownership.
+														workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+														handleStartupError(e)
+														return
+												}
+											recoverCapture.triggerSync(new sequencer.MonoObserver[RecordIndex] {
+												override def onSuccess(recoveredHighestAppliedCommandIndex: RecordIndex): Unit = {
+													if currentRole ne thisStarting then {
+														workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+														startingCompletedCovenant.captureSync(Maybe.empty)
+													} else {
+														val primaryState = new PrimaryState(loadedWorkspace, coordinatingStorage, releaseWorkspaceCallback, retireSnapshotSource, retireClientCommand)
+														val indexOfLatestElectorateChange = primaryState.indexOfLatestElectorateChange
+														val snapshotCommitIndex = loadedWorkspace.latestSnapshot.fold(0L)(_.lastIncludedRecordIndex)
+														highestAppliedCommandIndex = recoveredHighestAppliedCommandIndex
+														commitIndex = recoveredHighestAppliedCommandIndex.max(snapshotCommitIndex)
+														if indexOfLatestElectorateChange == 0 then {
+															loadedWorkspace.setTermAndVote(PRE_INIT, Maybe.empty)
+															if maybeInitialParticipants.isDefined && !maybeInitialParticipants.get.contains(boundParticipantId) then {
+																workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+																become(Quiesced(Success(s"Start-up aborted because this ConsensusParticipant instance does not belong to the initial cluster-electorate.")))
+																startingCompletedCovenant.captureSync(Maybe.empty)
+															} else {
+																val isSeed = maybeInitialParticipants.isDefined
+																val newParticipants = maybeInitialParticipants.getOrElse(Set.empty)
+																val rulingElectorateChange = new JointElectorateChange[ParticipantId](PRE_INIT, "Initial-Electorate", Set.empty, newParticipants)
+																val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
+																latestDerivedElectorate = Maybe(electorate)
+																val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
+																notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, isSeed))
+																if isSeed then become(Isolated(primaryStateFence))
+																else become(Joining(primaryStateFence))
+																startingCompletedCovenant.captureSync(Maybe(primaryState))
+															}
+														} else {
+															val rulingElectorateChange = primaryState.latestElectorateChange.get match {
+																// If the top electorate change in the log is a sole-kind one, then the previous joint electorate change rules until the commitIndex crosses the index of the top sole-kind one.
+																case sec: SoleElectorateChange[ParticipantId] @unchecked =>
+																	if commitIndex >= indexOfLatestElectorateChange then sec
+																	else sec.recreateCouple
 
-											// If the top electorate change in the log is a joint one, then it rules immediately.
-											case jec: JointElectorateChange[ParticipantId] @unchecked =>
-												jec
+																// If the top electorate change in the log is a joint one, then it rules immediately.
+																case jec: JointElectorateChange[ParticipantId] @unchecked =>
+																	jec
+															}
+															val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
+															latestDerivedElectorate = Maybe(electorate)
+															val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
+															notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, false))
+															if electorate.isBoundIncluded then become(Isolated(primaryStateFence))
+															else become(Joining(primaryStateFence))
+															// Eagerly start the applier when durable snapshot/log commits outpace the recovered watermark so crash recovery converges even on an idle cluster.
+															if commitIndex > highestAppliedCommandIndex && decoupledCommandsApplierCompletion.isCompleted then {
+																currentRole match {
+																	case stateful: StatefulRole => stateful.startApplyingCommittedCommands(primaryState, mustInstallSnapshot = false)
+																	case _ => ()
+																}
+															}
+															startingCompletedCovenant.captureSync(Maybe(primaryState))
+														}
+													}
+												}
+
+												override def onError(e: Throwable): Unit = {
+													workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
+													handleStartupError(e)
+												}
+											})
 										}
-										val electorate = Electorate_from(rulingElectorateChange, indexOfLatestElectorateChange, clusterBridge)
-										latestDerivedElectorate = Maybe(electorate)
-										val primaryStateFence = CausalFence[PrimaryState, sequencer.type](sequencer)(primaryState)
-										notifyListeners(_.onStarted(previous.ordinal, primaryState.currentTerm, rulingElectorateChange, false))
-										if electorate.isBoundIncluded then become(Isolated(primaryStateFence))
-										else become(Joining(primaryStateFence))
-										startingCompletedCovenant.captureSync(Maybe(primaryState))
 									}
-								}
 
-								override def onError(e: Throwable): Unit = {
-									workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
-									handleStartupError(e)
-								}
-							})
+									override def onError(e: Throwable): Unit = handleStartupError(e)
+								})
+							}
 						}
 
 						override def onError(e: Throwable): Unit = handleStartupError(e)
@@ -1822,10 +2204,11 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				} yield response
 			}
 
-			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
+			/** Defers inbound snapshot installation behind [[startingCompletedCovenant]] and delegates with `isBatchAlreadyConsumed` and `isSnapshotAlreadyConsumed` preserved once startup completes. */
+			override def onInstallSnapshot(inquirerId: ParticipantId, inquirerTerm: Term, snapshot: SnapshotData[ParticipantId], batch: IArray[Record], leaderCommit: RecordIndex, termAtLeaderCommit: Term, isBatchAlreadyConsumed: Boolean = false, isSnapshotAlreadyConsumed: Boolean = false)(using Trace.Context): sequencer.Capture[AppendResult] = {
 				for {
 					_ <- startingCompletedCovenant
-					response <- currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed)
+					response <- currentRole.onInstallSnapshot(inquirerId, inquirerTerm, snapshot, batch, leaderCommit, termAtLeaderCommit, isBatchAlreadyConsumed, isSnapshotAlreadyConsumed)
 				} yield response
 			}
 
@@ -2992,6 +3375,15 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							if isExcludedFromTarget then AO_IS_QUIESCED
 							else {
 								Trace.debug(s"$boundParticipantId: The replication response from quiesced peer $learnerId is treated as unreachable to await its restart.")
+								// If the peer transitioned to Quiesced during this probe and reported a concrete log boundary below our pessimistic baseline, rewind before scheduling backoff retries; terminal Quiesced replies report Long.MaxValue and leave pessimisticIndexOfNextRecordToSend unchanged.
+								val learnerFirstEmptyRecordIndex = result.firstEmptyRecordIndex
+								if learnerFirstEmptyRecordIndex < learnerProgress.pessimisticIndexOfNextRecordToSend then {
+									learnerProgress.pessimisticIndexOfNextRecordToSend = learnerFirstEmptyRecordIndex
+									val highestActual = learnerFirstEmptyRecordIndex - 1
+									if learnerProgress.highestRecordIndexKnownToBeAppended > highestActual then {
+										learnerProgress.highestRecordIndexKnownToBeAppended = highestActual
+									}
+								}
 								learnerProgress.optimisticIndexOfNextRecordToSend = learnerProgress.pessimisticIndexOfNextRecordToSend
 								AO_IS_UNREACHABLE
 							}
@@ -3058,17 +3450,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					awaiter.captureSync(primaryState0)
 				}
 
-				if (currentRole eq thisLeader) && commitIndex > highestAppliedCommandIndex then {
-					if decoupledCommandsApplierCompletion.isCompleted then {
-						startApplyingCommittedCommands(primaryState0, mustInstallSnapshot = false)
-					} else {
-						decoupledCommandsApplierCompletion.flatMap { _ =>
-							if (currentRole eq thisLeader) && commitIndex > highestAppliedCommandIndex && decoupledCommandsApplierCompletion.isCompleted then {
-								startApplyingCommittedCommands(primaryState0, mustInstallSnapshot = false)
-							}
-							sequencer.Capture_unit
-						}
-					}
+				// Start the decoupled applier if idle; an already-running DecoupledApplierRun re-checks commitIndex and latestSnapshot before completing.
+				if (currentRole eq thisLeader) && commitIndex > highestAppliedCommandIndex && decoupledCommandsApplierCompletion.isCompleted then {
+					startApplyingCommittedCommands(primaryState0, mustInstallSnapshot = false)
 				}
 
 				// Trigger abdication (in a decoupled maneer) if all the conditions become satisfied.
@@ -3121,9 +3505,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				})
 			}
 
-			/** @inheritdoc
-			 * Transitioning to [[Retiring]] after authorizing others to transition to the terminal [[QUIESCED]] state.\
-			 * "Vanished" means the new electorate has zero participants. In that case there will be no successor leader to authorize quiescence, so the current (ghost) leader must do it itself before retiring. */
+			/** Retires this [[Leader]] after observing an active [[Electorate]] that excludes it.
+			 * When `excludingElectorate` is a non-empty [[SoleElectorate]], transitions immediately to [[Retiring]] so the successor electorate can authorize quiescence. When `excludingElectorate` is an empty (vanishing) [[SoleElectorate]], no successor leader will exist to authorize quiescence, so this ghost leader first invokes [[authorizeQuiescenceTo]] for remaining peers and then self-authorizes and retires upon completion. When `excludingElectorate` is a [[JointElectorate]], transitions directly to [[Quiesced]]. */
 			override def retireDueToExclusion(primaryState: PrimaryState, excludingElectorate: Electorate)(using Trace.Context): Unit = {
 				excludingElectorate match {
 					case sole: SoleElectorate =>
@@ -3134,7 +3517,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						}
 
 					case joint: JointElectorate =>
-						become(Quiesced(Success(s"Excluded by a configuration change compacted prior to active joint electorate at index ${joint.changeIndex}.")))
+						become(Quiesced(Success(s"Not a member of the active joint electorate at index ${joint.changeIndex}.")))
 				}
 			}
 

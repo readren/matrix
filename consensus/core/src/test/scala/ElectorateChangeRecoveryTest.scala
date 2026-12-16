@@ -77,7 +77,7 @@ class ElectorateChangeRecoveryTest extends FunSuite {
 				val cut = (fromIndex - _logBufferOffset).toInt
 				if cut < logBuffer.size then logBuffer.takeInPlace(cut)
 			}
-			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 				logBuffer.clear()
 				logBuffer.addAll(tailRecords)
 				maybeLatestSnapshot = Maybe(snapshot)

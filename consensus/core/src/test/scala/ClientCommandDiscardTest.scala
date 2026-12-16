@@ -53,6 +53,12 @@ class ClientCommandDiscardTest extends FunSuite {
 		var nextSaveCapture: Maybe[sequencer.Capture[Unit]] = Maybe.empty
 		var nextRecoverCapture: Maybe[sequencer.Capture[RecordIndex]] = Maybe.empty
 		var nextTakeSnapshotCapture: Maybe[sequencer.Capture[SnapshotByteSource]] = Maybe.empty
+		/** Optional synchronous exception injected on the next [[testStorage.load]] call and cleared before throwing. */
+		var nextLoadThrow: Maybe[Throwable] = Maybe.empty
+		/** Optional synchronous exception injected on the next [[testStorage.save]] call and cleared before throwing. */
+		var nextSaveThrow: Maybe[Throwable] = Maybe.empty
+		/** Optional synchronous exception injected on the next [[testMachine.recoverIndexOfLastAppliedCommand]] call and cleared before throwing. */
+		var nextRecoverThrow: Maybe[Throwable] = Maybe.empty
 		var pendingApplyCaptors: ArrayBuffer[(RecordIndex, TrackedCommand, sequencer.Captor[StateMachineResponse])] = ArrayBuffer.empty
 		var autoCompleteApply: Boolean = true
 		var initialRecoveredAppliedIndex: RecordIndex = 0L
@@ -98,15 +104,15 @@ class ClientCommandDiscardTest extends FunSuite {
 			var _logBufferOffset: RecordIndex = 1L
 			var maybeLatestSnapshot: Maybe[SnapshotData[ParticipantId]] = Maybe.empty
 
-			/** Invokes [[discardClientCommand]] for each evicted [[CommandRecord]] whose command instance is not aliased in `retained`. */
-			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record]): Unit = {
+			/** Invokes `retire` for each unique evicted [[CommandRecord.command]] not aliased in `retained`. */
+			private def discardEvicted(evicted: IterableOnce[Record], retained: collection.Seq[Record], retire: ClientCommand => Unit = discardClientCommand): Unit = {
 				evicted.iterator.foreach {
 					case commandRecord: CommandRecord[ClientCommand] @unchecked =>
 						val stillRetained = retained.exists {
 							case retainedRecord: CommandRecord[ClientCommand] @unchecked => retainedRecord.command eq commandRecord.command
 							case _ => false
 						}
-						if !stillRetained then discardClientCommand(commandRecord.command)
+						if !stillRetained then retire(commandRecord.command)
 					case _ => ()
 				}
 			}
@@ -133,14 +139,12 @@ class ClientCommandDiscardTest extends FunSuite {
 					discardEvicted(evicted, retained)
 				}
 			}
-			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record]): Unit = {
+			override def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit = {
 				val evicted = logBuffer.toArray
 				logBuffer.clear()
 				logBuffer.addAll(tailRecords)
-				discardEvicted(evicted, tailRecords)
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				discardEvicted(evicted, tailRecords, retireEvictedCommand)
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 				_logBufferOffset = snapshot.lastIncludedRecordIndex + 1L
 			}
@@ -155,9 +159,7 @@ class ClientCommandDiscardTest extends FunSuite {
 					_logBufferOffset = newOffset
 					discardEvicted(evicted, logBuffer)
 				}
-				maybeLatestSnapshot.foreach { old =>
-					if old.stateMachineSnapshot ne snapshot.stateMachineSnapshot then old.stateMachineSnapshot.close()
-				}
+				// Superseded snapshots are retired post-persistence and borrow-safely by PrimaryState.
 				maybeLatestSnapshot = Maybe(snapshot)
 			}
 			override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = maybeLatestSnapshot
@@ -177,6 +179,10 @@ class ClientCommandDiscardTest extends FunSuite {
 		object testStorage extends Storage {
 			override def load: sequencer.Capture[TestWorkspace] = {
 				sequencer.checkWithin()
+				nextLoadThrow.foreach { err =>
+					nextLoadThrow = Maybe.empty
+					throw err
+				}
 				nextLoadCapture.fold(sequencer.Keeper(workspace)) { deferred =>
 					nextLoadCapture = Maybe.empty
 					deferred
@@ -184,6 +190,10 @@ class ClientCommandDiscardTest extends FunSuite {
 			}
 			override def save(ws: TestWorkspace): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
+				nextSaveThrow.foreach { err =>
+					nextSaveThrow = Maybe.empty
+					throw err
+				}
 				nextSaveCapture.fold(sequencer.Capture_unit) { deferred =>
 					nextSaveCapture = Maybe.empty
 					deferred
@@ -205,6 +215,10 @@ class ClientCommandDiscardTest extends FunSuite {
 
 			override def recoverIndexOfLastAppliedCommand: sequencer.Capture[RecordIndex] = {
 				sequencer.checkWithin()
+				nextRecoverThrow.foreach { err =>
+					nextRecoverThrow = Maybe.empty
+					throw err
+				}
 				nextRecoverCapture.fold(sequencer.Keeper(initialRecoveredAppliedIndex)) { deferred =>
 					nextRecoverCapture = Maybe.empty
 					deferred
@@ -475,7 +489,7 @@ class ClientCommandDiscardTest extends FunSuite {
 		assertEquals(h.discardCountOf(cmdA1), 0, "Committed cmdA1 remains in workspace")
 	}
 
-	test("onInstallSnapshot stale rejection, haveToWaitCommandApplier deferral, and log compaction") {
+	test("onInstallSnapshot stale rejection, non-blocking acceptance with borrow-deferred command discard, and log compaction") {
 		val h = new ParticipantHarness("n2", Maybe(Set("n1", "n2")), logCompactionThreshold = 3, retentionAfterSnapshot = 1)
 		h.onHowAreYouRpc = (_, _) => h.sequencer.Failed(new RuntimeException("offline"))
 		h.boot()
@@ -502,36 +516,36 @@ class ClientCommandDiscardTest extends FunSuite {
 		assertEquals(staleSnap.closeCount, 1)
 		assertEquals(h.discardCountOf(staleBatchCmd), 1)
 
-		// 2. Useful snapshot while commands applier is pending: defer without closing snapshot or discarding batch.
-		val deferredSnap = new h.TrackingSnapshotSource("deferred-snap")
-		val deferredTailCmd = new TrackedCommand("deferred-tail")
-		var deferredInstallRes: Try[AppendResult] = null
+		// 2. Useful snapshot while commands applier is pending on c2: accepts immediately, discards non-borrowed c3/c4, and defers c2 discard until applyClientCommand finishes.
+		val persistedSnap = new h.TrackingSnapshotSource("persisted-snap")
+		val tailCmd = new TrackedCommand("persisted-tail")
+		var installRes: Try[AppendResult] = null
 		h.sequencer.executeSequentially { () =>
 			h.inboundPort.onInstallSnapshot(
-				"n1", term(2), SnapshotData(10L, term(2), ec, 1L, deferredSnap), IArray(CommandRecord(term(2), deferredTailCmd)), 10L, term(2)
+				"n1", term(2), SnapshotData(10L, term(2), ec, 1L, persistedSnap), IArray(CommandRecord(term(2), tailCmd)), 10L, term(2)
 			).subscribeSync(new h.sequencer.MonoObserver[AppendResult] {
-				override def onSuccess(r: AppendResult): Unit = deferredInstallRes = Success(r)
-				override def onError(e: Throwable): Unit = deferredInstallRes = scala.util.Failure(e)
+				override def onSuccess(r: AppendResult): Unit = installRes = Success(r)
+				override def onError(e: Throwable): Unit = installRes = scala.util.Failure(e)
 			})
 		}
 		h.sequencer.walk()
-		assertEquals(deferredInstallRes, null, "InstallSnapshot must wait for running commands applier")
-		assertEquals(deferredSnap.closeCount, 0)
-		assertEquals(h.discardCountOf(deferredTailCmd), 0)
-		assertEquals(h.discardCountOf(c2), 0)
+		assert(installRes != null && installRes.isSuccess, s"InstallSnapshot must accept without waiting on running applier, got: $installRes")
+		assert(installRes.get.isInstanceOf[AppendResult_Accepted])
+		assertEquals(persistedSnap.closeCount, 0)
+		assertEquals(h.discardCountOf(tailCmd), 0)
+		assertEquals(h.discardCountOf(c2), 0, "Actively borrowed c2 must NOT be discarded while applyClientCommand is pending")
+		assertEquals(h.discardCountOf(c3), 1, "Non-borrowed evicted c3 must be discarded immediately")
+		assertEquals(h.discardCountOf(c4), 1, "Non-borrowed evicted c4 must be discarded immediately")
 
-		// Complete pending c2 apply -> deferred snapshot installs via resetLog, TestWorkspace discards c2, c3, c4 while preserving deferredTailCmd!
+		// Complete pending c2 apply -> borrow ends so deferred discard runs for c2 while preserving tailCmd and persistedSnap.
 		h.runOnSequencer {
 			h.pendingApplyCaptors.head._3.captureSync("done-c2")
 		}
-		assert(deferredInstallRes != null && deferredInstallRes.isSuccess)
-		assert(deferredInstallRes.get.isInstanceOf[AppendResult_Accepted])
 		assertEquals(h.discardCountOf(c2), 1)
-		assertEquals(h.discardCountOf(c3), 1)
-		assertEquals(h.discardCountOf(c4), 1)
-		assertEquals(h.discardCountOf(deferredTailCmd), 0)
+		assertEquals(h.discardCountOf(tailCmd), 0)
+		assertEquals(persistedSnap.closeCount, 0)
 
-		// 3. Automatic log compaction triggers TestWorkspace.truncatePrefix.
+		// 3. Automatic log compaction triggers TestWorkspace.truncatePrefix and retires persistedSnap once persistence settles.
 		h.autoCompleteApply = true
 		val k12 = new TrackedCommand("k12")
 		val k13 = new TrackedCommand("k13")
@@ -544,7 +558,8 @@ class ClientCommandDiscardTest extends FunSuite {
 				15L, term(2)
 			)
 		).get
-		assertEquals(h.discardCountOf(deferredTailCmd), 1)
+		assertEquals(persistedSnap.closeCount, 1, "Superseded persistedSnap must be closed once compaction persistence settles")
+		assertEquals(h.discardCountOf(tailCmd), 1)
 		assertEquals(h.discardCountOf(k12), 1)
 		assertEquals(h.discardCountOf(k13), 1)
 		assertEquals(h.discardCountOf(k14), 1)
@@ -679,7 +694,7 @@ class ClientCommandDiscardTest extends FunSuite {
 		assertEquals(queuedSnap.closeCount, 1)
 	}
 
-	test("decoupledCommandsApplierCompletion failure closes waiting onInstallSnapshot snapshot and discards its tail batch once") {
+	test("applyClientCommand failure after concurrent onInstallSnapshot quiesces, closes persisted snapshot, and discards borrowed command and tail batch once") {
 		val h = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
 		h.onHowAreYouRpc = (_, _) => h.sequencer.Failed(new RuntimeException("offline"))
 		h.boot()
@@ -692,32 +707,32 @@ class ClientCommandDiscardTest extends FunSuite {
 		).get
 		assertEquals(h.pendingApplyCaptors.size, 1)
 
-		val deferredSnap = new h.TrackingSnapshotSource("deferred-snap")
-		val deferredTailCmd = new TrackedCommand("deferred-tail")
+		val persistedSnap = new h.TrackingSnapshotSource("persisted-snap")
+		val tailCmd = new TrackedCommand("persisted-tail")
 		var installOutcome: Try[AppendResult] = null
 		h.sequencer.executeSequentially { () =>
 			h.inboundPort.onInstallSnapshot(
-				"n1", term(2), SnapshotData(10L, term(2), ec, 1L, deferredSnap), IArray(CommandRecord(term(2), deferredTailCmd)), 10L, term(2)
+				"n1", term(2), SnapshotData(10L, term(2), ec, 1L, persistedSnap), IArray(CommandRecord(term(2), tailCmd)), 10L, term(2)
 			).subscribeSync(new h.sequencer.MonoObserver[AppendResult] {
 				override def onSuccess(r: AppendResult): Unit = installOutcome = Success(r)
 				override def onError(e: Throwable): Unit = installOutcome = scala.util.Failure(e)
 			})
 		}
 		h.sequencer.walk()
-		assertEquals(installOutcome, null)
-		assertEquals(deferredSnap.closeCount, 0)
-		assertEquals(h.discardCountOf(deferredTailCmd), 0)
+		assert(installOutcome != null && installOutcome.isSuccess && installOutcome.get.isInstanceOf[AppendResult_Accepted])
+		assertEquals(persistedSnap.closeCount, 0)
+		assertEquals(h.discardCountOf(tailCmd), 0)
+		assertEquals(h.discardCountOf(c2), 0, "Actively borrowed c2 must remain alive until applyClientCommand settles")
 
-		// Fail in-flight command application -> decoupledCommandsApplierCompletion traps, releasing workspace and closing deferred InstallSnapshot resources.
+		// Fail in-flight command application -> DecoupledApplierRun ends borrow for c2 and traps, triggering deferred Workspace.release closing persistedSnap and discarding tailCmd.
 		h.runOnSequencer {
 			h.pendingApplyCaptors.head._3.trapSync(new RuntimeException("state machine failure"))
 		}
 		assertEquals(h.participant.getRoleOrdinal, QUIESCED)
 		assertEquals(h.releasedWorkspaceCount, 1)
 		assertEquals(h.discardCountOf(c2), 1)
-		assert(installOutcome != null && installOutcome.isFailure)
-		assertEquals(deferredSnap.closeCount, 1)
-		assertEquals(h.discardCountOf(deferredTailCmd), 1)
+		assertEquals(persistedSnap.closeCount, 1)
+		assertEquals(h.discardCountOf(tailCmd), 1)
 	}
 
 	test("Starting failure on storage.load and recoverIndexOfLastAppliedCommand discards queued requests and releases loaded workspace") {
@@ -811,5 +826,89 @@ class ClientCommandDiscardTest extends FunSuite {
 			snapCaptor.captureSync(compactionSnap)
 		}
 		assertEquals(compactionSnap.closeCount, 1, "Unadopted snapshot from cancelled compaction must be closed instead of leaked")
+	}
+
+	test("synchronous exceptions thrown by Storage.save, Storage.load, and StateMachine.recoverIndexOfLastAppliedCommand quiesce cleanly without resource leaks") {
+		val ec = SoleElectorateChange[String](term(1), "ec", term(1), Set("n1", "n2"), Set("n1", "n2"))
+
+		// 1. Storage.save throws synchronously during onInstallSnapshot while applyClientCommand is borrowing c2 and priorSnap is in workspace.
+		val h0 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
+		h0.onHowAreYouRpc = (_, _) => h0.sequencer.Failed(new RuntimeException("offline"))
+		h0.boot()
+
+		val priorSnap = new h0.TrackingSnapshotSource("prior-snap")
+		val c2 = new TrackedCommand("c2-borrowed")
+		h0.autoCompleteApply = false
+		val setupRes = h0.captureResult(
+			h0.inboundPort.onInstallSnapshot("n1", term(1), SnapshotData(5L, term(1), ec, 1L, priorSnap), IArray(CommandRecord(term(1), c2)), 6L, term(1))
+		).get
+		assert(setupRes.isInstanceOf[AppendResult_Accepted])
+		assertEquals(h0.pendingApplyCaptors.size, 1)
+		assertEquals(priorSnap.closeCount, 0)
+
+		val adoptedSnap = new h0.TrackingSnapshotSource("adopted-snap")
+		val tailCmd = new TrackedCommand("adopted-tail")
+		h0.nextSaveThrow = Maybe(new RuntimeException("sync save throw"))
+		val installOutcome = h0.captureResult(
+			h0.inboundPort.onInstallSnapshot("n1", term(2), SnapshotData(10L, term(2), ec, 1L, adoptedSnap), IArray(CommandRecord(term(2), tailCmd)), 10L, term(2))
+		)
+		assert(installOutcome.isFailure, s"Expected onInstallSnapshot failure on synchronous save throw, got $installOutcome")
+		assertEquals(h0.participant.getRoleOrdinal, QUIESCED, "coordinatingStorage.save must quiesce participant on synchronous throw")
+		assertEquals(priorSnap.closeCount, 1, "Displaced prior snapshot must close once after save settlement failure")
+		assertEquals(h0.releasedWorkspaceCount, 0, "Workspace.release must stay deferred until active applyClientCommand borrow settles")
+		assertEquals(adoptedSnap.closeCount, 0)
+		assertEquals(h0.discardCountOf(c2), 0)
+
+		// Finish active applyClientCommand -> DecoupledApplierRun discards borrowed c2 and unblocks deferred Workspace.release().
+		h0.runOnSequencer {
+			h0.pendingApplyCaptors.head._3.captureSync("ok-c2")
+		}
+		assertEquals(h0.releasedWorkspaceCount, 1)
+		assertEquals(h0.discardCountOf(c2), 1)
+		assertEquals(adoptedSnap.closeCount, 1)
+		assertEquals(h0.discardCountOf(tailCmd), 1)
+
+		val followUp0 = h0.captureResult(
+			h0.inboundPort.onAppendRecords("n1", term(2), 10L, term(2), IArray.empty, 10L, term(2))
+		).get
+		followUp0 match {
+			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
+			case other => fail(s"Expected QUIESCED rejection after synchronous save throw, got $other")
+		}
+
+		// 2. Storage.load throws synchronously during Starting.handleEnter -> quiesces without hanging queued requests.
+		val h1 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
+		h1.nextLoadThrow = Maybe(new RuntimeException("sync load throw"))
+		h1.boot()
+		assertEquals(h1.participant.getRoleOrdinal, QUIESCED)
+		assertEquals(h1.releasedWorkspaceCount, 0)
+
+		val followUp1 = h1.captureResult(
+			h1.inboundPort.onAppendRecords("n1", term(1), 0L, PRE_INIT, IArray.empty, 0L, PRE_INIT)
+		).get
+		followUp1 match {
+			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
+			case other => fail(s"Expected QUIESCED rejection after synchronous load throw, got $other")
+		}
+
+		// 3. StateMachine.recoverIndexOfLastAppliedCommand throws synchronously after Storage.load -> releases loaded workspace and quiesces.
+		val h2 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
+		val preloadedSnap = new h2.TrackingSnapshotSource("preloaded-snap")
+		val preloadedCmd = new TrackedCommand("preloaded-cmd")
+		h2.workspace.resetLog(SnapshotData(1L, term(1), ec, 1L, preloadedSnap), IArray(CommandRecord(term(1), preloadedCmd)))
+		h2.nextRecoverThrow = Maybe(new RuntimeException("sync recover throw"))
+		h2.boot()
+		assertEquals(h2.participant.getRoleOrdinal, QUIESCED)
+		assertEquals(h2.releasedWorkspaceCount, 1)
+		assertEquals(preloadedSnap.closeCount, 1)
+		assertEquals(h2.discardCountOf(preloadedCmd), 1)
+
+		val followUp2 = h2.captureResult(
+			h2.inboundPort.onAppendRecords("n1", term(1), 0L, PRE_INIT, IArray.empty, 0L, PRE_INIT)
+		).get
+		followUp2 match {
+			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
+			case other => fail(s"Expected QUIESCED rejection after synchronous recover throw, got $other")
+		}
 	}
 }

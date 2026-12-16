@@ -90,62 +90,30 @@ class ConsensusPlaygroundServer(val port: Int = 8080) {
 		def cmd(t: Int, s: Int) = CommandRecord(t.asInstanceOf[Term], TestClientCommand(s, "c-1"))
 
 		// Leader p-0
+		e.node(0).storage.seedDurableState(
+			term = 8.asInstanceOf[Term],
+			records = IArray(
+				initConfig,
+				cmd(1, 2),
+				cmd(1, 3),
+				cmd(4, 4),
+				cmd(4, 5),
+				cmd(5, 6),
+				cmd(5, 7),
+				cmd(6, 8),
+				cmd(6, 9),
+				cmd(6, 10)
+			)
+		)
 		val m0 = e.node(0).storage.savedMemory
-		m0.currentTerm = 8.asInstanceOf[Term]
-		m0.logBuffer.clear()
-		m0.appendRecord(initConfig)
-		m0.appendRecord(cmd(1, 2))
-		m0.appendRecord(cmd(1, 3))
-		m0.appendRecord(cmd(4, 4))
-		m0.appendRecord(cmd(4, 5))
-		m0.appendRecord(cmd(5, 6))
-		m0.appendRecord(cmd(5, 7))
-		m0.appendRecord(cmd(6, 8))
-		m0.appendRecord(cmd(6, 9))
-		m0.appendRecord(cmd(6, 10))
 
 		// Followers a-f
-		val mA = e.node(1).storage.savedMemory
-		mA.currentTerm = 6.asInstanceOf[Term]
-		mA.logBuffer.clear()
-		for i <- 1 to 9 do mA.appendRecord(m0.getRecordAt(i))
-
-		val mB = e.node(2).storage.savedMemory
-		mB.currentTerm = 4.asInstanceOf[Term]
-		mB.logBuffer.clear()
-		for i <- 1 to 4 do mB.appendRecord(m0.getRecordAt(i))
-
-		val mC = e.node(3).storage.savedMemory
-		mC.currentTerm = 6.asInstanceOf[Term]
-		mC.logBuffer.clear()
-		for i <- 1 to 10 do mC.appendRecord(m0.getRecordAt(i))
-		mC.appendRecord(cmd(6, 11))
-
-		val mD = e.node(4).storage.savedMemory
-		mD.currentTerm = 7.asInstanceOf[Term]
-		mD.logBuffer.clear()
-		for i <- 1 to 10 do mD.appendRecord(m0.getRecordAt(i))
-		mD.appendRecord(cmd(7, 11))
-		mD.appendRecord(cmd(7, 12))
-
-		val mE = e.node(5).storage.savedMemory
-		mE.currentTerm = 4.asInstanceOf[Term]
-		mE.logBuffer.clear()
-		for i <- 1 to 3 do mE.appendRecord(m0.getRecordAt(i))
-		mE.appendRecord(cmd(4, 4))
-		mE.appendRecord(cmd(4, 5))
-		mE.appendRecord(cmd(4, 6))
-		mE.appendRecord(cmd(4, 7))
-
-		val mF = e.node(6).storage.savedMemory
-		mF.currentTerm = 3.asInstanceOf[Term]
-		mF.logBuffer.clear()
-		for i <- 1 to 3 do mF.appendRecord(m0.getRecordAt(i))
-		mF.appendRecord(cmd(2, 4))
-		mF.appendRecord(cmd(2, 5))
-		mF.appendRecord(cmd(2, 6))
-		mF.appendRecord(cmd(3, 7))
-		mF.appendRecord(cmd(3, 8))
+		e.node(1).storage.seedDurableState(term = 6.asInstanceOf[Term], records = m0.getRecordsBetween(1, 10))
+		e.node(2).storage.seedDurableState(term = 4.asInstanceOf[Term], records = m0.getRecordsBetween(1, 5))
+		e.node(3).storage.seedDurableState(term = 6.asInstanceOf[Term], records = m0.getRecordsBetween(1, 11) :+ cmd(6, 11))
+		e.node(4).storage.seedDurableState(term = 7.asInstanceOf[Term], records = m0.getRecordsBetween(1, 11) ++ IArray(cmd(7, 11), cmd(7, 12)))
+		e.node(5).storage.seedDurableState(term = 4.asInstanceOf[Term], records = m0.getRecordsBetween(1, 4) ++ IArray(cmd(4, 4), cmd(4, 5), cmd(4, 6), cmd(4, 7)))
+		e.node(6).storage.seedDurableState(term = 3.asInstanceOf[Term], records = m0.getRecordsBetween(1, 4) ++ IArray(cmd(2, 4), cmd(2, 5), cmd(2, 6), cmd(3, 7), cmd(3, 8)))
 
 		e.startNode(0)
 		e.startNode(1)
@@ -158,33 +126,11 @@ class ConsensusPlaygroundServer(val port: Int = 8080) {
 		val initConfig = JointElectorateChange[NodeId](1.asInstanceOf[Term], "cfg-0", Set.empty, e.defaultInitialParticipants)
 		def cmd(t: Int, s: Int) = CommandRecord(t.asInstanceOf[Term], TestClientCommand(s, "c-1"))
 
-		val m0 = e.node(0).storage.savedMemory
-		m0.currentTerm = 3.asInstanceOf[Term]
-		m0.logBuffer.clear()
-		m0.appendRecord(initConfig)
-		m0.appendRecord(cmd(2, 2))
-
-		val m1 = e.node(1).storage.savedMemory
-		m1.currentTerm = 2.asInstanceOf[Term]
-		m1.logBuffer.clear()
-		m1.appendRecord(initConfig)
-		m1.appendRecord(cmd(2, 2))
-
-		val m2 = e.node(2).storage.savedMemory
-		m2.currentTerm = 1.asInstanceOf[Term]
-		m2.logBuffer.clear()
-		m2.appendRecord(initConfig)
-
-		val m3 = e.node(3).storage.savedMemory
-		m3.currentTerm = 1.asInstanceOf[Term]
-		m3.logBuffer.clear()
-		m3.appendRecord(initConfig)
-
-		val m4 = e.node(4).storage.savedMemory
-		m4.currentTerm = 3.asInstanceOf[Term]
-		m4.logBuffer.clear()
-		m4.appendRecord(initConfig)
-		m4.appendRecord(cmd(3, 2))
+		e.node(0).storage.seedDurableState(term = 3.asInstanceOf[Term], records = IArray(initConfig, cmd(2, 2)))
+		e.node(1).storage.seedDurableState(term = 2.asInstanceOf[Term], records = IArray(initConfig, cmd(2, 2)))
+		e.node(2).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(initConfig))
+		e.node(3).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(initConfig))
+		e.node(4).storage.seedDurableState(term = 3.asInstanceOf[Term], records = IArray(initConfig, cmd(3, 2)))
 
 		e.startNode(0)
 		e.startNode(1)
@@ -210,26 +156,13 @@ class ConsensusPlaygroundServer(val port: Int = 8080) {
 
 		val snap = new SnapshotData[NodeId](5, 1.asInstanceOf[Term], initConfig, 1, BufferByteSource(snapshotData))
 
-		val m0 = e.node(0).storage.savedMemory
-		m0.currentTerm = 1.asInstanceOf[Term]
-		m0.maybeLatestSnapshot = Maybe(snap)
-		m0._logBufferOffset = 6
-		m0.logBuffer.clear()
-		m0.appendRecord(cmd(1, 6))
+		e.node(0).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(cmd(1, 6)), snapshot = Maybe(snap))
 
-		e.node(0).machine.highestAppliedCommandIndex = 5
-		e.node(2).machine.highestAppliedCommandIndex = 5
+		e.node(0).machine.seedAppliedWatermark(5)
+		e.node(2).machine.seedAppliedWatermark(5)
 
-		val m2 = e.node(2).storage.savedMemory
-		m2.currentTerm = 1.asInstanceOf[Term]
-		m2.maybeLatestSnapshot = Maybe(snap)
-		m2._logBufferOffset = 6
-		m2.logBuffer.clear()
-		m2.appendRecord(cmd(1, 6))
-
-		val m1 = e.node(1).storage.savedMemory
-		m1.currentTerm = 1.asInstanceOf[Term]
-		m1.logBuffer.clear()
+		e.node(2).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray(cmd(1, 6)), snapshot = Maybe(snap))
+		e.node(1).storage.seedDurableState(term = 1.asInstanceOf[Term], records = IArray.empty[Record])
 
 		e.startAllNodes()
 	}

@@ -140,7 +140,7 @@ class ConsensusEnvironmentTest extends FunSuite {
 		env.startAllNodes()
 
 		// Configure p-0 to gate persistence at record index 1
-		env.node(0).autoSucceedUntilRecordIndex = 1
+		env.updateDynamicSettings(autoSucceedUntilRecordIndex = Some(1), targetNode = Some(0))
 
 		// Submit command to p-0
 		val h1 = env.submitClientCommand(0, 1)
@@ -164,7 +164,7 @@ class ConsensusEnvironmentTest extends FunSuite {
 		assertEquals(env.storage.pendingPersistenceOperations.size, 0)
 
 		// Restore auto-persistence threshold so subsequent saves proceed
-		env.node(0).autoSucceedUntilRecordIndex = Long.MaxValue
+		env.updateDynamicSettings(autoSucceedUntilRecordIndex = Some(Long.MaxValue), targetNode = Some(0))
 
 		// Now replication proceeds
 		env.runAllNodesUntilIdle()
@@ -531,5 +531,117 @@ class ConsensusEnvironmentTest extends FunSuite {
 		// p-2's HAY query is still pending
 		val remainingHay = env.network.pendingPackets.filter(_.rpc.isInstanceOf[ConsensusRpc.HowAreYou])
 		assertEquals(remainingHay.size, 1)
+	}
+
+	test("async storage load, save, release, state machine operations, and crash discard") {
+		val env = new ConsensusEnvironment(
+			clusterSize = 3,
+			logCompactionThreshold = 2,
+			initialLogRetentionAfterSnapshot = 0,
+			localIoPolicy = LocalIoPolicy.AlwaysAsync
+		)
+		env.startAllNodes()
+
+		// Storage.load must be queued asynchronously for every node on startup
+		assertEquals(env.storage.pendingLifecycleOperations.count(_.kind == StorageLifecycleOperationKind.Load), 3)
+		assert(!env.stateMachine.hasPendingOperations)
+
+		// Complete Load on p-0 and advance it: RecoverIndexOfLastAppliedCommand must queue asynchronously
+		assert(env.storage.completeNextOperation(0))
+		env.runNodeUntilIdle(0)
+		assertEquals(env.stateMachine.pendingOperationsFor(0).map(_.kind), List(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand))
+
+		// Complete startup on all nodes
+		assert(env.storage.completeNextOperation(1))
+		assert(env.storage.completeNextOperation(2))
+		// Counters verifying that every asynchronous Recover, Apply, TakeSnapshot, and Release kind executes at least once before quiescence.
+		var observedRecover = 0
+		var observedApply = 0
+		var observedTakeSnapshot = 0
+		var observedRelease = 0
+
+		/** Steps all nodes, completes pending storage saves/lifecycle ops and state machine ops, and delivers in-flight packets until idle or `maxSteps` iterations elapse.\
+		 * @param maxSteps maximum drain iterations before returning control to the caller. */
+		def drainCluster(maxSteps: Int = 500): Unit = {
+			var steps = 0
+			while steps < maxSteps && (
+				env.allNodes.exists(_.stepDoer.hasPendingTasks) ||
+					env.network.pendingPackets.nonEmpty ||
+					env.storage.hasPendingOperations ||
+					env.stateMachine.hasPendingOperations
+			) do {
+				steps += 1
+				env.runAllNodesUntilIdle()
+				env.storage.pendingPersistenceOperations.foreach(op => env.storage.completeStorageSave(op.opId))
+				env.storage.pendingLifecycleOperations.foreach { op =>
+					if op.kind == StorageLifecycleOperationKind.Release then observedRelease += 1
+					env.storage.completeLifecycleOperation(op.opId)
+				}
+				env.stateMachine.pendingOperations.foreach { op =>
+					op.kind match {
+						case StateMachineOperationKind.RecoverIndexOfLastAppliedCommand => observedRecover += 1
+						case StateMachineOperationKind.ApplyClientCommand(_, _) => observedApply += 1
+						case StateMachineOperationKind.TakeSnapshot => observedTakeSnapshot += 1
+						case StateMachineOperationKind.InstallSnapshot => ()
+					}
+					env.stateMachine.completeOperation(op.opId)
+				}
+				env.network.pendingPackets.foreach(p => env.network.deliverNext(p.source, p.destination))
+				env.runAllNodesUntilIdle()
+			}
+		}
+
+		drainCluster()
+		assertEquals(observedRecover, 3)
+
+		// Submit commands to drive election, ApplyClientCommand, and log compaction TakeSnapshot
+		val h1 = env.submitClientCommand(targetNode = 0, client = 1)
+		drainCluster()
+		val ClientCommandStatus.Processed(_, res1) = env.clientCommandStatus(h1.commandId): @unchecked
+		assertEquals(res1, 1)
+		assert(observedApply >= 1)
+
+		val leaderId = env.allNodes.find(n => env.nodeRole(n.myId) == "LEADER").map(_.myId).getOrElse(NodeId("p-0"))
+		val h2 = env.submitClientCommand(targetNode = leaderId, client = 1)
+		drainCluster()
+		val ClientCommandStatus.Processed(_, res2) = env.clientCommandStatus(h2.commandId): @unchecked
+		assertEquals(res2, 2)
+		assert(observedTakeSnapshot >= 1)
+
+		// Initiate graceful shutdown and verify Workspace.release is queued via SimulatedStorageSubsystem
+		val shutdownTarget = env.allNodes.find(n => env.nodeRole(n.myId) == "LEADER").map(_.myId).getOrElse(NodeId("p-0"))
+		val shutdownHandle = env.submitElectorateChange(targetNode = shutdownTarget, desiredParticipants = Set.empty[NodeId])
+		var shutdownSteps = 0
+		while shutdownSteps < 200 && (!env.oracle.areAllNodesQuiesced || env.storage.hasPendingOperations || env.stateMachine.hasPendingOperations) do {
+			shutdownSteps += 1
+			drainCluster(maxSteps = 50)
+			if !env.oracle.areAllNodesQuiesced then {
+				env.clock.advanceTime(1000)
+				env.clock.pendingWakeUps.foreach(w => env.clock.triggerWakeUp(w.tokenId))
+			}
+		}
+		assert(env.electorateChangeStatus(shutdownHandle.requestId).isInstanceOf[ElectorateChangeStatus.Completed])
+		assert(env.oracle.areAllNodesQuiesced)
+		assertEquals(observedRelease, 3)
+		env.oracle.checkNoResourceLeaks()
+
+		// Verify crashNode discards both pending storage lifecycle and pending state machine operations
+		val crashEnv = new ConsensusEnvironment(
+			clusterSize = 3,
+			localIoPolicy = LocalIoPolicy.AlwaysAsync
+		)
+		crashEnv.startAllNodes()
+		assert(crashEnv.storage.hasPendingOperationsFor(0))
+		crashEnv.crashNode(0)
+		assert(!crashEnv.storage.hasPendingOperationsFor(0))
+		assert(!crashEnv.stateMachine.hasPendingOperationsFor(0))
+
+		// Verify StateMachine.recover is queued after crash + restart when Load finishes
+		crashEnv.restartNode(0)
+		assert(crashEnv.storage.completeNextOperation(0))
+		crashEnv.runNodeUntilIdle(0)
+		assertEquals(crashEnv.stateMachine.pendingOperationsFor(0).map(_.kind), List(StateMachineOperationKind.RecoverIndexOfLastAppliedCommand))
+		crashEnv.crashNode(0)
+		assert(!crashEnv.stateMachine.hasPendingOperationsFor(0))
 	}
 }

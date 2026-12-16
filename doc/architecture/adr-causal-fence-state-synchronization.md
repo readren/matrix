@@ -3,7 +3,7 @@ type: "Decision"
 title: "CausalFence and the Decoupled Mutation Contract"
 description: "Architectural decision and specification for safe, non-blocking sequential state mutation using CausalFence."
 tags: [ "design-history", "concurrency", "consensus", "sequencer" ]
-timestamp: "2026-12-04T01:10:00Z"
+timestamp: "2026-12-15T16:15:00Z"
 ---
 
 # ADR: CausalFence and the Decoupled Mutation Contract
@@ -33,6 +33,8 @@ By attaching continuations synchronously to the `Capture` returned by `advance`,
 - **Temporal Window of Causal Validity:** A state reference yielded by the fence or passed into an execution scope is temporally valid *only within the synchronous execution block directly attached to that operation*. Crossing an
   asynchronous boundary or suspension point (e.g., awaiting an external RPC, a timer, or an unanchored asynchronous effect) yields the execution context, allowing interleaved tasks to advance the fence. Upon resuming past an asynchronous
   suspension, all previously held state references are temporally invalidated and poisoned; execution must explicitly re-anchor via `causalAnchor()` before accessing state or driving downstream transitions.
+- **CompletionObserver Causal Window Boundaries:** A `CompletionObserver` passed to `causalAnchor` is registered as the first subscriber on the fresh anchor link (prior to returning that link to the caller or queuing subsequent steps), so under `Captor`'s strict FIFO dispatch it always runs inside the anchored causal window before any subsequently subscribed consumer or queued downstream transition executes. By contrast, a `CompletionObserver` passed to a speculative update's rollback accessor executes uniformly post-dispatch for both `ROLLBACK_APPLIED` and `ROLLBACK_IGNORED`—after all direct subscribers of the speculative step's `Capture` and any synchronously triggered downstream transitions have run. Inside that rollback observer, callers can check `RollbackAccessor.isSettledAtFenceTail` (evaluating `(committed eq stepCapture) && isEmpty`) to determine whether no subsequent fence transition or anchor has started yet (the tail of that step's causal window, after its direct subscribers).
+- **Monotonic Committed-Link Advancement on Speculative Rollback:** An applied speculative rollback advances the fence's committed link to the rolled-back step immediately rather than waiting for the abandoned speculative computation to settle, ensuring fence emptiness and committed-state queries reflect the restored state immediately while late completions from the abandoned computation or later ignored rollback calls are barred from regressing the committed link across subsequent transitions.
 
 ### 2. The Decoupled Mutation Contract (An Asymmetric Performance Decision)
 
