@@ -3,8 +3,12 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-15T16:15:00Z"
+timestamp: "2026-12-16T21:15:21Z"
 ---
+
+## [2026-12-16T21:15:21Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 1.V (`Per-Peer In-Flight Append Backpressure & Domain Result ADT`) to document implicit log-range batch consolidation into a single `AppendRecords` RPC while per-peer in-flight appends are saturated, contrasted with per-command local `Workspace` persistence.
 
 ## [2026-12-15T16:15:00Z]
 

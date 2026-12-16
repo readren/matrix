@@ -3,7 +3,7 @@ type: "Concept"
 title: "Lazy Raft Consensus Protocol Specification"
 description: "Specification of the reactive, heartbeat-less single-group consensus state machine, covering role lifecycles, on-demand elections, dynamic membership, log compaction, and causal state synchronization."
 tags: [ "user-guide", "consensus", "sequencer" ]
-timestamp: "2026-12-14T23:30:00Z"
+timestamp: "2026-12-16T21:15:21Z"
 ---
 
 # Lazy Raft Consensus Protocol Specification
@@ -116,6 +116,8 @@ Quiescence authorization ensures that a retiring participant does not shut down 
   wrappers.
 - **Backpressure Deferral Invariant:** Deferring an append request due to in-flight backpressure emits a `SkippedDueToBackpressure` domain result. Processing `SkippedDueToBackpressure` is a strict no-op on peer progress state, leaving
   pessimistic and optimistic replication indices completely unchanged.
+- **Implicit Log-Range Batch Consolidation Under Backpressure:** The leader does not maintain a separate pending-command batch queue for replication. While per-peer emissions are deferred at or above `maxInFlightAppendsPerPeer` (or while an unreachable-peer retry timer is active), the leader continues adopting incoming client commands into its local log without advancing that peer's optimistic next-send index; once an in-flight append settles and opens a slot (or the retry timer fires), the replication driver slices the entire contiguous range from the peer's preserved next-send index through the current log tail into a single `AppendRecords` batch (or falls back to `InstallSnapshot` with trailing records if log compaction has overtaken that index).
+- **Per-Command Local Persistence Granularity:** Batch consolidation applies solely to outbound peer replication RPCs; the leader still appends and persists each incoming client command individually through `CausalFence`-serialized `Workspace` saves before driving replication pipelines.
 
 ---
 

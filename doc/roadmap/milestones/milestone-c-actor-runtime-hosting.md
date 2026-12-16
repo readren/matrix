@@ -6,7 +6,7 @@ status: "TODO"
 progress_percentage: 0
 target_modules: ["nexus/core", "consensus"]
 prerequisites: ["single-group-consensus-engine"]
-timestamp: "2026-12-07T21:25:00Z"
+timestamp: "2026-12-16T19:14:00Z"
 ---
 
 # Milestone C: Actor Runtime Supervised Hosting (`consensus` &harr; `nexus/core`)
@@ -17,9 +17,8 @@ timestamp: "2026-12-07T21:25:00Z"
 
 ## 1. Objective & Architectural Value
 
-- **Objective**: Package the consensus participant into a supervised actant within `nexus/core` using the Component Definition Module (CDM) pattern.
-- **Architectural Value**: Formalizes lifecycle management, failure supervision, message mailboxes, and quiescence handling for consensus participants as first-class citizens of the Matrix actor runtime. Bridges consensus execution to the
-  actant supervision tree.
+- **Objective**: Package the consensus participant into a supervised lifecycle host actant within `nexus/core` using the Component Definition Module (CDM) pattern.
+- **Architectural Value**: Formalizes lifecycle management, failure supervision, coordinated teardown, and quiescence handling for consensus participants as first-class citizens of the Matrix actor runtime, bridging consensus execution to the actant supervision tree while keeping client command submission decoupled via `ClusterCommandClientSdm`.
 
 ---
 
@@ -27,14 +26,14 @@ timestamp: "2026-12-07T21:25:00Z"
 
 ### In-Scope
 
-- **Consensus Actant Behavior**: Create an actant behavior (`Behavior` in `nexus/core`) wrapping `ConsensusParticipantSdm`.
-- **Command Ingress Protocol**: Implement client command queuing through actant mailboxes (`Inqueue`, `Receptor`) with backpressure control.
-- **Supervision & Failure Handling**: Map consensus crash/quiescence events (`onQuiesced`, persistent storage exceptions) to actant supervisor directives (`Restart`, `Stop`, `Escalate`).
-- **Supervision Test Suite**: Validate actant supervision tree behavior under simulated consensus crashes and restarts.
+- **Consensus Actant Behavior**: Create a lifecycle-focused actant behavior (`Behavior` in `nexus/core`) wrapping `ConsensusParticipantSdm`, binding `ConsensusParticipantSdm.sequencer` to the hosting `Actant.doer` and restricting its mailbox protocol to Nexus `Signal`s and internal lifecycle/fault events.
+- **Supervision & Failure Handling**: Map consensus crash and quiescence events (`onBecameQuiesced`, persistent storage exceptions, unrecoverable bridge faults) to actant supervisor directives (`Restart`, `Stop`, `Escalate`) and deterministic teardown (`ClusterBridge.removeBound()`, `Workspace`, and `StateMachine` cleanup).
+- **Supervision Test Suite**: Validate actant supervision tree behavior under simulated consensus crashes, quiescence, restarts, and cascading teardown.
 
 ### Out-of-Scope
 
 - Network serialization (handled in Milestone M-A).
+- Client command routing, retries, and submission (handled directly by client actants via `ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm`, or a hybrid local-shortcut `CommandClientTransport`, rather than through `ConsensusParticipantActant`'s mailbox).
 - Multi-raft sharding coordination (handled in Milestone M-D).
 
 ---
@@ -48,18 +47,17 @@ timestamp: "2026-12-07T21:25:00Z"
 
 ## 4. Detailed Work Breakdown
 
-- [ ] Design actant message protocol for client command submission and consensus lifecycle control.
-- [ ] Implement `ConsensusParticipantActant` behavior module in `nexus/core`.
-- [ ] Connect actant mailbox reception to `ConsensusParticipant` command submission within the sequencer.
-- [ ] Implement supervision hooks translating quiescence and unrecoverable storage failures to actant lifecycle directives.
-- [ ] Implement unit and integration tests verifying actant supervision, restart, and graceful teardown.
+- [ ] Design the narrow lifecycle and supervision protocol for `ConsensusParticipantActant` (Nexus `Signal`s and internal consensus lifecycle/fault events only; no `ClientCommand` mailbox ingress).
+- [ ] Implement `ConsensusParticipantActant` behavior module in `nexus/core` binding `ConsensusParticipantSdm.sequencer` to the hosting `Actant.doer`.
+- [ ] Implement supervision hooks translating quiescence (`onBecameQuiesced`) and unrecoverable storage or bridge failures to actant lifecycle directives and deterministic resource cleanup.
+- [ ] Implement unit and integration tests verifying actant supervision, restart, quiescence handling, and graceful teardown.
 
 ---
 
 ## 5. Acceptance Criteria & Verification
 
 1. Consensus participants can be spawned, supervised, and stopped through `Nexus` and `ActantCore` APIs.
-2. Inbound messages to the actant mailbox preserve strict single-threaded sequencing without blocking the host worker thread.
+2. Lifecycle signals and consensus state transitions share the hosting actant's single-threaded `doer` (`sequencer`) without blocking the host worker thread, while client command submission remains decoupled via `ClusterCommandClientSdm`.
 3. Unhandled persistence failures cleanly trigger actant supervisor recovery strategies without leaking file handles or memory.
 
 ---
@@ -70,3 +68,4 @@ timestamp: "2026-12-07T21:25:00Z"
 - [Service and Component Definition Module (SDM/CDM) Patterns](../../architecture/adr-component-definition-module-pattern.md)
 - [ActantCore Source Code](file:///C:/Projects/tools/matrix/nexus/core/src/main/scala/core/ActantCore.scala)
 - [Nexus Source Code](file:///C:/Projects/tools/matrix/nexus/core/src/main/scala/core/Nexus.scala)
+- [ClusterCommandClientSdm Source Code](file:///C:/Projects/tools/matrix/consensus/core/src/main/scala/ClusterCommandClientSdm.scala)

@@ -3,13 +3,15 @@ type: "Log"
 title: "Matrix Roadmap Modification Log"
 description: "Changelog recording milestone state transitions, dependency adjustments, and roadmap scope evolutions."
 tags: ["roadmap", "log"]
-timestamp: "2026-12-07T21:25:00Z"
+timestamp: "2026-12-16T23:08:00Z"
 ---
 
 # Matrix Roadmap Modification Log
 
 This log chronicles modifications, status transitions, and scope definitions across the Matrix architectural roadmap.
 
+- 2026-12-16: Updated Milestone B (`doc/roadmap/milestones/milestone-b-durable-storage-engine.md`) and Milestone D (`doc/roadmap/milestones/milestone-d-multi-raft-sharding.md`) to adopt a shard-tagged (`shardId`), multiplexed group-commit WAL architecture from day one in M-B (providing cross-shard `fsync` amortization for M-D without storage rewrites or changes to `consensus/core`), and created the dedicated `doc/roadmap/backlog-consensus-optimizations.md` (`C-OPT`, `[DEFERRED]`) backlog—linked from the Section 4 Milestone Status Dashboard and Section 5 of `doc/roadmap/index.md` and Milestone M-B's Out-of-Scope section—tracking intra-shard leader command batching and opt-in `persistedIndex` persistence pipelining (`PipelinedStorage <: Storage`).
+- 2026-12-16: Revised Milestone C (`doc/roadmap/milestones/milestone-c-actor-runtime-hosting.md`) to narrow `ConsensusParticipantActant` strictly to lifecycle and supervision hosting, removing mailbox-based client command ingress in favor of `ClusterCommandClientSdm`.
 - 2026-12-07: Aligned the ADR link title in `doc/roadmap/index.md` and `doc/roadmap/milestones/milestone-c-actor-runtime-hosting.md` with `Service and Component Definition Module (SDM/CDM) Patterns`.
 
 - 2026-12-05: Removed the deferred `Doer.Capture`-based `ClusterClient` variant (`SequencedClusterClient`) entry from Section 5 of `doc/roadmap/index.md` after removing `ClusterClient` from production code in favor of the `Doer`-confined `ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm` and `ClusterAdminClientSdm` / `Nio2ClusterAdminClientSdm` modules.

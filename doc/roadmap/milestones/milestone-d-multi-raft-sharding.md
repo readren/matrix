@@ -6,7 +6,7 @@ status: "BLOCKED"
 progress_percentage: 0
 target_modules: ["consensus", "nexus/*"]
 prerequisites: ["M-A", "M-B", "M-C"]
-timestamp: "2026-10-31T15:45:00Z"
+timestamp: "2026-12-16T22:55:00Z"
 ---
 
 # Milestone D: Multi-Raft Sharding & Control Plane Coordinator
@@ -29,9 +29,9 @@ timestamp: "2026-10-31T15:45:00Z"
 
 - **Global Control Raft**: Dedicated consensus group managing the global shard directory, node membership, and topology versioning.
 - **Total Routing Replication**: Propagate shard placement tables to all cluster nodes, enabling Zero-RTT direct routing to authoritative shard leaders.
-- **Node-Level Shard Coordinator**: Local coordinator running on each cluster node managing the lifecycle of dormant vs. active Lazy Raft instances.
+- **Node-Level Shard Coordinator**: Local coordinator running on each cluster node managing the lifecycle of dormant vs. active Lazy Raft instances and binding shard `DurableWorkspace` / `DurableStorage` handles to the shard-multiplexed, group-committing WAL engine delivered in [Milestone M-B](milestone-b-durable-storage-engine.md) (achieving cross-shard `fsync` amortization with zero changes to `consensus/core`).
 - **Reactive "First-Stitch" Activation**: Implement on-demand shard activation that pauses arriving client commands on leaderless shards and executes them immediately upon new leader coronation.
-- **Shard Blast Radius Isolation**: Verify that partitions, heavy I/O load, or failures within Shard A do not impact concurrent operation of Shard B.
+- **Shard Blast Radius Isolation**: Verify that partitions, heavy I/O load, or failures within Shard A do not impact concurrent operation of Shard B, supporting physical isolation of the shared Raft WAL device from co-located `StateMachine` database storage so DB compactions do not induce Raft `fsync` stalls.
 
 ### Out-of-Scope
 
@@ -43,7 +43,7 @@ timestamp: "2026-10-31T15:45:00Z"
 
 - **Upstream Prerequisites**:
     - Milestone M-A: Physical Network Transport Bridge (enables multi-node RPC replication).
-    - Milestone M-B: Durable Co-located Storage Engine (enables shard persistence and crash recovery).
+    - Milestone M-B: Durable Co-located Storage Engine (enables shard-tagged WAL persistence, cross-shard `fsync` group commit, and crash recovery).
     - Milestone M-C: Actor Runtime Supervised Hosting (enables thousands of shard actants in memory).
 - **Downstream Dependents**: Production Multi-Raft Application Framework release.
 

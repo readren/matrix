@@ -3,7 +3,7 @@ type: "Index"
 title: "Matrix System Architecture Roadmap"
 description: "Central dashboard, architectural alignment matrix, gap analysis, dependency graph, and milestone tracker for transitioning Matrix to a production-grade Multi-Raft application runtime."
 tags: [ "roadmap", "index", "consensus", "cluster", "nexus" ]
-timestamp: "2026-12-07T21:25:00Z"
+timestamp: "2026-12-16T23:08:00Z"
 ---
 
 # Matrix System Architecture Roadmap
@@ -79,6 +79,7 @@ graph TD
 | **M-C**      | Actor Runtime Supervised Hosting    | `nexus/core`, `consensus`                    | `[TODO]`             | Single-Group Consensus Engine (Passed)            | [Specification](milestones/milestone-c-actor-runtime-hosting.md)    |
 | **M-D**      | Multi-Raft Sharding & Control Plane | `consensus`, `nexus/*`                       | `[BLOCKED]`          | Milestones M-A, M-B, and M-C                      | [Specification](milestones/milestone-d-multi-raft-sharding.md)      |
 | **T-OPT**    | Transport Optimization & Cleanup    | `common`, `nexus/cluster`, `consensus/nio2-*`| `[DEFERRED]`         | Milestone M-A (Passed); non-blocking for M-B/C/D  | [Backlog](backlog-transport-optimizations.md)                       |
+| **C-OPT**    | Consensus & Storage Write Optimizations | `consensus/core`, `consensus`            | `[DEFERRED]`         | Milestone M-B (Passed); non-blocking for M-B/C/D  | [Backlog](backlog-consensus-optimizations.md)                       |
 
 ---
 
@@ -87,6 +88,7 @@ graph TD
 This section catalogs architectural enhancements, specialized adapters, and convenience features that provide concrete performance, ergonomics, or determinism advantages under advanced deployment topologies, but are deferred until concrete consumer components require them:
 
 - **Consensus Snapshot Concurrency Governor & Elastic Transport Streaming Pool**: Relocated alongside Optimization `O8` (`Pooled ByteSink.Allocator`) into the [Transport Optimization & Cleanup Backlog](backlog-transport-optimizations.md) so multi-shard concurrency governance ( $K$ concurrent transfers) and node-wide direct/heap buffer pooling are designed together once Multi-Raft sharding (`M-D`) establishes shard concurrency bounds.
+- **Profiling-Driven Consensus Write Optimizations (Intra-Shard Command Batching & Opt-In `persistedIndex` Pipelining)**: Relocated into the [Consensus & Storage Write Optimization Backlog](backlog-consensus-optimizations.md) (`C-OPT`) so `consensus/core` retains its single-watermark `Storage.save` durability contract through Milestones M-B and M-D while keeping both single-shard optimizations cleanly tracked as post-M-B/M-D profiling-driven candidates.
 
 ---
 
