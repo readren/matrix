@@ -51,7 +51,7 @@ trait ClusterAdminClientSdm extends ParticipantIdentityCdm {
 
 	/** Required transport, deadline, and backoff delegate interface specifying the network and timing capabilities that [[ClusterAdminClient]] requires from the instance returned by [[newAdminClientTransport]].\
 	 * Each [[ClusterAdminClient]] owns one dedicated [[AdminClientTransport]] delegate for its entire lifetime and invokes all methods on this trait strictly on [[sequencer]].\
-	 * Implementations must never block [[sequencer]] and must complete returned [[sequencer.Capture]] instances and invoke [[scheduleBackoff]] callbacks strictly on [[sequencer]]. */
+	 * Implementations must never block [[sequencer]], must complete returned [[sequencer.Capture]] instances and invoke [[scheduleBackoff]] callbacks strictly on [[sequencer]], and must never throw synchronously from [[sequencer.Capture]]-returning methods (reporting all operational failures via a failed [[sequencer.Capture]]). */
 	trait AdminClientTransport {
 		/** Determines the end-to-end [[RequestDeadline]] for an electorate reconfiguration request submitted now, applying the transport's configured timeout policy against its private clock.\
 		 * Invoked strictly on [[sequencer]] once per submission; implementations may lazily initialize or start non-blocking timer state on invocation. The deadline encoding, time units, and underlying clock or timer mechanism remain private to the transport implementation.

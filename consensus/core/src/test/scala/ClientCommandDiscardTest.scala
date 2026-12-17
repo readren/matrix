@@ -53,12 +53,6 @@ class ClientCommandDiscardTest extends FunSuite {
 		var nextSaveCapture: Maybe[sequencer.Capture[Unit]] = Maybe.empty
 		var nextRecoverCapture: Maybe[sequencer.Capture[RecordIndex]] = Maybe.empty
 		var nextTakeSnapshotCapture: Maybe[sequencer.Capture[SnapshotByteSource]] = Maybe.empty
-		/** Optional synchronous exception injected on the next [[testStorage.load]] call and cleared before throwing. */
-		var nextLoadThrow: Maybe[Throwable] = Maybe.empty
-		/** Optional synchronous exception injected on the next [[testStorage.save]] call and cleared before throwing. */
-		var nextSaveThrow: Maybe[Throwable] = Maybe.empty
-		/** Optional synchronous exception injected on the next [[testMachine.recoverIndexOfLastAppliedCommand]] call and cleared before throwing. */
-		var nextRecoverThrow: Maybe[Throwable] = Maybe.empty
 		var pendingApplyCaptors: ArrayBuffer[(RecordIndex, TrackedCommand, sequencer.Captor[StateMachineResponse])] = ArrayBuffer.empty
 		var autoCompleteApply: Boolean = true
 		var initialRecoveredAppliedIndex: RecordIndex = 0L
@@ -179,10 +173,6 @@ class ClientCommandDiscardTest extends FunSuite {
 		object testStorage extends Storage {
 			override def load: sequencer.Capture[TestWorkspace] = {
 				sequencer.checkWithin()
-				nextLoadThrow.foreach { err =>
-					nextLoadThrow = Maybe.empty
-					throw err
-				}
 				nextLoadCapture.fold(sequencer.Keeper(workspace)) { deferred =>
 					nextLoadCapture = Maybe.empty
 					deferred
@@ -190,10 +180,6 @@ class ClientCommandDiscardTest extends FunSuite {
 			}
 			override def save(ws: TestWorkspace): sequencer.Capture[Unit] = {
 				sequencer.checkWithin()
-				nextSaveThrow.foreach { err =>
-					nextSaveThrow = Maybe.empty
-					throw err
-				}
 				nextSaveCapture.fold(sequencer.Capture_unit) { deferred =>
 					nextSaveCapture = Maybe.empty
 					deferred
@@ -215,10 +201,6 @@ class ClientCommandDiscardTest extends FunSuite {
 
 			override def recoverIndexOfLastAppliedCommand: sequencer.Capture[RecordIndex] = {
 				sequencer.checkWithin()
-				nextRecoverThrow.foreach { err =>
-					nextRecoverThrow = Maybe.empty
-					throw err
-				}
 				nextRecoverCapture.fold(sequencer.Keeper(initialRecoveredAppliedIndex)) { deferred =>
 					nextRecoverCapture = Maybe.empty
 					deferred
@@ -828,10 +810,10 @@ class ClientCommandDiscardTest extends FunSuite {
 		assertEquals(compactionSnap.closeCount, 1, "Unadopted snapshot from cancelled compaction must be closed instead of leaked")
 	}
 
-	test("synchronous exceptions thrown by Storage.save, Storage.load, and StateMachine.recoverIndexOfLastAppliedCommand quiesce cleanly without resource leaks") {
+	test("synchronously failed Captures returned by Storage.save, Storage.load, and StateMachine.recoverIndexOfLastAppliedCommand quiesce cleanly without resource leaks") {
 		val ec = SoleElectorateChange[String](term(1), "ec", term(1), Set("n1", "n2"), Set("n1", "n2"))
 
-		// 1. Storage.save throws synchronously during onInstallSnapshot while applyClientCommand is borrowing c2 and priorSnap is in workspace.
+		// 1. Storage.save returns a synchronously failed Capture during onInstallSnapshot while applyClientCommand is borrowing c2 and priorSnap is in workspace.
 		val h0 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
 		h0.onHowAreYouRpc = (_, _) => h0.sequencer.Failed(new RuntimeException("offline"))
 		h0.boot()
@@ -848,12 +830,12 @@ class ClientCommandDiscardTest extends FunSuite {
 
 		val adoptedSnap = new h0.TrackingSnapshotSource("adopted-snap")
 		val tailCmd = new TrackedCommand("adopted-tail")
-		h0.nextSaveThrow = Maybe(new RuntimeException("sync save throw"))
+		h0.nextSaveCapture = Maybe(h0.sequencer.Failed(new RuntimeException("sync save failure")))
 		val installOutcome = h0.captureResult(
 			h0.inboundPort.onInstallSnapshot("n1", term(2), SnapshotData(10L, term(2), ec, 1L, adoptedSnap), IArray(CommandRecord(term(2), tailCmd)), 10L, term(2))
 		)
-		assert(installOutcome.isFailure, s"Expected onInstallSnapshot failure on synchronous save throw, got $installOutcome")
-		assertEquals(h0.participant.getRoleOrdinal, QUIESCED, "coordinatingStorage.save must quiesce participant on synchronous throw")
+		assert(installOutcome.isFailure, s"Expected onInstallSnapshot failure on synchronously failed save Capture, got $installOutcome")
+		assertEquals(h0.participant.getRoleOrdinal, QUIESCED, "coordinatingStorage.save must quiesce participant on synchronously failed save Capture")
 		assertEquals(priorSnap.closeCount, 1, "Displaced prior snapshot must close once after save settlement failure")
 		assertEquals(h0.releasedWorkspaceCount, 0, "Workspace.release must stay deferred until active applyClientCommand borrow settles")
 		assertEquals(adoptedSnap.closeCount, 0)
@@ -873,12 +855,12 @@ class ClientCommandDiscardTest extends FunSuite {
 		).get
 		followUp0 match {
 			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
-			case other => fail(s"Expected QUIESCED rejection after synchronous save throw, got $other")
+			case other => fail(s"Expected QUIESCED rejection after synchronously failed save Capture, got $other")
 		}
 
-		// 2. Storage.load throws synchronously during Starting.handleEnter -> quiesces without hanging queued requests.
+		// 2. Storage.load returns a synchronously failed Capture during Starting.handleEnter -> quiesces without hanging queued requests.
 		val h1 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
-		h1.nextLoadThrow = Maybe(new RuntimeException("sync load throw"))
+		h1.nextLoadCapture = Maybe(h1.sequencer.Failed(new RuntimeException("sync load failure")))
 		h1.boot()
 		assertEquals(h1.participant.getRoleOrdinal, QUIESCED)
 		assertEquals(h1.releasedWorkspaceCount, 0)
@@ -888,15 +870,15 @@ class ClientCommandDiscardTest extends FunSuite {
 		).get
 		followUp1 match {
 			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
-			case other => fail(s"Expected QUIESCED rejection after synchronous load throw, got $other")
+			case other => fail(s"Expected QUIESCED rejection after synchronously failed load Capture, got $other")
 		}
 
-		// 3. StateMachine.recoverIndexOfLastAppliedCommand throws synchronously after Storage.load -> releases loaded workspace and quiesces.
+		// 3. StateMachine.recoverIndexOfLastAppliedCommand returns a synchronously failed Capture after Storage.load -> releases loaded workspace and quiesces.
 		val h2 = new ParticipantHarness("n2", Maybe(Set("n1", "n2")))
 		val preloadedSnap = new h2.TrackingSnapshotSource("preloaded-snap")
 		val preloadedCmd = new TrackedCommand("preloaded-cmd")
 		h2.workspace.resetLog(SnapshotData(1L, term(1), ec, 1L, preloadedSnap), IArray(CommandRecord(term(1), preloadedCmd)))
-		h2.nextRecoverThrow = Maybe(new RuntimeException("sync recover throw"))
+		h2.nextRecoverCapture = Maybe(h2.sequencer.Failed(new RuntimeException("sync recover failure")))
 		h2.boot()
 		assertEquals(h2.participant.getRoleOrdinal, QUIESCED)
 		assertEquals(h2.releasedWorkspaceCount, 1)
@@ -908,7 +890,7 @@ class ClientCommandDiscardTest extends FunSuite {
 		).get
 		followUp2 match {
 			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
-			case other => fail(s"Expected QUIESCED rejection after synchronous recover throw, got $other")
+			case other => fail(s"Expected QUIESCED rejection after synchronously failed recover Capture, got $other")
 		}
 	}
 }

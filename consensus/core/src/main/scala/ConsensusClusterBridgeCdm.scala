@@ -38,9 +38,9 @@ trait ConsensusClusterBridgeCdm extends ConsensusWireTypesCdm { thisBridgeModule
 	 * - Delivering client commands and consensus messages to the bound consensus participant via the last [[ParticipantInboundPort]] set with [[setBound]] by the consensus participant.
 	 * - Scheduling deferred wake-ups when requested by the consensus participant via [[requestWakeUp]], and invoking the provided callback within the [[sequencer]] after an appropriate host-determined delay.
 	 * - Ensuring all invocations occur within the [[sequencer]] thread.
+	 * - Never throwing synchronously from [[sequencer.Capture]]-returning methods; all operational failures must be reported by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]).
 	 *
-	 * Each [[ClusterBridge]] instance is tightly bound to a single consensus participant instance.
-	 */
+	 * Each [[ClusterBridge]] instance is tightly bound to a single consensus participant instance. */
 	trait ClusterBridge extends ClusterView {
 
 		/** The implementation should return the identifier of the participant that this [[ClusterBridge]] service — and its bound consensus participant service — are responsible for. */

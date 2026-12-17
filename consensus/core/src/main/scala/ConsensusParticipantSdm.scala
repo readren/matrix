@@ -76,7 +76,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 	//// STATE MACHINE
 
-	/** Describes the interface that a [[ConsensusParticipant]] relies on to interact with the state machine. */
+	/** Describes the interface that a [[ConsensusParticipant]] relies on to interact with the state machine.\
+	 * All [[sequencer.Capture]]-returning methods of this trait must never throw synchronously; implementations must report all operational failures by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
 	trait StateMachine {
 		/** Applies the given [[ClientCommand]] to the state machine.\
 		 * The state machine borrows `command` strictly for the lifetime of the returned [[sequencer.Capture]].\
@@ -251,12 +252,12 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 		private inline val AO_IS_UNREACHABLE = -1
 		private inline val AO_STALE = -2
 
-		/** Decorates persistence storage so failures during [[Storage.save]] transition this participant to [[Quiesced]]. */
+		/** Decorates persistence storage so failures reported by [[Storage.save]] transition this participant to [[Quiesced]]. */
 		private val coordinatingStorage: Storage = new Storage {
 			/** Pre-allocated no-op success consumer for [[sequencer.Capture.andThen]] to avoid per-save closure allocations. */
 			private val ignoreUnit: Unit => Unit = _ => ()
 
-			/** Transitions this participant to [[Quiesced]] when persistence fails, invoked on [[sequencer]] by both failed captures and synchronous [[Storage.save]] throws. */
+			/** Transitions this participant to [[Quiesced]] on [[sequencer]] when the [[sequencer.Capture]] returned by [[Storage.save]] fails. */
 			private val onSaveFailure: Throwable => Unit = e => {
 				Trace.init(() => s"$boundParticipantId: onStorageSaveFailure") {
 					Trace.error(s"$boundParticipantId: Unexpected error while saving the workspace. This participant's consensus service is unable to continue following the leader and will quiesce.", e)
@@ -264,28 +265,13 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 				}
 			}
 
-			/** Invokes [[Storage.load]] while converting synchronous non-fatal throws into a failed [[sequencer.Capture]]. */
-			override def load: sequencer.Capture[WS] = {
-				try storage.load
-				catch {
-					case NonFatal(e) => sequencer.Failed(e)
-				}
-			}
+			/** Delegates directly to [[Storage.load]]. */
+			override def load: sequencer.Capture[WS] = storage.load
 
-			/** Invokes [[Storage.save]] while converting synchronous non-fatal throws via [[onSaveFailure]] into a failed [[sequencer.Capture]].
+			/** Delegates to [[Storage.save]] and attaches [[onSaveFailure]] to transition this participant to [[Quiesced]] when persistence fails.
 			 * @param workspace the mutated [[Workspace]] to persist.
 			 * @return a [[sequencer.Capture]] completing when persistence finishes or failing with the persistence error. */
-			override def save(workspace: WS): sequencer.Capture[Unit] = {
-				// Separate obtaining the Capture from subscribing with andThen so synchronous Storage.save throws invoke onSaveFailure once and return Failed(e) for PrimaryState.saveWorkspace.
-				val saveCapture =
-					try storage.save(workspace)
-					catch {
-						case NonFatal(e) =>
-							onSaveFailure(e)
-							return sequencer.Failed(e)
-					}
-				saveCapture.andThen(ignoreUnit, onSaveFailure)
-			}
+			override def save(workspace: WS): sequencer.Capture[Unit] = storage.save(workspace).andThen(ignoreUnit, onSaveFailure)
 		}
 
 		/** The index of the highest entry known to be committed according to this participant.
@@ -1226,19 +1212,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					// Borrow snapshotSource prior to any async wait so superseding replacements defer closing it until installation finishes.
 					beginSnapshotBorrow(snapshotSource)
 
-					/** Invokes [[StateMachine.installSnapshot]] for `snapshotSource`, releasing the borrow on synchronous throw, success, or failure. */
+					/** Invokes [[StateMachine.installSnapshot]] for `snapshotSource`, releasing the borrow when the returned [[sequencer.Capture]] settles. */
 					def invokeInstallSnapshot(): Unit = {
-						val installCapture = try {
-							machine.installSnapshot(snapshotSource)
-						} catch {
-							case NonFatal(e) =>
-								endSnapshotBorrow(snapshotSource)
-								Trace.error("Failure while starting snapshot installation on the state machine:", e)
-								become(Quiesced(Failure(e)))
-								thisApplier.trapSync(e)
-								return
-						}
-						installCapture.triggerSync(new sequencer.MonoObserver[Unit] {
+						machine.installSnapshot(snapshotSource).triggerSync(new sequencer.MonoObserver[Unit] {
 							override def onSuccess(a: Unit): Unit = {
 								endSnapshotBorrow(snapshotSource)
 								notifyListeners(_.onCommandApplied(snapshotData.lastIncludedRecordIndex, snapshotData.lastIncludedRecordTerm))
@@ -1308,19 +1284,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 								previousExecutionSerial = sequencer.currentExecutionSerial
 								// Protect command from eager discard if a concurrent Workspace.resetLog evicts it while applyClientCommand is pending.
 								beginClientCommandBorrow(command.command)
-								val applyCapture = try {
-									machine.applyClientCommand(indexOfCommandToApply, command.command)
-								} catch {
-									case NonFatal(e) =>
-										inFlightCommand = null
-										endClientCommandBorrow(command.command)
-										Trace.error("Failure while starting command application on the state machine:", e)
-										become(Quiesced(Failure(e)))
-										thisApplier.trapSync(e)
-										return
-								}
 								// Return immediately after triggerSync because synchronous completion invokes onSuccess/onError inline.
-								applyCapture.triggerSync(thisApplier)
+								machine.applyClientCommand(indexOfCommandToApply, command.command).triggerSync(thisApplier)
 								return
 							case _ =>
 								highestAppliedCommandIndex = indexOfCommandToApply
@@ -1419,16 +1384,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 									val takeSnapshotCovenant = sequencer.Captor[Unit]()
 									// Publish takeSnapshotCovenant before calling takeSnapshot() so concurrent snapshot installation waits for capture completion.
 									inFlightTakeSnapshotCompletion = takeSnapshotCovenant
-									val takeCapture = try {
-										machine.takeSnapshot()
-									} catch {
-										case NonFatal(e) =>
-											takeSnapshotCovenant.captureSync(())
-											Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
-											become(Quiesced(Failure(e)))
-											return
-									}
-									takeCapture.triggerSync(new sequencer.MonoObserver[SnapshotByteSource] {
+									machine.takeSnapshot().triggerSync(new sequencer.MonoObserver[SnapshotByteSource] {
 										override def onSuccess(snapshot: SnapshotByteSource): Unit = {
 											compactionSnapshot = snapshot
 											// Settle inFlightTakeSnapshotCompletion immediately when takeSnapshot() finishes, prior to persistence, so queued snapshot installations are unblocked cleanly.
@@ -2079,31 +2035,13 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							if currentRole ne thisStarting then {
 								startingCompletedCovenant.captureSync(Maybe.empty)
 							} else {
-								// Separate invoking storage.load from triggerSync so synchronous non-fatal throws transition cleanly via handleStartupError.
-								val loadCapture =
-									try storage.load
-									catch {
-										case NonFatal(e) =>
-											handleStartupError(e)
-											return
-									}
-								loadCapture.triggerSync(new sequencer.MonoObserver[WS] {
+								storage.load.triggerSync(new sequencer.MonoObserver[WS] {
 									override def onSuccess(loadedWorkspace: WS): Unit = {
 										if currentRole ne thisStarting then {
 											workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
 											startingCompletedCovenant.captureSync(Maybe.empty)
 										} else {
-											// Separate invoking recoverIndexOfLastAppliedCommand from triggerSync so synchronous non-fatal throws release loadedWorkspace and quiesce cleanly.
-											val recoverCapture =
-												try machine.recoverIndexOfLastAppliedCommand
-												catch {
-													case NonFatal(e) =>
-														// Schedule workspace release before calling handleStartupError because machine.recoverIndexOfLastAppliedCommand threw before PrimaryState took ownership.
-														workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))
-														handleStartupError(e)
-														return
-												}
-											recoverCapture.triggerSync(new sequencer.MonoObserver[RecordIndex] {
+											machine.recoverIndexOfLastAppliedCommand.triggerSync(new sequencer.MonoObserver[RecordIndex] {
 												override def onSuccess(recoveredHighestAppliedCommandIndex: RecordIndex): Unit = {
 													if currentRole ne thisStarting then {
 														workspaceReleaseCompletion = workspaceReleaseCompletion.reconcile.flatMap(_ => releaseWorkspaceCallback(loadedWorkspace))

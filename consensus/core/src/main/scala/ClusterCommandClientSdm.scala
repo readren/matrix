@@ -19,7 +19,7 @@ trait ClusterCommandClientSdm extends ConsensusWireTypesCdm {
 
 	/** Required transport, deadline, and backoff delegate interface specifying the network and timing capabilities that [[ClusterCommandClient]] requires from the instance returned by [[newCommandClientTransport]].\
 	 * Each [[ClusterCommandClient]] owns one dedicated [[CommandClientTransport]] delegate for its entire lifetime and invokes all methods on this trait strictly on [[sequencer]].\
-	 * Implementations must never block [[sequencer]] and must complete returned [[sequencer.Capture]] instances and invoke [[scheduleBackoff]] callbacks strictly on [[sequencer]]. */
+	 * Implementations must never block [[sequencer]], must complete returned [[sequencer.Capture]] instances and invoke [[scheduleBackoff]] callbacks strictly on [[sequencer]], and must never throw synchronously from [[sequencer.Capture]]-returning methods (reporting all operational failures via a failed [[sequencer.Capture]]). */
 	trait CommandClientTransport {
 		/** Determines the end-to-end [[RequestDeadline]] for `command` submitted now, applying the transport's timeout policy (optionally tailored to `command`) against its private clock.\
 		 * Invoked strictly on [[sequencer]] once per submission; implementations may lazily initialize or start non-blocking timer state on invocation. The deadline encoding, time units, and underlying clock or timer mechanism remain private to the transport implementation.

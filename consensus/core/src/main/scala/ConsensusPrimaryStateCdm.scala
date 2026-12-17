@@ -83,22 +83,24 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		 * @return the active [[SnapshotData]], or [[Maybe.empty]] if no snapshot is present. */
 		def latestSnapshot: Maybe[SnapshotData[ParticipantId]]
 
-		/** Called to inform that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained [[latestSnapshot]] and releasing all retained [[CommandRecord.command]] resources. */
+		/** Informs that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained [[latestSnapshot]] and releasing all retained [[CommandRecord.command]] resources.\
+		 * Must never throw synchronously; implementations must report any operational failure by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
 		def release(): sequencer.Capture[Unit]
 	}
 
 	/** The concrete workspace type provided by the host environment or test harness. */
 	type WS <: Workspace
 
-	/**
-	 * Defines what a consensus participant requires from a persistence service to load and save its [[Workspace]].
-	 *
-	 * Implementations may assume that all methods of this trait are invoked within the [[sequencer]] thread.
-	 */
+	/** Defines what a consensus participant requires from a persistence service to load and save its [[Workspace]].\
+	 * Implementations may assume that all methods of this trait are invoked within the [[sequencer]] thread.\
+	 * Both [[Storage.load]] and [[Storage.save]] must never throw synchronously; implementations must report all operational failures by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
 	trait Storage {
+		/** Loads the [[Workspace]] from persistent storage.\
+		 * Must never throw synchronously; operational failures must be returned as a failed [[sequencer.Capture]]. */
 		def load: sequencer.Capture[WS]
 
-		/** Saves the workspace to persistent storage.
+		/** Saves the workspace to persistent storage.\
+		 * Must never throw synchronously; operational failures must be returned as a failed [[sequencer.Capture]].\
 		 * Design Note: A failure to save the workspace should restart the [[ConsensusParticipant]] as if it had crashed and lost all non-persistent variables. */
 		def save(workspace: WS): sequencer.Capture[Unit]
 	}
@@ -452,10 +454,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		)(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			new sequencer.Captor[PrimaryState] with sequencer.MonoObserver[Unit] { thisCaptor =>
 				{ // Constructor
-					try storage.save(workspace).triggerSync(thisCaptor)
-					catch {
-						case NonFatal(e) => onError(e)
-					}
+					storage.save(workspace).triggerSync(thisCaptor)
 				}
 
 				/** Completes persistence settlement hooks, retires any displaced snapshot source borrow-safely, and publishes the updated [[PrimaryState]]. */

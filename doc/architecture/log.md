@@ -3,8 +3,12 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-16T21:15:21Z"
+timestamp: "2026-12-17T15:10:00Z"
 ---
+
+## [2026-12-17T15:10:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8 (`Host Integration SPI Contracts & Boundaries`) to specify the No-Throw `Capture` SPI Contract across `ClusterBridge`, `Storage`, `Workspace.release`, `StateMachine`, `CommandClientTransport`, and `AdminClientTransport` in alignment with [adr-simplify-error-handling.md](adr-simplify-error-handling.md).
 
 ## [2026-12-16T21:15:21Z]
 

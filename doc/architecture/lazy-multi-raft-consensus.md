@@ -3,7 +3,7 @@ type: "Concept"
 title: "Lazy Raft Consensus Protocol Specification"
 description: "Specification of the reactive, heartbeat-less single-group consensus state machine, covering role lifecycles, on-demand elections, dynamic membership, log compaction, and causal state synchronization."
 tags: [ "user-guide", "consensus", "sequencer" ]
-timestamp: "2026-12-16T21:15:21Z"
+timestamp: "2026-12-17T15:10:00Z"
 ---
 
 # Lazy Raft Consensus Protocol Specification
@@ -500,7 +500,9 @@ stale-state references, and batch turn-splitting.
 
 ## 8. Host Integration SPI Contracts & Boundaries
 
-The consensus state machine in `ConsensusParticipantSdm` delegates all external capabilities (network communication, disk persistence, and domain state transitions) to three distinct host Service Provider Interfaces (SPIs).
+The consensus state machine in `ConsensusParticipantSdm` delegates all external capabilities (network communication, disk persistence, and domain state transitions) to three distinct host Service Provider Interfaces (SPIs), while the transport-agnostic cluster clients delegate network and timer operations to `CommandClientTransport` and `AdminClientTransport`.
+
+- **No-Throw `Capture` SPI Contract (Fail-Fast Alignment):** All `sequencer.Capture`-returning methods across host SPI traits (`ClusterBridge`, `Storage`, `Workspace.release`, `StateMachine`, `CommandClientTransport`, and `AdminClientTransport`) must never throw synchronously. Implementations must report all operational failures by returning a failed `Capture` (such as `sequencer.Failed`). In alignment with [Simplify Sequencer Error Handling and Unify Exception Routing](adr-simplify-error-handling.md), `consensus/core` does not wrap `Capture`-returning SPI invocations in defensive `try-catch` blocks; a synchronous throw constitutes a contract violation that propagates fail-fast to `DoerProvider.onUnhandledException`.
 
 ### I. Cluster Communication Bridge (`ClusterBridge`)
 
