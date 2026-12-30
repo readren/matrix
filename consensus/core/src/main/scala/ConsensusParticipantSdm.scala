@@ -67,13 +67,6 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 	/** Maximum number of retries done by the retirement driver of a ghost leader when the active electorate is an empty [[SoleElectorate]]. */
 	def retiringParticipantMaxRetriesUnderEmptyElectorate: Int = 9
 
-	/** Maximum number of log entries to retain before triggering compaction.
-	 * Once the log exceeds this size and the commitIndex is sufficiently advanced, entries up to the highest applied command index are discarded and a snapshot is taken. */
-	val logCompactionThreshold: Int = 1000
-
-	/** Determines how many records to retain in the log when a compaction is fired. */
-	def logRetentionAfterSnapshot: Int = 10
-
 	//// STATE MACHINE
 
 	/** Describes the interface that a [[ConsensusParticipant]] relies on to interact with the state machine.\
@@ -93,7 +86,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 		/** Creates a snapshot of the state machine state at the moment of the call.\
 		 * The implementation should support calls to [[StateMachine.applyClientCommand]] while this method is running, keeping the result invariant.\
-		 * This method is called when the log exceeds the compaction threshold and all entries up to the highest applied command index have been applied.\
+		 * This method is called when [[Workspace.determineCompactionRetention]] signals that compaction should run and all entries up to the target compaction index have been applied.
 		 * @return a [[sequencer.Capture]] that yields the serialized state machine state. */
 		def takeSnapshot(): sequencer.Capture[SnapshotByteSource]
 
@@ -1119,7 +1112,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 
 			/** Applies committed [[CommandRecord]]s and installs persisted snapshots silently and in a decoupled manner until reaching [[commitIndex]].\
 			 * If a log replacement arrives while command application or snapshot installation is in flight, this process avoids reading mutated workspace state while persistence is pending, re-anchors on [[primaryStateFence]], installs the latest persisted snapshot (skipping obsolete log entries and superseded intermediate snapshots), and continues until caught up.\
-			 * Mutates [[PrimaryState]] via [[startLogCompaction]] when the compaction threshold is exceeded upon finishing application, preserving the Decoupled Mutation Contract.
+			 * Mutates [[PrimaryState]] via [[startLogCompaction]] when [[Workspace.determineCompactionRetention]] signals compaction upon finishing application, preserving the Decoupled Mutation Contract.
 			 * @param primaryState0 the current causally anchored [[PrimaryState]].
 			 * @param mustInstallSnapshot instructs to reset the [[StateMachine]] state from the latest snapshot in the current [[Workspace]]. */
 			final def startApplyingCommittedCommands(primaryState0: PrimaryState, mustInstallSnapshot: Boolean)(using Trace.Context): Unit = {
@@ -1187,7 +1180,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 								recursionDepth = 0
 								applyNextCommand()
 							} else {
-								if highestAppliedCommandIndex - anchoredState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+								maybeStartLogCompaction(anchoredState)
 								thisApplier.captureSync(())
 							}
 						}
@@ -1296,7 +1289,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					} else if isLogReplacementInFlight || activePrimaryState.latestSnapshot.exists(_.lastIncludedRecordIndex > highestAppliedCommandIndex) then {
 						reanchorAndContinue(0)
 					} else {
-						if highestAppliedCommandIndex - activePrimaryState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+						maybeStartLogCompaction(activePrimaryState)
 						thisApplier.captureSync(())
 					}
 				}
@@ -1330,7 +1323,7 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 							sequencer.run { applyNextCommand() }
 						}
 					} else {
-						if highestAppliedCommandIndex - activePrimaryState.logBufferOffset > logCompactionThreshold then startLogCompaction()
+						maybeStartLogCompaction(activePrimaryState)
 						thisApplier.captureSync(())
 					}
 				}
@@ -1344,6 +1337,21 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					Trace.error("Failure while applying commands to the state machine:", e)
 					become(Quiesced(Failure(e)))
 					thisApplier.trapSync(e)
+				}
+			}
+
+			/** Queries `state` for compaction retention and schedules decoupled log compaction strictly when no snapshot capture is in flight and truncation makes forward progress.
+			 * @param state the causally observed [[PrimaryState]] to query. */
+			private def maybeStartLogCompaction(state: PrimaryState)(using Trace.Context): Unit = {
+				// Skip querying Workspace while a snapshot capture is already running.
+				if inFlightTakeSnapshotCompletion.isCompleted then {
+					val retain = state.determineCompactionRetention(highestAppliedCommandIndex)
+					if retain >= 0 then {
+						val lastIncludedIndex = highestAppliedCommandIndex - retain
+						if lastIncludedIndex >= state.logBufferOffset && lastIncludedIndex > state.latestSnapshotLastIncludedRecordIndex then {
+							startLogCompaction()
+						}
+					}
 				}
 			}
 
@@ -1377,29 +1385,33 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						override def onSuccess(primaryState0: PrimaryState): Unit = {
 							// currentRole or inFlightTakeSnapshotCompletion may have changed while awaiting primaryStateFence.
 							if currentRole.isInstanceOf[StatefulRole] && inFlightTakeSnapshotCompletion.isCompleted then {
-								lastIncludedIndex = highestAppliedCommandIndex - logRetentionAfterSnapshot.min(logCompactionThreshold)
-								// Skip if a concurrent snapshot replacement already advanced past lastIncludedIndex or log retention leaves nothing to compact.
-								if lastIncludedIndex >= primaryState0.logBufferOffset && lastIncludedIndex > primaryState0.latestSnapshotLastIncludedRecordIndex then {
-									Trace.trace(s"$boundParticipantId: Starting log compaction up to index $lastIncludedIndex at term ${primaryState0.currentTerm}.")
-									val takeSnapshotCovenant = sequencer.Captor[Unit]()
-									// Publish takeSnapshotCovenant before calling takeSnapshot() so concurrent snapshot installation waits for capture completion.
-									inFlightTakeSnapshotCompletion = takeSnapshotCovenant
-									machine.takeSnapshot().triggerSync(new sequencer.MonoObserver[SnapshotByteSource] {
-										override def onSuccess(snapshot: SnapshotByteSource): Unit = {
-											compactionSnapshot = snapshot
-											// Settle inFlightTakeSnapshotCompletion immediately when takeSnapshot() finishes, prior to persistence, so queued snapshot installations are unblocked cleanly.
-											takeSnapshotCovenant.captureSync(())
-											primaryStateFence.advanceIfWith(thisCompaction).triggerSync(thisCompaction)
-										}
-
-										override def onError(e: Throwable): Unit = {
-											takeSnapshotCovenant.captureSync(())
-											if !e.isInstanceOf[GracefullyReleased] then {
-												Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
-												become(Quiesced(Failure(e)))
+								// Re-evaluate retention after the asynchronous CausalFence handoff so concurrent snapshot replacements or state updates cannot trigger redundant or invalid compactions based on stale pre-handoff values.
+								val retain = primaryState0.determineCompactionRetention(highestAppliedCommandIndex)
+								if retain >= 0 then {
+									lastIncludedIndex = highestAppliedCommandIndex - retain
+									// Skip if a concurrent snapshot replacement already advanced past lastIncludedIndex or retention leaves nothing to compact.
+									if lastIncludedIndex >= primaryState0.logBufferOffset && lastIncludedIndex > primaryState0.latestSnapshotLastIncludedRecordIndex then {
+										Trace.trace(s"$boundParticipantId: Starting log compaction up to index $lastIncludedIndex at term ${primaryState0.currentTerm}.")
+										val takeSnapshotCovenant = sequencer.Captor[Unit]()
+										// Publish takeSnapshotCovenant before calling takeSnapshot() so concurrent snapshot installation waits for capture completion.
+										inFlightTakeSnapshotCompletion = takeSnapshotCovenant
+										machine.takeSnapshot().triggerSync(new sequencer.MonoObserver[SnapshotByteSource] {
+											override def onSuccess(snapshot: SnapshotByteSource): Unit = {
+												compactionSnapshot = snapshot
+												// Settle inFlightTakeSnapshotCompletion immediately when takeSnapshot() finishes, prior to persistence, so queued snapshot installations are unblocked cleanly.
+												takeSnapshotCovenant.captureSync(())
+												primaryStateFence.advanceIfWith(thisCompaction).triggerSync(thisCompaction)
 											}
-										}
-									})
+
+											override def onError(e: Throwable): Unit = {
+												takeSnapshotCovenant.captureSync(())
+												if !e.isInstanceOf[GracefullyReleased] then {
+													Trace.error(s"$boundParticipantId: Fatal error during log compaction:", e)
+													become(Quiesced(Failure(e)))
+												}
+											}
+										})
+									}
 								}
 							}
 						}

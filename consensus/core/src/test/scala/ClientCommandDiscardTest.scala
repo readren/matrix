@@ -32,7 +32,7 @@ class ClientCommandDiscardTest extends FunSuite {
 	private class ParticipantHarness(
 		val participantId: String,
 		val maybeInitialParticipants: Maybe[Set[String]],
-		override val logCompactionThreshold: Int = 1000,
+		val logCompactionThreshold: Int = 1000,
 		val retentionAfterSnapshot: Int = 10
 	) extends ConsensusParticipantSdm {
 		override type ParticipantId = String
@@ -43,7 +43,6 @@ class ClientCommandDiscardTest extends FunSuite {
 		override type WS = TestWorkspace
 
 		override val sequencer: StepDoer = new StepDoer(participantId)
-		override def logRetentionAfterSnapshot: Int = retentionAfterSnapshot
 
 		val appliedCommands: ArrayBuffer[(RecordIndex, TrackedCommand)] = ArrayBuffer.empty
 		val discardedCommands: ArrayBuffer[TrackedCommand] = ArrayBuffer.empty
@@ -56,6 +55,8 @@ class ClientCommandDiscardTest extends FunSuite {
 		var pendingApplyCaptors: ArrayBuffer[(RecordIndex, TrackedCommand, sequencer.Captor[StateMachineResponse])] = ArrayBuffer.empty
 		var autoCompleteApply: Boolean = true
 		var initialRecoveredAppliedIndex: RecordIndex = 0L
+		var customCompactionPolicy: Maybe[RecordIndex => Int] = Maybe.empty
+		var takeSnapshotCallCount: Int = 0
 
 		override def discardClientCommand(command: ClientCommand): Unit = {
 			sequencer.checkWithin()
@@ -118,6 +119,16 @@ class ClientCommandDiscardTest extends FunSuite {
 			override def logBufferOffset: RecordIndex = _logBufferOffset
 			override def firstEmptyRecordIndex: RecordIndex = _logBufferOffset + logBuffer.size
 			override def getRecordAt(index: RecordIndex): Record = logBuffer((index - _logBufferOffset).toInt)
+			override def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+				customCompactionPolicy.fold(
+					ConsensusStorageCdm.countBasedCompactionRetention(
+						_logBufferOffset,
+						highestAppliedCommandIndex,
+						logCompactionThreshold,
+						retentionAfterSnapshot
+					)
+				)(policy => policy(highestAppliedCommandIndex))
+			}
 			override def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record] = {
 				val fromIdx = (from - _logBufferOffset).toInt
 				val untilIdx = (until - _logBufferOffset).toInt
@@ -209,6 +220,7 @@ class ClientCommandDiscardTest extends FunSuite {
 
 			override def takeSnapshot(): sequencer.Capture[SnapshotByteSource] = {
 				sequencer.checkWithin()
+				takeSnapshotCallCount += 1
 				nextTakeSnapshotCapture.fold(sequencer.Keeper(new TrackingSnapshotSource("compaction"))) { deferred =>
 					nextTakeSnapshotCapture = Maybe.empty
 					deferred
@@ -892,5 +904,68 @@ class ClientCommandDiscardTest extends FunSuite {
 			case rejected: AppendResult_Rejected => assertEquals(rejected.roleOrdinal, QUIESCED)
 			case other => fail(s"Expected QUIESCED rejection after synchronously failed recover Capture, got $other")
 		}
+	}
+
+	test("LogCompactionRun re-evaluates determineCompactionRetention after CausalFence anchor and skips redundant takeSnapshot") {
+		val h = new ParticipantHarness("n2", Maybe(Set("n1", "n2")), logCompactionThreshold = 2, retentionAfterSnapshot = 0)
+		h.onHowAreYouRpc = (_, _) => h.sequencer.Failed(new RuntimeException("offline"))
+		h.boot()
+
+		val ec = SoleElectorateChange[String](term(1), "ec", term(1), Set("n1", "n2"), Set("n1", "n2"))
+		var allowCompaction = true
+		h.customCompactionPolicy = Maybe(_ => if allowCompaction then 0 else ConsensusStorageCdm.NoCompaction)
+
+		// Enqueue onAppendRecords without walking so LogCompactionRun is queued on sequencer after the apply turn completes.
+		var appendOutcome: Try[AppendResult] = null
+		h.sequencer.executeSequentially { () =>
+			h.inboundPort.onAppendRecords(
+				"n1",
+				term(1),
+				0L,
+				PRE_INIT,
+				IArray(ec, CommandRecord(term(1), new TrackedCommand("c2")), CommandRecord(term(1), new TrackedCommand("c3"))),
+				3L,
+				term(1)
+			).subscribeSync(new h.sequencer.MonoObserver[AppendResult] {
+				override def onSuccess(r: AppendResult): Unit = appendOutcome = Success(r)
+				override def onError(e: Throwable): Unit = appendOutcome = scala.util.Failure(e)
+			})
+		}
+
+		// Execute strictly the first sequencer turn (which applies commands and schedules startLogCompaction), then flip policy to NoCompaction before LogCompactionRun.start() runs.
+		h.sequencer.step()
+		assert(appendOutcome != null && appendOutcome.isSuccess, s"Expected onAppendRecords success, got $appendOutcome")
+		allowCompaction = false
+		h.sequencer.walk()
+
+		assertEquals(h.takeSnapshotCallCount, 0, "LogCompactionRun.start() must re-evaluate determineCompactionRetention after CausalFence anchoring and skip takeSnapshot()")
+
+		// Re-test with an intervening onInstallSnapshot already queued ahead of the deferred LogCompactionRun.start() turn.
+		allowCompaction = true
+		val c4 = new TrackedCommand("c4")
+		val supersedingSnap = new h.TrackingSnapshotSource("superseding-snap")
+		var installOutcome: Try[AppendResult] = null
+		// Turn 1: appends c4, applies it, triggers maybeStartLogCompaction, and enqueues LogCompactionRun.start() as Turn 3.
+		h.sequencer.executeSequentially { () =>
+			h.inboundPort.onAppendRecords("n1", term(1), 3L, term(1), IArray(CommandRecord(term(1), c4)), 4L, term(1))
+				.subscribeSync(new h.sequencer.MonoObserver[AppendResult] {
+					override def onSuccess(r: AppendResult): Unit = ()
+					override def onError(e: Throwable): Unit = ()
+				})
+		}
+		// Turn 2: runs ahead of Turn 3 (LogCompactionRun.start()) and advances logBufferOffset to 11L.
+		h.sequencer.executeSequentially { () =>
+			h.inboundPort.onInstallSnapshot("n1", term(2), SnapshotData(10L, term(2), ec, 1L, supersedingSnap), IArray.empty, 10L, term(2))
+				.subscribeSync(new h.sequencer.MonoObserver[AppendResult] {
+					override def onSuccess(r: AppendResult): Unit = installOutcome = Success(r)
+					override def onError(e: Throwable): Unit = installOutcome = scala.util.Failure(e)
+				})
+		}
+		h.sequencer.walk()
+
+		assert(installOutcome != null && installOutcome.isSuccess, s"Expected onInstallSnapshot success, got $installOutcome")
+		assertEquals(h.takeSnapshotCallCount, 0, "LogCompactionRun.start() must skip takeSnapshot() when a superseding snapshot already passed the target index")
+		assertEquals(h.workspace.logBufferOffset, 11L)
+		h.captureResult(h.participant.quiesce()).get
 	}
 }

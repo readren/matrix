@@ -58,9 +58,6 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 
 		override val sequencer: SchedulingDoer = schedulerDp.provide(s"sequencer-$nodeId")
 
-		override val logCompactionThreshold: Int = customCompactionThreshold
-		override def logRetentionAfterSnapshot: Int = customRetentionAfterSnapshot
-
 		/** [[ByteSource]] wrapper tracking snapshot lifecycle and reporting first disposal back to the owning [[TestNode]]. */
 		final class TrackedByteSource(
 			val delegate: ByteSource,
@@ -303,6 +300,16 @@ class ClusterBridgeIntegrationTest extends FunSuite with SchedulingDoerProviderS
 			override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = {
 				sequencer.checkWithin()
 				maybeLatestSnapshot
+			}
+
+			override def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+				sequencer.checkWithin()
+				ConsensusStorageCdm.countBasedCompactionRetention(
+					_logBufferOffset,
+					highestAppliedCommandIndex,
+					customCompactionThreshold,
+					customRetentionAfterSnapshot
+				)
 			}
 
 			override def getCurrentTerm: Term = {

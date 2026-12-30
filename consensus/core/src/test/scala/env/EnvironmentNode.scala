@@ -122,13 +122,10 @@ class EnvironmentNode(
 	}
 
 	override val maxInFlightAppendsPerPeer: Int = env.maxInFlightAppendsPerPeer
-	override val logCompactionThreshold: Int = env.logCompactionThreshold
 	override val MAX_PERMIT_QUIESCENCE_RETRIES: Int = env.maxPermitQuiescenceRetries
 	override val MAX_RECURSION_DEPTH: Int = env.nodeMaxRecursionDepth
 
 	override def retiringParticipantMaxRetriesUnderEmptyElectorate: Int = env.retiringParticipantMaxRetries
-
-	override def logRetentionAfterSnapshot: Int = env.logRetentionAfterSnapshot
 
 	/** Deterministic single-threaded sequencer driving all state mutations on this node. */
 	val stepDoer: StepDoer = new StepDoer(s"doer-$myId")
@@ -533,6 +530,15 @@ class EnvironmentNode(
 		override def firstEmptyRecordIndex: RecordIndex = _logBufferOffset + logBuffer.size
 
 		override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = _maybeLatestSnapshot
+
+		override def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+			ConsensusStorageCdm.countBasedCompactionRetention(
+				_logBufferOffset,
+				highestAppliedCommandIndex,
+				env.logCompactionThreshold,
+				env.logRetentionAfterSnapshot
+			)
+		}
 
 		override def getRecordAt(index: RecordIndex): Record = {
 			logBuffer((index - _logBufferOffset).toInt)

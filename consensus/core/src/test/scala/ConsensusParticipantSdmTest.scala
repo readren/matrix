@@ -812,9 +812,9 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 		unreachableFollowersRetryPeriod: MilliDuration,
 		quiescenceAuthorizationRetryPeriod: MilliDuration,
 		override val MAX_RECURSION_DEPTH: Int,
-		override val logCompactionThreshold: Int,
+		val logCompactionThreshold: Int,
 		override val maxInFlightAppendsPerPeer: Int,
-		override val logRetentionAfterSnapshot: Int
+		val logRetentionAfterSnapshot: Int
 	) extends ConsensusParticipantSdm { thisNode =>
 
 		import net.rpc
@@ -1207,6 +1207,16 @@ class ConsensusParticipantSdmTest extends ScalaCheckEffectSuite {
 			override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = {
 				sequencer.checkWithin()
 				maybeLatestSnapshot
+			}
+
+			override def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+				sequencer.checkWithin()
+				ConsensusStorageCdm.countBasedCompactionRetention(
+					_logBufferOffset,
+					highestAppliedCommandIndex,
+					logCompactionThreshold,
+					logRetentionAfterSnapshot
+				)
 			}
 
 			override def getCurrentTerm: Term = {

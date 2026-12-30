@@ -78,6 +78,19 @@ trait ConsensusStorageCdm extends ConsensusWireTypesCdm {
 		 * @return the active [[SnapshotData]], or [[Maybe.empty]] if no snapshot is present. */
 		def latestSnapshot: Maybe[SnapshotData[ParticipantId]]
 
+		/** Evaluates whether log compaction should run given `highestAppliedCommandIndex` and returns how many trailing applied records to retain.\
+		 * Must execute strictly on [[sequencer]] without blocking and evaluate solely against applied records at or below `highestAppliedCommandIndex`.
+		 * @param highestAppliedCommandIndex the index of the highest record applied to the state machine.
+		 * @return a negative value (such as [[ConsensusStorageCdm.NoCompaction]]) if compaction should not run, or the non-negative count of trailing applied records to retain. */
+		def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+			ConsensusStorageCdm.countBasedCompactionRetention(
+				logBufferOffset,
+				highestAppliedCommandIndex,
+				ConsensusStorageCdm.DefaultMaxCompactableRecords,
+				ConsensusStorageCdm.DefaultRetentionCount
+			)
+		}
+
 		/** Informs that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained [[latestSnapshot]] and releasing all retained [[CommandRecord.command]] resources.\
 		 * Must never throw synchronously; implementations must report any operational failure by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
 		def release(): sequencer.Capture[Unit]
@@ -98,5 +111,36 @@ trait ConsensusStorageCdm extends ConsensusWireTypesCdm {
 		 * Must never throw synchronously; operational failures must be returned as a failed [[sequencer.Capture]].
 		 * Design Note: A failure to save the workspace should restart the [[ConsensusParticipantSdm.ConsensusParticipant]] as if it had crashed and lost all non-persistent variables. */
 		def save(workspace: WS): sequencer.Capture[Unit]
+	}
+}
+
+/** Shared compaction constants and reusable count-based default helper for [[ConsensusStorageCdm.Workspace]] implementations. */
+object ConsensusStorageCdm {
+
+	/** Sentinel returned by [[ConsensusStorageCdm.Workspace.determineCompactionRetention]] to indicate that log compaction should not run. */
+	inline val NoCompaction = -1
+
+	/** Default maximum count of compactable applied records before count-based compaction triggers. */
+	inline val DefaultMaxCompactableRecords = 1000
+
+	/** Default count of trailing applied records retained after a count-based compaction snapshot. */
+	inline val DefaultRetentionCount = 10
+
+	/** Computes a count-based compaction retention decision strictly over the inclusive applied range `[logBufferOffset, highestAppliedCommandIndex]`.
+	 * @param logBufferOffset the index of the oldest record currently retained in the workspace log buffer.
+	 * @param highestAppliedCommandIndex the index of the highest record applied to the state machine.
+	 * @param maxCompactableRecords maximum count of applied records allowed before triggering compaction.
+	 * @param retentionCount desired count of trailing applied records to retain after compaction.
+	 * @return a non-negative retention count clamped to `maxCompactableRecords` when the compactable record count exceeds `maxCompactableRecords`, or [[NoCompaction]] otherwise. */
+	def countBasedCompactionRetention(
+		logBufferOffset: RecordIndex,
+		highestAppliedCommandIndex: RecordIndex,
+		maxCompactableRecords: Int,
+		retentionCount: Int
+	): Int = {
+		// Add 1L to count the inclusive range [logBufferOffset, highestAppliedCommandIndex], avoiding the off-by-one that would allow maxCompactableRecords + 1 entries.
+		val compactableRecordCount = highestAppliedCommandIndex - logBufferOffset + 1L
+		if compactableRecordCount > maxCompactableRecords.toLong then retentionCount.min(maxCompactableRecords).max(0)
+		else NoCompaction
 	}
 }

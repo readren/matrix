@@ -2,7 +2,7 @@ package readren.consensus.persistence.nio2
 
 import readren.common.{BlockingIoExecutor, ByteSource, Maybe}
 import readren.consensus.ConsensusStorageCdm
-import readren.consensus.persistence.nio2.engine.{StreamLoadSnapshot, WalEngine, WalSaveSubmission}
+import readren.consensus.persistence.nio2.engine.{StreamCompactionMetrics, StreamLoadSnapshot, WalEngine, WalSaveSubmission}
 import readren.consensus.protocol.*
 import readren.serialization.*
 
@@ -96,8 +96,12 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 		initialVotedFor: Maybe[ParticipantId],
 		initialSnapshot: Maybe[SnapshotData[ParticipantId]],
 		initialLogBufferOffset: RecordIndex,
-		initialRecords: Array[Record]
-	) extends Workspace {
+		initialRecords: Array[Record],
+		initialRecordByteLengths: Array[Int],
+		walEngine: WalEngine,
+		compactionMetrics: StreamCompactionMetrics,
+		compactionPolicy: WalCompactionPolicy
+	) extends Workspace with WalCompactionContext {
 
 		private var _currentTerm: Term = initialTerm
 		private var _votedFor: Maybe[ParticipantId] = initialVotedFor
@@ -122,6 +126,24 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 			}
 			arr
 		}
+		// Parallel primitive array storing each retained record's exact persisted WAL byte length (0L until Storage.save settles).
+		private var recordByteLengths: Array[Int] = {
+			val arr = new Array[Int](ringCapacity)
+			if initialRecordByteLengths.nonEmpty then {
+				System.arraycopy(initialRecordByteLengths, 0, arr, 0, initialRecordByteLengths.length)
+			}
+			arr
+		}
+
+		// Sequencer-confined incremental compactable-byte accounting invariant:
+		// _logBufferOffset - 1L <= accountedAppliedIndex < _firstEmptyRecordIndex, and
+		// _compactableRecordBytes equals the sum of recordByteLengths over [_logBufferOffset, accountedAppliedIndex].
+		private var accountedAppliedIndex: RecordIndex = initialLogBufferOffset - 1L
+		private var _compactableRecordBytes: Long = 0L
+
+		// Transient evaluation cursor valid strictly during synchronous compactionPolicy.determineRetention(this).
+		private var evaluationCompactableCount: Long = 0L
+		private var evaluationUpperBound: RecordIndex = initialLogBufferOffset - 1L
 
 		// Pending mutation delta state accumulated since the last Storage.load / Storage.save snapshot.
 		private var dirtyTermAndVote: Boolean = false
@@ -162,6 +184,57 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 
 		override def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = _latestSnapshot
 
+		override def compactableRecordCount: Long = evaluationCompactableCount
+
+		override def compactableRecordBytes: Long = _compactableRecordBytes
+
+		override def pinnedSegmentAge: Long = {
+			val oldestSegId = compactionMetrics.oldestRecordSegmentId
+			if oldestSegId > 0L then (walEngine.currentActiveSegmentId - oldestSegId).max(0L) else 0L
+		}
+
+		override def compactableRecordBytesFromNewest(offsetFromNewest: Int): Long = {
+			val targetIndex = evaluationUpperBound - offsetFromNewest.toLong
+			if offsetFromNewest < 0 || targetIndex < _logBufferOffset || targetIndex > evaluationUpperBound then 0L
+			else {
+				val slot = (ringHead + (targetIndex - _logBufferOffset).toInt) & ringMask
+				recordByteLengths(slot).toLong
+			}
+		}
+
+		override def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+			if _released then ConsensusStorageCdm.NoCompaction
+			else {
+				// Clamp strictly to retained applied records so unapplied or uncommitted tail entries never contribute bytes or counts to compaction triggers.
+				val upperBound = highestAppliedCommandIndex.min(_firstEmptyRecordIndex - 1L)
+				val targetAccounted = upperBound.max(_logBufferOffset - 1L)
+				if accountedAppliedIndex < targetAccounted then {
+					var idx = accountedAppliedIndex + 1L
+					while idx <= targetAccounted do {
+						val slot = (ringHead + (idx - _logBufferOffset).toInt) & ringMask
+						_compactableRecordBytes += recordByteLengths(slot).toLong
+						idx += 1L
+					}
+					accountedAppliedIndex = targetAccounted
+				} else if accountedAppliedIndex > targetAccounted then {
+					var idx = accountedAppliedIndex
+					while idx > targetAccounted do {
+						val slot = (ringHead + (idx - _logBufferOffset).toInt) & ringMask
+						_compactableRecordBytes -= recordByteLengths(slot).toLong
+						idx -= 1L
+					}
+					accountedAppliedIndex = targetAccounted
+				}
+				val count = upperBound - _logBufferOffset + 1L
+				if count <= 0L then ConsensusStorageCdm.NoCompaction
+				else {
+					evaluationCompactableCount = count
+					evaluationUpperBound = upperBound
+					compactionPolicy.determineRetention(this)
+				}
+			}
+		}
+
 		override def getRecordAt(index: RecordIndex): Record = {
 			if index < _logBufferOffset || index >= _firstEmptyRecordIndex then {
 				throw new IndexOutOfBoundsException(s"Record index $index out of workspace bounds [${_logBufferOffset}, ${_firstEmptyRecordIndex})")
@@ -195,6 +268,7 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 			ensureRingCapacityForOneMore()
 			val slot = (ringHead + ringSize) & ringMask
 			ring(slot) = record
+			recordByteLengths(slot) = 0
 			ringSize += 1
 			_firstEmptyRecordIndex += 1L
 		}
@@ -206,6 +280,11 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 				while ringSize > targetSize do {
 					ringSize -= 1
 					val slot = (ringHead + ringSize) & ringMask
+					val removedIndex = _logBufferOffset + ringSize
+					if removedIndex <= accountedAppliedIndex then {
+						_compactableRecordBytes -= recordByteLengths(slot).toLong
+					}
+					recordByteLengths(slot) = 0
 					val evicted = ring(slot)
 					ring(slot) = null.asInstanceOf[Record]
 					evicted match {
@@ -215,6 +294,10 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 					}
 				}
 				_firstEmptyRecordIndex = clampedFrom
+				if accountedAppliedIndex >= _firstEmptyRecordIndex then {
+					accountedAppliedIndex = _firstEmptyRecordIndex - 1L
+				}
+				if accountedAppliedIndex < _logBufferOffset then _compactableRecordBytes = 0L
 				if _firstEmptyRecordIndex < durableWatermark then {
 					durableWatermark = _firstEmptyRecordIndex
 					if !hasPendingLogReset then {
@@ -235,6 +318,11 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 				var i = 0
 				while i < dropCount do {
 					val slot = (ringHead + i) & ringMask
+					val removedIndex = _logBufferOffset + i
+					if removedIndex <= accountedAppliedIndex then {
+						_compactableRecordBytes -= recordByteLengths(slot).toLong
+					}
+					recordByteLengths(slot) = 0
 					val evicted = ring(slot)
 					ring(slot) = null.asInstanceOf[Record]
 					evicted match {
@@ -248,6 +336,10 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 				ringSize -= dropCount
 				_logBufferOffset = newOffset
 				if _firstEmptyRecordIndex < newOffset then _firstEmptyRecordIndex = newOffset
+				if accountedAppliedIndex < newOffset - 1L then {
+					accountedAppliedIndex = newOffset - 1L
+					_compactableRecordBytes = 0L
+				}
 			}
 			// Do NOT close the displaced snapshot here; borrow-aware retirement is managed by PrimaryState after save settles.
 			_latestSnapshot = Maybe(snapshot)
@@ -286,6 +378,7 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 				val slot = (ringHead + i) & ringMask
 				val evicted = ring(slot)
 				ring(slot) = null.asInstanceOf[Record]
+				recordByteLengths(slot) = 0
 				evicted match {
 					case cr: CommandRecord[ClientCommand] @unchecked =>
 						val isAliased = (aliasedCommands ne null) && aliasedCommands.nn.containsKey(cr.command)
@@ -300,6 +393,8 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 			val newOffset = snapshot.lastIncludedRecordIndex + 1L
 			_logBufferOffset = newOffset
 			_firstEmptyRecordIndex = newOffset
+			accountedAppliedIndex = newOffset - 1L
+			_compactableRecordBytes = 0L
 
 			// Do NOT close the displaced snapshot here; borrow-aware retirement is managed by PrimaryState after save settles.
 			_latestSnapshot = Maybe(snapshot)
@@ -324,6 +419,7 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 					val slot = (ringHead + i) & ringMask
 					val rec = ring(slot)
 					ring(slot) = null.asInstanceOf[Record]
+					recordByteLengths(slot) = 0
 					rec match {
 						case cr: CommandRecord[ClientCommand] @unchecked =>
 							discardClientCommandQuietly(cr.command)
@@ -333,6 +429,8 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 				}
 				ringHead = 0
 				ringSize = 0
+				accountedAppliedIndex = _logBufferOffset - 1L
+				_compactableRecordBytes = 0L
 				_latestSnapshot.foreach(snap => closeSnapshotQuietly(snap.stateMachineSnapshot))
 				_latestSnapshot = Maybe.empty
 				pendingSnapshot = Maybe.empty
@@ -425,16 +523,40 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 			}
 		}
 
+		/** Records exact persisted WAL byte lengths for `encodedRecords` starting at `firstAppendedIndex` strictly on `sequencer` after durability settles. */
+		private[nio2] def recordPersistedByteLengths(firstAppendedIndex: RecordIndex, encodedRecords: Array[EncodedWalRecord]): Unit = {
+			if !_released then {
+				var i = 0
+				while i < encodedRecords.length do {
+					val idx = firstAppendedIndex + i
+					if idx >= _logBufferOffset && idx < _firstEmptyRecordIndex then {
+						val slot = (ringHead + (idx - _logBufferOffset).toInt) & ringMask
+						val oldLen = recordByteLengths(slot)
+						val newLen = encodedRecords(i).totalByteLength.toInt
+						recordByteLengths(slot) = newLen
+						if idx <= accountedAppliedIndex then {
+							_compactableRecordBytes += (newLen.toLong - oldLen.toLong)
+						}
+					}
+					i += 1
+				}
+			}
+		}
+
 		private def ensureRingCapacityForOneMore(): Unit = {
 			if ringSize == ringCapacity then {
 				val newCap = ringCapacity << 1
 				val newRing = new Array[Record](newCap)
+				val newByteLengths = new Array[Int](newCap)
 				val firstChunk = ringCapacity - ringHead
 				System.arraycopy(ring, ringHead, newRing, 0, firstChunk)
+				System.arraycopy(recordByteLengths, ringHead, newByteLengths, 0, firstChunk)
 				if ringHead > 0 then {
 					System.arraycopy(ring, 0, newRing, firstChunk, ringHead)
+					System.arraycopy(recordByteLengths, 0, newByteLengths, firstChunk, ringHead)
 				}
 				ring = newRing
+				recordByteLengths = newByteLengths
 				ringCapacity = newCap
 				ringMask = newCap - 1
 				ringHead = 0
@@ -445,11 +567,17 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 	/** Durable [[Storage]] SPI implementation binding a single logical [[WalStreamId]] onto a shared per-WAL-device [[WalEngine]].\
 	 * Neither [[load]] nor [[save]] ever throws synchronously or blocks `sequencer`.
 	 * @param walEngine shared per-device WAL engine handling multiplexed group-commit `fsync` and segment lifecycle.
-	 * @param streamId unique [[WalStreamId]] identifying this participant's logical WAL stream and snapshot namespace (defaults to [[WalStreamId.Default]] for single-stream deployments). */
+	 * @param streamId unique [[WalStreamId]] identifying this participant's logical WAL stream and snapshot namespace (defaults to [[WalStreamId.Default]] for single-stream deployments).
+	 * @param compactionPolicy optional per-stream [[WalCompactionPolicy]] overriding [[WalCompactionPolicy.defaultFor]] for `walEngine.config`. */
 	final class DurableStorage(
 		val walEngine: WalEngine,
-		val streamId: WalStreamId = WalStreamId.Default
+		val streamId: WalStreamId = WalStreamId.Default,
+		compactionPolicy: Maybe[WalCompactionPolicy] = Maybe.empty
 	) extends Storage {
+
+		/** Effective [[WalCompactionPolicy]] governing workspaces loaded through this storage instance, defaulting to [[WalCompactionPolicy.defaultFor]]. */
+		val resolvedCompactionPolicy: WalCompactionPolicy =
+			if compactionPolicy.isDefined then compactionPolicy.get else WalCompactionPolicy.defaultFor(walEngine.config)
 
 		override def load: sequencer.Capture[DurableWorkspace] = {
 			try {
@@ -473,7 +601,11 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 											initialVotedFor = Maybe.empty,
 											initialSnapshot = Maybe.empty,
 											initialLogBufferOffset = 1L,
-											initialRecords = EmptyRecordArray
+											initialRecords = EmptyRecordArray,
+											initialRecordByteLengths = EmptyIntArray,
+											walEngine = walEngine,
+											compactionMetrics = snap.compactionMetrics,
+											compactionPolicy = resolvedCompactionPolicy
 										)
 										thisCaptor.captureSync(ws)
 										()
@@ -673,12 +805,14 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 
 				val locs = snap.recordLocations
 				val records = if locs.isEmpty then EmptyRecordArray else new Array[Record](locs.length)
+				val recordByteLengths = if locs.isEmpty then EmptyIntArray else new Array[Int](locs.length)
 				val smallBuf = ByteBuffer.allocate(9)
 				val countLenBuf = ByteBuffer.allocate(8)
 
 				var i = 0
 				while i < locs.length do {
 					val loc = locs(i)
+					recordByteLengths(i) = loc.byteLength
 					val segKey = java.lang.Long.valueOf(loc.segmentId)
 					val segHandle = leasedHandles.get(segKey)
 					if segHandle eq null then {
@@ -782,7 +916,11 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 						initialVotedFor = decodedVotedFor,
 						initialSnapshot = decodedSnapshot,
 						initialLogBufferOffset = snap.logBufferOffset,
-						initialRecords = records
+						initialRecords = records,
+						initialRecordByteLengths = recordByteLengths,
+						walEngine = walEngine,
+						compactionMetrics = snap.compactionMetrics,
+						compactionPolicy = resolvedCompactionPolicy
 					)
 					captor.captureSync(ws)
 					()
@@ -943,6 +1081,9 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 					} else if _stagedSnapshotSource.isDefined then {
 						_stagedSnapshotSource.get.close()
 					}
+					if _encodedRecords.nonEmpty then {
+						workspace.recordPersistedByteLengths(firstAppendedIndex, _encodedRecords)
+					}
 					this.captureSync(())
 				}
 			}
@@ -952,6 +1093,7 @@ trait Nio2PersistenceCdm extends ConsensusStorageCdm {
 
 private[nio2] object Nio2PersistenceCdm {
 	private val EmptyRecordArray: Array[Record] = Array.empty[Record]
+	private val EmptyIntArray: Array[Int] = Array.empty[Int]
 	private val EmptyEncodedRecordArray: Array[WalBinaryFormat.EncodedWalRecord] = Array.empty[WalBinaryFormat.EncodedWalRecord]
 
 	private def releaseTemporaryLeases(handles: util.HashMap[java.lang.Long, WalSegmentHandle], runDeletionInline: Boolean): Unit = {

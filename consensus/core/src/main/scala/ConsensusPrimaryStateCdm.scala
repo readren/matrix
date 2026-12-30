@@ -131,6 +131,14 @@ trait ConsensusPrimaryStateCdm { this: ConsensusStorageCdm & ConsensusElectorate
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
 		def logBufferOffset: RecordIndex = workspace.logBufferOffset
 
+		/** Delegates compaction retention evaluation to the underlying [[Workspace]] for the given `highestAppliedCommandIndex`.
+		 * @param highestAppliedCommandIndex the index of the highest record applied to the state machine.
+		 * @return a negative value (such as [[ConsensusStorageCdm.NoCompaction]]) if compaction should not run, or the non-negative count of trailing applied records to retain.
+		 * @see [[PrimaryState]] for causal observation safety invariants. */
+		def determineCompactionRetention(highestAppliedCommandIndex: RecordIndex): Int = {
+			workspace.determineCompactionRetention(highestAppliedCommandIndex)
+		}
+
 		/** @return the index of the latest [[ElectorateChange]] record in the log or latest snapshot.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
 		def indexOfLatestElectorateChange: RecordIndex = _indexOfLatestElectorateChange

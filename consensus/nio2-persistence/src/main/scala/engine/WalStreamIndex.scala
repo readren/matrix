@@ -18,10 +18,16 @@ private[nio2] final case class WalRecordLocation(
 	codecVersion: ProtocolVersion
 )
 
+/** Narrow read-only view of a stream's live WAL segment bounds published lock-free from the WAL writer thread to `sequencer` for compaction policy evaluation. */
+private[nio2] trait StreamCompactionMetrics {
+	/** Returns the exact minimum segment identifier holding any live uncompacted record for this stream, or `0L` if the stream has no live uncompacted records. */
+	def oldestRecordSegmentId: Long
+}
+
 /** Per-stream durable index state owned exclusively by the single WAL writer thread (and initialized during single-threaded startup recovery in [[WalRecoveryScanner]]).\
  * Tracks durable metadata, active snapshot descriptor/source, and live uncompacted record disk locations in zero-boxing primitive parallel circular arrays.
  * @param streamId the [[WalStreamId]] owned by this entry. */
-private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
+private[engine] final class WalStreamEntry(val streamId: WalStreamId) extends StreamCompactionMetrics {
 
 	/** Monotonic per-stream WAL sequence number incremented on every `STREAM_DELTA` and `STREAM_PURGED` commit. */
 	var latestWalSequence: Long = 0L
@@ -82,6 +88,11 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 	private var recordWalSequences: Array[Long] = new Array[Long](capacity)
 	private var recordCodecVersions: Array[Short] = new Array[Short](capacity)
 
+	/** Published exact minimum segment identifier across all live uncompacted records in the ring (`0L` when empty), written exclusively by the WAL writer thread and read lock-free from `sequencer`. */
+	@volatile private var _oldestRecordSegmentId: Long = 0L
+
+	override def oldestRecordSegmentId: Long = _oldestRecordSegmentId
+
 	/** Returns `true` if this stream has any live durable state (metadata, snapshot, or uncompacted records). */
 	inline def isActive: Boolean = hasMetadata || ringSize > 0
 
@@ -136,6 +147,10 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 		recordCodecVersions(slot) = codecVersion.identifier.toShort
 		ringSize += 1
 		durableFirstEmptyRecordIndex += 1L
+		// Update _oldestRecordSegmentId only when transitioning from empty or when recovery inserts an out-of-order relocated record, avoiding a @volatile store on steady-state appends.
+		if _oldestRecordSegmentId == 0L || segmentId < _oldestRecordSegmentId then {
+			_oldestRecordSegmentId = segmentId
+		}
 	}
 
 	/** Truncates all record locations at indices `>= fromIndex`, updating ring bounds BEFORE invoking `onRemoved(segmentId, byteLength)` so pin reconciliation observes the post-truncation state. */
@@ -145,11 +160,20 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 			val targetSize = math.max(0L, fromIndex - durableLogBufferOffset).toInt
 			ringSize = targetSize
 			durableFirstEmptyRecordIndex = durableLogBufferOffset + targetSize
+			val currentOldest = _oldestRecordSegmentId
+			var removedOldest = false
 			var i = targetSize
 			while i < oldSize do {
 				val slot = (ringHead + i) & ringMask
-				onRemoved(recordSegmentIds(slot), recordByteLengths(slot))
+				val segId = recordSegmentIds(slot)
+				if segId == currentOldest then removedOldest = true
+				onRemoved(segId, recordByteLengths(slot))
 				i += 1
+			}
+			if ringSize == 0 then {
+				if currentOldest != 0L then _oldestRecordSegmentId = 0L
+			} else if removedOldest then {
+				recomputeOldestRecordSegmentId()
 			}
 		}
 	}
@@ -164,11 +188,20 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 			ringSize -= dropCount
 			durableLogBufferOffset = newOffset
 			if durableFirstEmptyRecordIndex < newOffset then durableFirstEmptyRecordIndex = newOffset
+			val currentOldest = _oldestRecordSegmentId
+			var removedOldest = false
 			var i = 0
 			while i < dropCount do {
 				val slot = (oldHead + i) & ringMask
-				onRemoved(recordSegmentIds(slot), recordByteLengths(slot))
+				val segId = recordSegmentIds(slot)
+				if segId == currentOldest then removedOldest = true
+				onRemoved(segId, recordByteLengths(slot))
 				i += 1
+			}
+			if ringSize == 0 then {
+				if currentOldest != 0L then _oldestRecordSegmentId = 0L
+			} else if removedOldest then {
+				recomputeOldestRecordSegmentId()
 			}
 		}
 	}
@@ -181,6 +214,7 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 		ringSize = 0
 		durableLogBufferOffset = newOffset
 		durableFirstEmptyRecordIndex = newOffset
+		if _oldestRecordSegmentId != 0L then _oldestRecordSegmentId = 0L
 		var i = 0
 		while i < oldSize do {
 			val slot = (oldHead + i) & ringMask
@@ -222,8 +256,27 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 	/** Updates the disk location of a live record relocated from `oldSegmentId` to `newSegmentId`. */
 	def relocateRecordLocation(recordIndex: RecordIndex, newSegmentId: Long, newFileOffset: Long): Unit = {
 		val slot = (ringHead + (recordIndex - durableLogBufferOffset).toInt) & ringMask
+		val oldSegmentId = recordSegmentIds(slot)
 		recordSegmentIds(slot) = newSegmentId
 		recordFileOffsets(slot) = newFileOffset
+		// Recompute immediately when relocating a record off the current minimum segment so compaction checks never observe a stale segment age.
+		if oldSegmentId == _oldestRecordSegmentId && newSegmentId != oldSegmentId then {
+			recomputeOldestRecordSegmentId()
+		}
+	}
+
+	/** Scans live records to compute the exact minimum segment identifier, issuing a `@volatile` store strictly when the minimum changes. */
+	private def recomputeOldestRecordSegmentId(): Unit = {
+		var minSeg = 0L
+		var i = 0
+		while i < ringSize do {
+			val segId = recordSegmentIds((ringHead + i) & ringMask)
+			if minSeg == 0L || segId < minSeg then minSeg = segId
+			i += 1
+		}
+		if minSeg != _oldestRecordSegmentId then {
+			_oldestRecordSegmentId = minSeg
+		}
 	}
 
 	/** Returns `true` if this stream has at least one live metadata anchor (term/vote or snapshot) or uncompacted record residing on `segmentId`. */
@@ -287,7 +340,8 @@ private[engine] final class WalStreamEntry(val streamId: WalStreamId) {
 			snapshotDescriptor = snapshotDescriptor,
 			activeSnapshotLifecycle = activeSnapshotLifecycle,
 			logBufferOffset = durableLogBufferOffset,
-			recordLocations = IArray.unsafeFromArray(locs)
+			recordLocations = IArray.unsafeFromArray(locs),
+			compactionMetrics = this
 		)
 	}
 }
@@ -302,7 +356,8 @@ private[nio2] final case class StreamLoadSnapshot(
 	snapshotDescriptor: Maybe[RawSnapshotDescriptor],
 	activeSnapshotLifecycle: Maybe[SnapshotFileLifecycle],
 	logBufferOffset: RecordIndex,
-	recordLocations: IArray[WalRecordLocation]
+	recordLocations: IArray[WalRecordLocation],
+	compactionMetrics: StreamCompactionMetrics
 )
 
 /** Per-segment pin accounting entry owned exclusively by the WAL writer thread inside [[SegmentPinTracker]]. */

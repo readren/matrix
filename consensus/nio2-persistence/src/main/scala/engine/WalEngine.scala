@@ -152,6 +152,9 @@ final class WalEngine private (
 	/** Total number of uncompacted raw records relocated during segment reclamation. */
 	def relocatedRecordCount: Long = metrics.relocatedRecordCount
 
+	/** Identifier of the currently active tail WAL segment receiving new writes. */
+	def currentActiveSegmentId: Long = appender.currentActiveSegmentId
+
 	/** Returns `true` if this [[WalEngine]] has transitioned into its fail-stop poisoned state after a fatal WAL I/O error. */
 	def isFaulted: Boolean = faultRef.get() ne null
 

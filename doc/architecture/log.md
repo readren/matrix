@@ -3,8 +3,13 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-29T23:45:00Z"
+timestamp: "2026-12-30T17:30:00Z"
 ---
+
+## [2026-12-30T17:30:00Z]
+
+- Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Sections 2.III, 8.II, and 8.III to specify `Workspace.determineCompactionRetention` as the single source of truth for compaction decisions (evaluated strictly over compactable applied records and re-evaluated after `CausalFence` anchoring prior to snapshot capture).
+- Updated [durable-storage-engine.md](durable-storage-engine.md) Section 5 to document storage-aware per-stream compaction (`WalCompactionPolicy` over zero-allocation `WalCompactionContext`), rule priority ordering (aging-segment unpinning, 50%-hysteresis byte footprint, then count bound), `sequencer`-confined compactable byte tracking with unapplied-tail immunity, lock-free segment-age publication, and coordination with background raw-frame relocation fallback for dormant streams.
 
 ## [2026-12-29T23:45:00Z]
 

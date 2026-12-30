@@ -75,8 +75,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 		val router: InMemoryGroupRouter[Cmd],
 		val initialProbablePeers: ListSet[String],
 		override val sequencer: SchedulingDoer,
-		override val logCompactionThreshold: Int,
-		override val logRetentionAfterSnapshot: Int,
+		val compactionPolicy: WalCompactionPolicy,
 		cmdSer: Serializer[Cmd],
 		cmdDeser: Deserializer[Cmd],
 		extractKey: Cmd => String,
@@ -102,6 +101,10 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 		private val seenKeys = scala.collection.mutable.HashSet.empty[String]
 		private var appliedCount: Int = 0
 		private var lastAppliedIndex: RecordIndex = 0L
+		private val _snapshotCount = new java.util.concurrent.atomic.AtomicInteger(0)
+
+		/** Total number of `StateMachine.takeSnapshot()` calls executed by this node. */
+		def snapshotCount: Int = _snapshotCount.get()
 
 		/** Returns a snapshot of applied `(index, key)` entries (read safely on sequencer). */
 		def snapshotAppliedEntries(): List[(RecordIndex, String)] = {
@@ -127,6 +130,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 			}
 
 			override def takeSnapshot(): sequencer.Capture[SnapshotByteSource] = {
+				_snapshotCount.incrementAndGet()
 				val sb = new StringBuilder()
 				sb.append(appliedCount).append('|')
 				var i = 0
@@ -302,7 +306,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 			override def onBecameQuiesced(previous: RoleOrdinal, term: Term, motive: Try[String]): Unit = currentRole = QUIESCED
 		}
 
-		val storage: DurableStorage = new DurableStorage(walEngine, streamId)
+		val storage: DurableStorage = new DurableStorage(walEngine, streamId, Maybe(compactionPolicy))
 		@volatile var participant: ConsensusParticipant | Null = null
 
 		def start(seedParticipants: Maybe[Set[String]]): Unit = {
@@ -383,8 +387,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 						router = router,
 						initialProbablePeers = peerList,
 						sequencer = dp.provide(s"s-${ids(i)}"),
-						logCompactionThreshold = 10,
-						logRetentionAfterSnapshot = 2,
+						compactionPolicy = WalCompactionPolicy.countBased(10, 2),
 						cmdSer = summon[Serializer[SimpleCommand]],
 						cmdDeser = summon[Deserializer[SimpleCommand]],
 						extractKey = c => s"${c.seq}:${c.payload}",
@@ -423,8 +426,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 						router = router,
 						initialProbablePeers = peerList,
 						sequencer = dp.provide("s-n3-restarted"),
-						logCompactionThreshold = 10,
-						logRetentionAfterSnapshot = 2,
+						compactionPolicy = WalCompactionPolicy.countBased(10, 2),
 						cmdSer = summon[Serializer[SimpleCommand]],
 						cmdDeser = summon[Deserializer[SimpleCommand]],
 						extractKey = c => s"${c.seq}:${c.payload}",
@@ -468,8 +470,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 						router = recRouter,
 						initialProbablePeers = peerList,
 						sequencer = dp.provide(s"rec-${ids(i)}"),
-						logCompactionThreshold = 10,
-						logRetentionAfterSnapshot = 2,
+						compactionPolicy = WalCompactionPolicy.countBased(10, 2),
 						cmdSer = summon[Serializer[SimpleCommand]],
 						cmdDeser = summon[Deserializer[SimpleCommand]],
 						extractKey = c => s"${c.seq}:${c.payload}",
@@ -514,8 +515,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 						router = simpleRouter,
 						initialProbablePeers = peerList,
 						sequencer = dp.provide(s"ms-simple-${ids(i)}"),
-						logCompactionThreshold = 8,
-						logRetentionAfterSnapshot = 2,
+						compactionPolicy = WalCompactionPolicy.countBased(8, 2),
 						cmdSer = summon[Serializer[SimpleCommand]],
 						cmdDeser = summon[Deserializer[SimpleCommand]],
 						extractKey = c => s"s:${c.seq}",
@@ -530,8 +530,7 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 						router = blobRouter,
 						initialProbablePeers = peerList,
 						sequencer = dp.provide(s"ms-blob-${ids(i)}"),
-						logCompactionThreshold = 8,
-						logRetentionAfterSnapshot = 2,
+						compactionPolicy = WalCompactionPolicy.countBased(8, 2),
 						cmdSer = StagedBlobCommand.serializer,
 						cmdDeser = StagedBlobCommand.deserializer,
 						extractKey = c => s"b:${c.id}:${new String(readAllBytesSync(c.blob))}",
@@ -582,6 +581,324 @@ class ConsensusPersistenceIntegrationSuite extends FunSuite {
 					assert(!n3Rec.recoveredStreamIds.contains(streamSimple), "Purged streamSimple must not reappear after restart")
 					assert(n3Rec.recoveredStreamIds.contains(streamBlob), "Co-located streamBlob must survive streamSimple purge intact")
 				} finally n3Rec.close()
+			}
+		}
+	}
+
+	test("storage-aware aging-segment compaction prevents snow-plowing a slow stream while dormant stream still falls back to relocation") {
+		withTempDir("consensus-anti-snowplow-") { dir =>
+			withSchedulingDp { dp =>
+				val cfg = WalConfig(
+					walDirectory = dir,
+					targetSegmentSize = 16 * 1024L,
+					preallocateSegments = false,
+					maxRetainedSealedSegments = 2,
+					walReclamationThresholdBytes = 256 * 1024L,
+					relocationLiveByteRatioThreshold = 0.5,
+					maxRelocationBytesPerRollover = 1024 * 1024L
+				)
+				val engine = WalEngine.open(cfg)
+				val slowSid = WalStreamId(1L)
+				val hotSid = WalStreamId(2L)
+				val dormantSid = WalStreamId(3L)
+
+				val slowRouter = new InMemoryGroupRouter[SimpleCommand](identity)
+				val hotRouter = new InMemoryGroupRouter[SimpleCommand](identity)
+				val slowPolicy = WalCompactionPolicy.storageAware(
+					maxCompactableRecords = 1000,
+					maxCompactableBytes = 32L * 1024L * 1024L,
+					defaultRetention = 10,
+					earlyCompactionSegmentAge = 1L,
+					earlyCompactionMinBytes = 1024L
+				)
+				val hotPolicy = WalCompactionPolicy.countBased(maxCompactableRecords = 10, retentionCount = 1)
+
+				val slowNode = new DurableConsensusNode[SimpleCommand](
+					nodeId = "slow-1",
+					walEngine = engine,
+					streamId = slowSid,
+					router = slowRouter,
+					initialProbablePeers = ListSet("slow-1"),
+					sequencer = dp.provide("slow-seq"),
+					compactionPolicy = slowPolicy,
+					cmdSer = summon[Serializer[SimpleCommand]],
+					cmdDeser = summon[Deserializer[SimpleCommand]],
+					extractKey = c => s"slow:${c.seq}",
+					discardCmd = _ => ()
+				)
+				val hotNode = new DurableConsensusNode[SimpleCommand](
+					nodeId = "hot-1",
+					walEngine = engine,
+					streamId = hotSid,
+					router = hotRouter,
+					initialProbablePeers = ListSet("hot-1"),
+					sequencer = dp.provide("hot-seq"),
+					compactionPolicy = hotPolicy,
+					cmdSer = summon[Serializer[SimpleCommand]],
+					cmdDeser = summon[Deserializer[SimpleCommand]],
+					extractKey = c => s"hot:${c.seq}",
+					discardCmd = _ => ()
+				)
+
+				try {
+					// Seed a genuinely dormant stream on segment 1 (zero consensus participant running) so it relies on RolloverRelocator fallback.
+					val dormantHost = new SimplePersistenceHost(dp.provide("dormant-seq"))
+					val dormantSt = new dormantHost.DurableStorage(engine, dormantSid)
+					val dormantWs = awaitCapture(dormantHost.sequencer)(dormantSt.load)
+					awaitCapture(dormantHost.sequencer) {
+						dormantWs.setTermAndVote(1.asInstanceOf[Term], Maybe("d-1"))
+						dormantWs.appendRecord(CommandRecord(1.asInstanceOf[Term], SimpleCommand("d", 1L, "dormant-" + ("z" * 200))))
+						dormantSt.save(dormantWs)
+					}
+					awaitCapture(dormantHost.sequencer)(dormantWs.release())
+
+					// Start single-node slow and hot consensus participants sharing the same WalEngine.
+					slowNode.start(Maybe(Set("slow-1")))
+					hotNode.start(Maybe(Set("hot-1")))
+
+					// Slow stream commits 3 records totaling > 1 KiB (far below maxCompactableRecords = 1000).
+					for s <- 1L to 3L do {
+						submitUntilProcessed(IndexedSeq(slowNode), () => SimpleCommand("slow", s, "p" * 400))
+					}
+					assertEquals(slowNode.snapshotCount, 0, "Slow stream must not compact on segment 1 before sibling rollovers")
+
+					// Hot stream drives segment rollovers until segment 1 ages past earlyCompactionSegmentAge = 1.
+					var hSeq = 1L
+					while engine.currentActiveSegmentId < 2L do {
+						submitUntilProcessed(IndexedSeq(hotNode), () => SimpleCommand("hot", hSeq, "h" * 1000))
+						hSeq += 1L
+					}
+
+					// Commit one more slow command on segment 2: Aging-Segment Rule must trigger early compaction (0 retention) BEFORE relocation runs!
+					val relocatedBeforeSlowCompaction = engine.relocatedRecordCount
+					submitUntilProcessed(IndexedSeq(slowNode), () => SimpleCommand("slow", 4L, "q" * 400))
+					assert(eventually(timeoutMs = 5000L)(slowNode.snapshotCount >= 1), "Slow stream must compact early via Aging-Segment Rule")
+					assertEquals(engine.relocatedRecordCount, relocatedBeforeSlowCompaction, "Slow stream must unpin segment 1 via early compaction without relocating its records")
+
+					// Continue driving hot stream rollovers so RolloverRelocator relocates the genuinely dormant stream off segment 1 and reclaims segment 1.
+					val seg1Path = WalEngine.segmentPath(dir, 1L)
+					while Files.exists(seg1Path) && hSeq < 150L do {
+						submitUntilProcessed(IndexedSeq(hotNode), () => SimpleCommand("hot", hSeq, "h" * 1000))
+						hSeq += 1L
+					}
+					assert(eventually(timeoutMs = 5000L)(!Files.exists(seg1Path)), "Dormant stream must be relocated off segment 1 so segment 1 is reclaimed")
+					assertEquals(engine.relocatedRecordCount, 1L, "Strictly the single dormant record must be relocated off segment 1; slow stream must have zero relocated records")
+					assert(engine.relocatedAnchorCount >= 1L, "Expected fallback metadata-anchor relocation for the dormant stream")
+
+					// Run a second slow + hot rollover cycle and verify the slow stream compacts early again without relocating any slow-stream records.
+					val segForSecondSlowBatch = engine.currentActiveSegmentId
+					val relocatedBeforeSecondCycle = engine.relocatedRecordCount
+					for s <- 5L to 7L do {
+						submitUntilProcessed(IndexedSeq(slowNode), () => SimpleCommand("slow", s, "r" * 400))
+					}
+					while engine.currentActiveSegmentId <= segForSecondSlowBatch && hSeq < 250L do {
+						submitUntilProcessed(IndexedSeq(hotNode), () => SimpleCommand("hot", hSeq, "h" * 1000))
+						hSeq += 1L
+					}
+					submitUntilProcessed(IndexedSeq(slowNode), () => SimpleCommand("slow", 8L, "s" * 400))
+					assert(eventually(timeoutMs = 5000L)(slowNode.snapshotCount >= 2), "Slow stream must compact early again on the second aging-segment cycle")
+					assertEquals(engine.relocatedRecordCount, relocatedBeforeSecondCycle, "Second slow-stream cycle must unpin via early compaction without relocating slow-stream records")
+
+					slowNode.stop()
+					hotNode.stop()
+				} finally engine.close()
+
+				val recEngine = WalEngine.open(cfg)
+				try {
+					assert(recEngine.recoveredStreamIds.contains(slowSid))
+					assert(recEngine.recoveredStreamIds.contains(hotSid))
+					assert(recEngine.recoveredStreamIds.contains(dormantSid))
+				} finally recEngine.close()
+			}
+		}
+	}
+
+	test("byte-triggered compaction evicts large StagedBlobCommand in one snapshot without thrashing and reclaims segments") {
+		withTempDir("consensus-byte-compaction-") { dir =>
+			withSchedulingDp { dp =>
+				val cfg = WalConfig(
+					walDirectory = dir,
+					targetSegmentSize = 16 * 1024L,
+					preallocateSegments = false,
+					maxRetainedSealedSegments = 2
+				)
+				val engine = WalEngine.open(cfg)
+				val sid = WalStreamId(42L)
+				val router = new InMemoryGroupRouter[StagedBlobCommand](cmd => new StagedBlobCommand(cmd.id, cmd.label, BufferByteSource(readAllBytesSync(cmd.blob))))
+				val policy = WalCompactionPolicy.storageAware(
+					maxCompactableRecords = 1000,
+					maxCompactableBytes = 12L * 1024L,
+					defaultRetention = 10,
+					earlyCompactionSegmentAge = 10L,
+					earlyCompactionMinBytes = 100L * 1024L * 1024L
+				)
+				val node = new DurableConsensusNode[StagedBlobCommand](
+					nodeId = "b-1",
+					walEngine = engine,
+					streamId = sid,
+					router = router,
+					initialProbablePeers = ListSet("b-1"),
+					sequencer = dp.provide("byte-seq"),
+					compactionPolicy = policy,
+					cmdSer = StagedBlobCommand.serializer,
+					cmdDeser = StagedBlobCommand.deserializer,
+					extractKey = c => s"b:${c.id}",
+					discardCmd = _.blob.close()
+				)
+
+				try {
+					node.start(Maybe(Set("b-1")))
+
+					// Commit 3 small blob commands (far below maxCompactableRecords = 1000 and maxCompactableBytes = 12 KiB).
+					for i <- 1L to 3L do {
+						submitUntilProcessed(IndexedSeq(node), () => new StagedBlobCommand(i, s"s-$i", BufferByteSource("tiny".getBytes("UTF-8"))))
+					}
+					assertEquals(node.snapshotCount, 0)
+
+					// Commit 1 large 14 KiB blob command backed by an ephemeral deleteOnClose staging file -> immediate staging unlink + exactly one byte-footprint snapshot with 0 retention.
+					val stagingDir = dir.resolve("staging")
+					Files.createDirectories(stagingDir)
+					val (stagingPath, stagedSource) = createStagedFileSource(stagingDir, "large-4.bin", new Array[Byte](14 * 1024))
+					submitUntilProcessed(IndexedSeq(node), () => new StagedBlobCommand(4L, "large-4", stagedSource))
+					assert(eventually(timeoutMs = 5000L)(!Files.exists(stagingPath)), "Ephemeral staging file must be unlinked immediately after WAL re-anchoring")
+					assert(eventually(timeoutMs = 5000L)(node.snapshotCount == 1), s"Expected 1 snapshot after large blob command, got ${node.snapshotCount}")
+
+					// Commit 3 follow-up 2 KiB blob commands (total ~6 KiB < 12 KiB threshold, so no second compaction); the first command alone overflows the remaining ~1.5 KiB on segment 1, pushing all three onto segment 2 so zero live WalSliceByteSource leases remain on segment 1.
+					for i <- 5L to 7L do {
+						submitUntilProcessed(IndexedSeq(node), () => new StagedBlobCommand(i, s"s-$i", BufferByteSource(new Array[Byte](2 * 1024))))
+					}
+					Thread.sleep(100L)
+					assertEquals(node.snapshotCount, 1, "Follow-up commands below byte threshold must not thrash snapshots after large payload eviction")
+					assert(engine.currentActiveSegmentId >= 2L, s"Expected follow-up commands to roll onto segment >= 2, got active=${engine.currentActiveSegmentId}")
+
+					// Drive a sibling stream across segment rollovers so segment 1 seals and verify segment 1 is deleted from disk (confirming WalSliceByteSource leases were released).
+					val hotHost = new SimplePersistenceHost(dp.provide("byte-hot-seq"))
+					val hotSt = new hotHost.DurableStorage(engine, WalStreamId(99L))
+					val hotWs = awaitCapture(hotHost.sequencer)(hotSt.load)
+					val ec = SoleElectorateChange(1.asInstanceOf[Term], "ec-hot", 1.asInstanceOf[Term], Set("h"), Set("h"))
+					val seg1Path = WalEngine.segmentPath(dir, 1L)
+					var hotSeq = 1L
+					while Files.exists(seg1Path) && hotSeq < 150L do {
+						awaitCapture(hotHost.sequencer) {
+							hotWs.setCurrentTerm(1.asInstanceOf[Term])
+							hotWs.appendRecord(CommandRecord(1.asInstanceOf[Term], SimpleCommand("hot", hotSeq, "h" * 1000)))
+							hotSt.save(hotWs)
+						}
+						if hotSeq % 10L == 0L then {
+							awaitCapture(hotHost.sequencer) {
+								hotWs.truncatePrefix(SnapshotData(hotSeq, 1.asInstanceOf[Term], ec, 1L, BufferByteSource(s"hs-$hotSeq".getBytes)))
+								hotSt.save(hotWs)
+							}
+						}
+						hotSeq += 1L
+					}
+					val remainingLogs = Files.list(dir).filter(_.getFileName.toString.endsWith(".log")).map(_.getFileName.toString).toList
+					assert(
+						eventually(timeoutMs = 5000L)(!Files.exists(seg1Path)),
+						s"Segment 1 must be reclaimed from disk once large payload is evicted and leases drain (active=${engine.currentActiveSegmentId}, rollovers=${engine.rolloverCount}, relocAnchors=${engine.relocatedAnchorCount}, relocRecords=${engine.relocatedRecordCount}, hotSeq=$hotSeq, logs=$remainingLogs)"
+					)
+					awaitCapture(hotHost.sequencer)(hotWs.release())
+
+					node.stop()
+				} finally engine.close()
+
+				// Cold restart recovery must restore all 7 applied commands cleanly and accept command 8.
+				val recEngine = WalEngine.open(cfg)
+				val recNode = new DurableConsensusNode[StagedBlobCommand](
+					nodeId = "b-1",
+					walEngine = recEngine,
+					streamId = sid,
+					router = router,
+					initialProbablePeers = ListSet("b-1"),
+					sequencer = dp.provide("byte-seq-rec"),
+					compactionPolicy = policy,
+					cmdSer = StagedBlobCommand.serializer,
+					cmdDeser = StagedBlobCommand.deserializer,
+					extractKey = c => s"b:${c.id}",
+					discardCmd = _.blob.close()
+				)
+				try {
+					recNode.start(Maybe.empty)
+					submitUntilProcessed(IndexedSeq(recNode), () => new StagedBlobCommand(8L, "after-restart", BufferByteSource("tiny".getBytes("UTF-8"))))
+					assert(eventually(timeoutMs = 5000L)(recNode.latestAppliedCount() == 8), s"Expected 8 applied commands after cold restart, got ${recNode.latestAppliedCount()}")
+					recNode.stop()
+				} finally recEngine.close()
+			}
+		}
+	}
+
+	test("uncommitted large StagedBlobCommand in WAL tail does not trigger snapshot thrashing until committed and applied") {
+		withTempDir("consensus-unapplied-tail-") { dir =>
+			withSchedulingDp { dp =>
+				val cfg = WalConfig(walDirectory = dir, targetSegmentSize = 32 * 1024L, preallocateSegments = false)
+				val engine = WalEngine.open(cfg)
+				val sid = WalStreamId(77L)
+				val router = new InMemoryGroupRouter[StagedBlobCommand](cmd => new StagedBlobCommand(cmd.id, cmd.label, BufferByteSource(readAllBytesSync(cmd.blob))))
+				val policy = WalCompactionPolicy.storageAware(
+					maxCompactableRecords = 1000,
+					maxCompactableBytes = 12L * 1024L,
+					defaultRetention = 10,
+					earlyCompactionSegmentAge = 10L,
+					earlyCompactionMinBytes = 100L * 1024L * 1024L
+				)
+				val follower = new DurableConsensusNode[StagedBlobCommand](
+					nodeId = "n2",
+					walEngine = engine,
+					streamId = sid,
+					router = router,
+					initialProbablePeers = ListSet("n1", "n2"),
+					sequencer = dp.provide("tail-follower-seq"),
+					compactionPolicy = policy,
+					cmdSer = StagedBlobCommand.serializer,
+					cmdDeser = StagedBlobCommand.deserializer,
+					extractKey = c => s"b:${c.id}",
+					discardCmd = _.blob.close()
+				)
+				try {
+					follower.start(Maybe(Set("n1", "n2")))
+					val ec = SoleElectorateChange(1.asInstanceOf[Term], "ec-1", 1.asInstanceOf[Term], Set("n1", "n2"), Set("n1", "n2"))
+					val batch = IArray[Record](
+						ec,
+						CommandRecord(1.asInstanceOf[Term], new StagedBlobCommand(1L, "s1", BufferByteSource("tiny".getBytes("UTF-8")))),
+						CommandRecord(1.asInstanceOf[Term], new StagedBlobCommand(2L, "s2", BufferByteSource("tiny".getBytes("UTF-8")))),
+						CommandRecord(1.asInstanceOf[Term], new StagedBlobCommand(3L, "huge-3", BufferByteSource(new Array[Byte](14 * 1024))))
+					)
+					// Commit indices 1..3 while leaving the 14 KiB command at index 4 durably persisted but uncommitted/unapplied.
+					val res1 = awaitCapture(follower.sequencer)(
+						follower.inboundPort.nn.onAppendRecords("n1", 1.asInstanceOf[Term], 0L, PRE_INIT, batch, 3L, 1.asInstanceOf[Term])
+					)
+					assert(res1.isInstanceOf[AppendResult_Accepted], s"Expected accepted AppendRecords, got $res1")
+					assert(eventually(timeoutMs = 5000L)(follower.latestAppliedCount() == 2))
+					Thread.sleep(150L)
+					assertEquals(follower.snapshotCount, 0, "Durable uncommitted 14 KiB tail entry must not trigger compaction")
+
+					// Advance commitIndex to 4L -> huge-3 applies and triggers exactly one byte-footprint snapshot.
+					val res2 = awaitCapture(follower.sequencer)(
+						follower.inboundPort.nn.onAppendRecords("n1", 1.asInstanceOf[Term], 4L, 1.asInstanceOf[Term], IArray.empty, 4L, 1.asInstanceOf[Term])
+					)
+					assert(res2.isInstanceOf[AppendResult_Accepted])
+					assert(eventually(timeoutMs = 5000L)(follower.latestAppliedCount() == 3))
+					assert(eventually(timeoutMs = 5000L)(follower.snapshotCount == 1), s"Expected 1 snapshot after committing huge-3, got ${follower.snapshotCount}")
+
+					// Commit one more small command -> must not thrash snapshots.
+					val res3 = awaitCapture(follower.sequencer)(
+						follower.inboundPort.nn.onAppendRecords(
+							"n1",
+							1.asInstanceOf[Term],
+							4L,
+							1.asInstanceOf[Term],
+							IArray(CommandRecord(1.asInstanceOf[Term], new StagedBlobCommand(4L, "s4", BufferByteSource("tiny".getBytes("UTF-8"))))),
+							5L,
+							1.asInstanceOf[Term]
+						)
+					)
+					assert(res3.isInstanceOf[AppendResult_Accepted])
+					assert(eventually(timeoutMs = 5000L)(follower.latestAppliedCount() == 4))
+					Thread.sleep(100L)
+					assertEquals(follower.snapshotCount, 1, "Follow-up small command must not re-trigger snapshot compaction")
+
+					follower.stop()
+				} finally engine.close()
 			}
 		}
 	}

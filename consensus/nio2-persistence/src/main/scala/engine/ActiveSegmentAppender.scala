@@ -33,10 +33,14 @@ private[engine] final class ActiveSegmentAppender(
 
 	// Active WAL tail segment state (owned exclusively by the WAL writer thread).
 	private var activeSegmentId: Long = recovery.activeSegmentId
+	@volatile private var _publishedActiveSegmentId: Long = recovery.activeSegmentId
 	private var activeChannel: FileChannel = recovery.activeSegmentChannel
 	private var activeWriteOffset: Long = recovery.activeSegmentWriteOffset
 	private var activeDurableFileSize: Long = recovery.activeSegmentDurableFileSize
 	private var activePreallocated: Boolean = recovery.activeSegmentPreallocated
+
+	/** Returns the identifier of the currently active tail WAL segment published for lock-free cross-thread reads. */
+	def currentActiveSegmentId: Long = _publishedActiveSegmentId
 
 	// Reusable writer-thread buffers and checksum state (zero steady-state allocation).
 	private val writeBuffer: ByteBuffer = ByteBuffer.allocateDirect(config.writeBufferCapacity)
@@ -385,6 +389,7 @@ private[engine] final class ActiveSegmentAppender(
 			catalog.registerActiveSegment(nextSegmentId, newPath, config.blockingIoExecutor)
 
 			activeSegmentId = nextSegmentId
+			_publishedActiveSegmentId = nextSegmentId
 			activeChannel = newCh
 			activeWriteOffset = SegmentHeaderSize.toLong
 			activeDurableFileSize = newCh.size()
