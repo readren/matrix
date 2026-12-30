@@ -1,13 +1,13 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
 import readren.common.{BlockingIoExecutor, BufferByteSource, ByteSink, ByteSource, FileByteSink, FileByteSource, Maybe}
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 import readren.sequencer.{Doer, MilliDuration, SchedulingDoer, SchedulingExtension}
 
 import java.net.{InetSocketAddress, SocketAddress}

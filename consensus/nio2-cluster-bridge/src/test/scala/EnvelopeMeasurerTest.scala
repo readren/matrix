@@ -1,12 +1,12 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
 import readren.common.{ByteSource, ChunkedBufferByteSource}
 import readren.consensus.ConsensusWireTypesCdm
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
 
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 

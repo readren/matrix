@@ -1,10 +1,10 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.CommonSerializers
-import readren.nexus.cluster.serialization.CommonSerializers.given
+import readren.serialization.CommonSerializers
+import readren.serialization.CommonSerializers.given
 import readren.sequencer.SchedulingDoer
 
 import java.net.{InetSocketAddress, SocketAddress}
@@ -14,8 +14,8 @@ import scala.reflect.ClassTag
 
 class WakeUpSchedulingTest extends FunSuite with SchedulingDoerProviderSuiteSupport {
 
-	private val strSer: readren.nexus.cluster.serialization.Serializer[String] = summon
-	private val strDeser: readren.nexus.cluster.serialization.Deserializer[String] = summon
+	private val strSer: readren.serialization.Serializer[String] = summon
+	private val strDeser: readren.serialization.Deserializer[String] = summon
 
 	private class TestSdm(schedulingDoerProvider: SchedulingDoerProvider) extends Nio2ClusterBridgeCdm {
 		override type ParticipantId = String
@@ -27,11 +27,11 @@ class WakeUpSchedulingTest extends FunSuite with SchedulingDoerProviderSuiteSupp
 
 		override val sequencer: SchedulingDoer = schedulingDoerProvider.provide("test-sequencer")
 
-		override given participantIdSerializer: readren.nexus.cluster.serialization.Serializer[ParticipantId] = strSer
-		override given participantIdDeserializer: readren.nexus.cluster.serialization.Deserializer[ParticipantId] = strDeser
-		override given clientCommandSerializer: readren.nexus.cluster.serialization.Serializer[ClientCommand] = strSer
-		override given clientCommandDeserializer: readren.nexus.cluster.serialization.Deserializer[ClientCommand] = strDeser
-		override given stateMachineResponseSerializer: readren.nexus.cluster.serialization.Serializer[StateMachineResponse] = strSer
+		override given participantIdSerializer: readren.serialization.Serializer[ParticipantId] = strSer
+		override given participantIdDeserializer: readren.serialization.Deserializer[ParticipantId] = strDeser
+		override given clientCommandSerializer: readren.serialization.Serializer[ClientCommand] = strSer
+		override given clientCommandDeserializer: readren.serialization.Deserializer[ClientCommand] = strDeser
+		override given stateMachineResponseSerializer: readren.serialization.Serializer[StateMachineResponse] = strSer
 
 		override def contactAddressOf(id: ParticipantId): SocketAddress = new InetSocketAddress("127.0.0.1", 0)
 		override def localBindAddress: SocketAddress = new InetSocketAddress("127.0.0.1", 0)

@@ -48,7 +48,7 @@ object ConsensusParticipantSdm {
  * @see [[ConsensusParticipant]] for the main service implementation and detailed algorithm documentation
  * @define suppressSyntheticCompanionObject Suppresses the generation of the synthetic companion object. This dummy definition creates a name collision to prevent the compiler from generating a module for universal apply, thereby avoiding the bytecode overhead of a lazy-initialized nested module. By requiring a [[Nothing]] parameter, this method is made uncallable, ensuring any inadvertent use is caught at compile-time.
  */
-trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusClusterBridgeCdm with ConsensusElectorateCdm with ConsensusPrimaryStateCdm { thisModule =>
+trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusClusterBridgeCdm with ConsensusStorageCdm with ConsensusElectorateCdm with ConsensusPrimaryStateCdm { thisModule =>
 
 	import ConsensusParticipantSdm.*
 
@@ -1217,9 +1217,9 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 						machine.installSnapshot(snapshotSource).triggerSync(new sequencer.MonoObserver[Unit] {
 							override def onSuccess(a: Unit): Unit = {
 								endSnapshotBorrow(snapshotSource)
-								notifyListeners(_.onCommandApplied(snapshotData.lastIncludedRecordIndex, snapshotData.lastIncludedRecordTerm))
-								// highestAppliedCommandIndex is also read by handleAppendOutcome, Starting, and LogCompactionRun; update strictly after installSnapshot succeeds.
+								// highestAppliedCommandIndex is also read by handleAppendOutcome, Starting, and LogCompactionRun; update strictly after installSnapshot succeeds and before notifying listeners.
 								highestAppliedCommandIndex = snapshotData.lastIncludedRecordIndex
+								notifyListeners(_.onCommandApplied(snapshotData.lastIncludedRecordIndex, snapshotData.lastIncludedRecordTerm))
 								reanchorAndContinue(snapshotInstallDepth + 1)
 							}
 
@@ -1310,8 +1310,8 @@ trait ConsensusParticipantSdm extends ConsensusWireTypesCdm with ConsensusCluste
 					inFlightCommand = null
 					// End borrow before updating highestAppliedCommandIndex so any deferred eviction discards cleanly before further progress.
 					endClientCommandBorrow(appliedCommand)
-					notifyListeners(_.onCommandApplied(appliedIndex, appliedTerm))
 					highestAppliedCommandIndex = appliedIndex
+					notifyListeners(_.onCommandApplied(appliedIndex, appliedTerm))
 					currentRole.handleCommandRecordApplied(appliedIndex, smr)
 					// currentRole, isLogReplacementInFlight, and activePrimaryState.latestSnapshot may all have changed while applyClientCommand was in flight.
 					if !currentRole.isInstanceOf[StatefulRole] then {

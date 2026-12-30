@@ -1,8 +1,8 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import protocol.Record
-import readren.nexus.cluster.serialization.ProtocolVersion
+import readren.serialization.ProtocolVersion
 
 import java.lang.ref.{ReferenceQueue, WeakReference}
 import java.util

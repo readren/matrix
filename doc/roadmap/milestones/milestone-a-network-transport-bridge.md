@@ -4,21 +4,21 @@ id: "M-A"
 title: "Physical Network Transport Bridge"
 status: "COMPLETED"
 progress_percentage: 100
-target_modules: ["nexus/cluster", "consensus/core", "consensus/nio2-cluster-bridge"]
-prerequisites: ["single-group-consensus-engine"]
-timestamp: "2026-11-26T19:40:00Z"
+target_modules: ["serialization", "channel/nio2", "consensus/core", "consensus/nio2-cluster-bridge"]
+prerequisites: ["single-council-consensus-engine"]
+timestamp: "2026-12-22T22:55:00Z"
 ---
 
-# Milestone A: Physical Network Transport Bridge (`consensus/nio2-cluster-bridge` &harr; `nexus/cluster`)
+# Milestone A: Physical Network Transport Bridge (`consensus/nio2-cluster-bridge`, `channel/nio2` & `serialization`)
 
-**Status**: `[COMPLETED]` | **Progress**: 100% | **Target Modules**: `nexus/cluster`, `consensus/core`, `consensus/nio2-cluster-bridge` | **Parent Roadmap**: [Matrix System Architecture Roadmap](../index.md)
+**Status**: `[COMPLETED]` | **Progress**: 100% | **Target Modules**: `serialization`, `channel/nio2`, `consensus/core`, `consensus/nio2-cluster-bridge` | **Parent Roadmap**: [Matrix System Architecture Roadmap](../index.md)
 
 ---
 
 ## 1. Objective & Architectural Value
 
-- **Objective**: Implement a production-grade adapter (`Nio2ClusterBridgeCdm`) in `consensus/nio2-cluster-bridge` binding `ConsensusClusterBridgeCdm.ClusterBridge` to non-blocking NIO2 socket channels and serializers in `nexus/cluster`.
-- **Architectural Value**: Transitions the single-group consensus state machine from an in-memory simulation into a real distributed system capable of running across separate processes and physical hosts over TCP. Validates wire serialization, non-blocking transmitter backpressure, and network socket lifecycle handling under real latency.
+- **Objective**: Implement a production-grade adapter (`Nio2ClusterBridgeCdm`) in `consensus/nio2-cluster-bridge` (`readren.consensus.bridge.nio2`) binding `ConsensusClusterBridgeCdm.ClusterBridge` to non-blocking NIO.2 socket channels (`channel/nio2`, `readren.channel.nio2`) and binary serializers (`readren.serialization`).
+- **Architectural Value**: Transitions the single-council consensus state machine from an in-memory simulation into a real distributed system capable of running across separate processes and physical hosts over TCP. Validates wire serialization, non-blocking transmitter backpressure, and network socket lifecycle handling under real latency.
 - **Delegated Snapshot Chunking Invariant**: Leverages Lazy Raft's heartbeat-less architecture to delegate byte source chunking and frame streaming entirely to the cluster transport layer, keeping consensus RPC contracts atomic.
 
 ---
@@ -28,24 +28,24 @@ timestamp: "2026-11-26T19:40:00Z"
 ### In-Scope
 
 - **Consensus Message Codecs**: Implement binary serializers and deserializers in `consensus/nio2-cluster-bridge` for all consensus records: `StateInfo`, `Ballot`, `AppendRecords`, `InstallSnapshot`, client commands, and responses.
-- **Outbound RPC Dispatch**: Map consensus bridge calls (`howAreYou`, `requestBallot`, `appendRecords`, `installSnapshot`, `permitQuiescence`) to `nexus/cluster` `PipelinedTransmitter` instances (superseding the legacy `SequentialTransmitter` / `Transmitter` pair, which remains only as a candidate for future removal if confirmed unnecessary).
+- **Outbound RPC Dispatch**: Map consensus bridge calls (`howAreYou`, `requestBallot`, `appendRecords`, `installSnapshot`, `permitQuiescence`) to `PipelinedTransmitter` instances in `readren.channel.nio2` (superseding the legacy `SequentialTransmitter` / `Transmitter` pair, which remains only as a candidate for future removal if confirmed unnecessary).
 - **Inbound Message Dispatch**: Dispatch received network frames to `ClusterBridge.Delegate` methods (`onHowAreYou`, `onRequestBallot`, `onAppendRecords`, `onInstallSnapshot`, `onCommandFromClient`) strictly within the participant's `sequencer` thread.
 - **Cluster Electorate Integration**: Translate cluster topology and connectivity changes into `requestElectorateChange` calls.
 - **Multi-Process Test Harness**: Implement an automated test suite executing a multi-node cluster over loopback TCP sockets.
-- **Transport Snapshot Streaming & Partitioning**: Support streaming arbitrary-sized snapshot byte sources through `nexus/cluster` without circular storage buffer exhaustion.
+- **Transport Snapshot Streaming & Partitioning**: Support streaming arbitrary-sized snapshot byte sources through the NIO.2 channel transport (`PipelinedTransmitter` / `Receiver`) without circular storage buffer exhaustion.
 - **Adaptive Record Batch Encoding & Streaming**: Encode `Record` batches in `AppendRecords` and `InstallSnapshot` RPCs according to a configurable `RecordBatchEncodingStrategy` selector (`Unstaged`, `StagedOnSequencer`, `StagedOnCodecExecutor`) and automatically place pre-encoded batches inline or out-of-line via `ByteSource` based on exact encoded byte length and handshake-negotiated control-package capacity.
 
 ### Out-of-Scope
 
 - Co-located persistent disk storage (handled in Milestone M-B).
-- Shard routing and multi-raft coordination (handled in Milestone M-D).
+- Council routing and Multi-Raft coordination (handled in Milestone M-D).
 
 ---
 
 ## 3. Dependencies & Prerequisites
 
-- **Upstream Prerequisite**: Complete and verified single-group consensus state machine (`ConsensusParticipantSdm`).
-- **Downstream Dependents**: Milestone M-D (Multi-Raft Sharding & Control Plane Coordinator).
+- **Upstream Prerequisite**: Complete and verified single-council consensus state machine (`ConsensusParticipantSdm`).
+- **Downstream Dependents**: Milestone M-D (Multi-Raft Councils & Senate Governance).
 
 ---
 
@@ -55,11 +55,11 @@ timestamp: "2026-11-26T19:40:00Z"
 
 - [x] Define binary frame codecs and wire protocol hierarchy in `consensus/nio2-cluster-bridge` for consensus and client RPCs (`ClusterWireProtocol`).
 - [x] Implement `Nio2ClusterBridgeCdm` fulfilling the `ConsensusClusterBridgeCdm.ClusterBridge` interface.
-- [x] Connect outbound consensus RPC invocations to `nexus/cluster` `PipelinedTransmitter` instances.
+- [x] Connect outbound consensus RPC invocations to `PipelinedTransmitter` instances.
 - [x] Implement the inbound network reception pipeline routing frames to `ClusterBridge.Delegate` within the participant's `sequencer`.
 - [x] Wire cluster membership events to consensus electorate transition triggers.
 - [x] Implement an end-to-end multi-process test suite verifying linearizable consensus over real loopback network sockets.
-- [x] Implement transport-level byte source streaming and eager pre-delivery in `nexus/cluster` to transmit arbitrary snapshot byte sources without circular storage buffer exhaustion.
+- [x] Implement transport-level byte source streaming and eager pre-delivery in the NIO.2 channel layer to transmit arbitrary snapshot byte sources without circular storage buffer exhaustion.
 
 ### Pending Remediation & Hardening (Categorized)
 
@@ -82,7 +82,7 @@ timestamp: "2026-11-26T19:40:00Z"
 #### Category 3: Code Hygiene & Repository Cleanliness
 - [x] `[Hygiene / Formatting]` **Import & Line-Ending Normalization**: Replace the redundant `scala.util.control.NonFatal(e)` qualification in `Receiver.scala` with the imported `NonFatal`, remove empty import lines in `ConsensusProtocolSerializers.scala`, and standardize CRLF/LF line endings across modified transport and consensus files.
 - [x] `[Hygiene / Cleanliness]` **Redundant Snapshot Forwarder Removal**: Remove redundant snapshot alias files (`FileSnapshotByteSource.scala` in `consensus/nio2-cluster-bridge` and `consensus/nio2-persistence`, and `BufferSnapshotByteSource.scala` in `consensus/core/src/test/scala/env/`) once callers reference `FileByteSource` and `BufferByteSource` directly.
-- [x] `[Configuration / Clarity]` **Asymmetric TX/RX Buffer & Gathering Configuration**: Separate transmission and reception `ringMaxLength` limits in `ClusterBridgeConfig` (as `maxRingLengthForTransmission` and `maxRingLengthForReception`, alongside `sizeOfBuffersInRing`) and `ParticipantService.DelegateConfig` (as `transmitterRingMaxLength` and `receiverRingMaxLength`) with aggregate capacity validation, and expose `maxGatheringBuffers` in `ClusterBridgeConfig`.
+- [x] `[Configuration / Clarity]` **Asymmetric TX/RX Buffer & Gathering Configuration**: Separate transmission and reception `ringMaxLength` limits in `ClusterBridgeConfig` (as `maxRingLengthForTransmission` and `maxRingLengthForReception`, alongside `sizeOfBuffersInRing`) with aggregate capacity validation, and expose `maxGatheringBuffers` in `ClusterBridgeConfig`.
 
 #### Category 4: Documentation & Invariant Integrity
 - [x] `[Documentation / Integrity]` **Documentation Restoration & Specification Alignment**: Restore deleted invariant comments in `Transmitter` and `Receiver`, reattach orphaned Scaladoc to `readFull` in `Deserializer.scala`, reconcile method signatures in `adr-trailing-stream-bulk-byte-source-transfer.md`, eliminate unsubstantiated specification claims (disk preallocation, memory unmapping, `sendfile` transport), and purge session-debugging local variable names from ADR invariant titles.
@@ -111,9 +111,8 @@ timestamp: "2026-11-26T19:40:00Z"
 
 - [Multi-Raft System Architecture: Cluster Transport](../../architecture/system-architecture.md#6-runtime-integration--component-relationships)
 - [Lazy Raft Consensus Protocol Specification: Host Bridge Contract](../../architecture/lazy-multi-raft-consensus.md#i-cluster-communication-bridge-clusterbridge)
-- [ConsensusParticipantSdm Source Code](file:///C:/Projects/tools/matrix-ai/consensus/core/src/main/scala/ConsensusParticipantSdm.scala)
-- [ParticipantService Source Code](file:///C:/Projects/tools/matrix-ai/nexus/cluster/src/main/scala/cluster/service/ParticipantService.scala)
-- [PipelinedTransmitter Source Code](file:///C:/Projects/tools/matrix-ai/nexus/cluster/src/main/scala/cluster/channel/PipelinedTransmitter.scala)
+- [ConsensusParticipantSdm Source Code](file:///C:/Projects/tools/matrix/consensus/core/src/main/scala/ConsensusParticipantSdm.scala)
+- [PipelinedTransmitter Source Code](file:///C:/Projects/tools/matrix/channel/nio2/src/main/scala/PipelinedTransmitter.scala)
 - [Remediation Plan: Serialization & Transport Streaming Tier](../../../.gemini/antigravity/brain/9329ef1a-b9df-4fa3-80b3-23f1379fe343/plan-remediation-streaming-transport.md)
 
 ---

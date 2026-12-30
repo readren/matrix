@@ -5,8 +5,8 @@ title: "Actor Runtime Supervised Hosting"
 status: "TODO"
 progress_percentage: 0
 target_modules: ["nexus/core", "consensus"]
-prerequisites: ["single-group-consensus-engine"]
-timestamp: "2026-12-16T19:14:00Z"
+prerequisites: ["single-council-consensus-engine"]
+timestamp: "2026-12-18T20:30:00Z"
 ---
 
 # Milestone C: Actor Runtime Supervised Hosting (`consensus` &harr; `nexus/core`)
@@ -34,14 +34,14 @@ timestamp: "2026-12-16T19:14:00Z"
 
 - Network serialization (handled in Milestone M-A).
 - Client command routing, retries, and submission (handled directly by client actants via `ClusterCommandClientSdm` / `Nio2ClusterCommandClientSdm`, or a hybrid local-shortcut `CommandClientTransport`, rather than through `ConsensusParticipantActant`'s mailbox).
-- Multi-raft sharding coordination (handled in Milestone M-D).
+- Multi-Raft council coordination (handled in Milestone M-D).
 
 ---
 
 ## 3. Dependencies & Prerequisites
 
-- **Upstream Prerequisite**: Complete and verified single-group consensus state machine (`ConsensusParticipantSdm`).
-- **Downstream Dependents**: Milestone M-D (Multi-Raft Sharding & Control Plane Coordinator).
+- **Upstream Prerequisite**: Complete and verified single-council consensus state machine (`ConsensusParticipantSdm`).
+- **Downstream Dependents**: Milestone M-D (Multi-Raft Councils & Senate Governance).
 
 ---
 

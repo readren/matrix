@@ -112,11 +112,19 @@ lazy val checkedSpuron = (project in file("nexus/checked-spuron"))
 		scalacOptions ++= Seq("-source:future")
 	)
 
-lazy val cluster = (project in file("nexus/cluster"))
-	.dependsOn(common % "compile->compile;test->test", sequencerCore, sequencerProviders)
+lazy val serialization = (project in file("serialization"))
+	.dependsOn(common % "compile->compile;test->test")
 	.settings(
-		name := "nexus_cluster",
-		idePackagePrefix := Some("readren.nexus"),
+		name := "serialization",
+		idePackagePrefix := Some("readren.serialization"),
+		scalacOptions ++= Seq("-source:future")
+	)
+
+lazy val channelNio2 = (project in file("channel/nio2"))
+	.dependsOn(common % "compile->compile;test->test", serialization % "compile->compile;test->test")
+	.settings(
+		name := "channel_nio2",
+		idePackagePrefix := Some("readren.channel.nio2"),
 		scalacOptions ++= Seq("-source:future")
 	)
 
@@ -129,15 +137,15 @@ lazy val consensusCore = (project in file("consensus/core"))
 	)
 
 lazy val consensusNio2ClusterBridge = (project in file("consensus/nio2-cluster-bridge"))
-	.dependsOn(common % "compile->compile;test->test", sequencerCore, sequencerProviders, cluster, consensusCore % "compile->compile;test->test")
+	.dependsOn(common % "compile->compile;test->test", serialization % "compile->compile;test->test", channelNio2 % "compile->compile;test->test", sequencerCore, sequencerProviders, consensusCore % "compile->compile;test->test")
 	.settings(
 		name := "consensus_nio2-cluster-bridge",
-		idePackagePrefix := Some("readren.consensus.nio2"),
+		idePackagePrefix := Some("readren.consensus.bridge.nio2"),
 		scalacOptions ++= Seq("-source:future")
 	)
 
 lazy val consensusNio2Persistence = (project in file("consensus/nio2-persistence"))
-	.dependsOn(common % "compile->compile;test->test", sequencerCore, consensusCore % "compile->compile;test->test")
+	.dependsOn(common % "compile->compile;test->test", serialization % "compile->compile;test->test", sequencerCore, sequencerProviders % Test, consensusCore % "compile->compile;test->test")
 	.settings(
 		name := "consensus_nio2-persistence",
 		idePackagePrefix := Some("readren.consensus.persistence.nio2"),
@@ -146,7 +154,7 @@ lazy val consensusNio2Persistence = (project in file("consensus/nio2-persistence
 
 // Root project - aggregates all subprojects
 lazy val root = (project in file("."))
-	.aggregate(common, sequencerCore, sequencerProviders, sequencerAkkaIntegration, nexusCore, checkedSpuron, cluster, consensusCore, consensusNio2ClusterBridge, consensusNio2Persistence)
+	.aggregate(common, serialization, channelNio2, sequencerCore, sequencerProviders, sequencerAkkaIntegration, nexusCore, checkedSpuron, consensusCore, consensusNio2ClusterBridge, consensusNio2Persistence)
 	.settings(
 		name := "matrix",
 	)

@@ -1,9 +1,9 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{BlockingIoExecutor, Maybe}
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 
 import java.io.Closeable
 import java.net.{InetSocketAddress, SocketAddress}

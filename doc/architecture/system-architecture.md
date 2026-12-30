@@ -1,15 +1,14 @@
 ---
 type: "Concept"
 title: "Multi-Raft System Architecture"
-description: "Architectural design, scalability analysis, and trade-offs of the distributed Multi-Raft application framework with co-located persistence and control/data plane separation."
+description: "Architectural design, scalability analysis, and trade-offs of the distributed Multi-Raft application framework with co-located persistence and Senate-to-Council governance separation."
 tags: [ "user-guide", "consensus", "nexus" ]
-timestamp: "2026-12-07T21:25:00Z"
+timestamp: "2026-12-21T20:12:00Z"
 ---
 
 # Multi-Raft System Architecture
 
-This document describes the architectural foundation of the distributed application framework, centering on a hierarchical consensus topology that separates the **Control Plane** from the **Data Plane** using a reactive, heartbeat-less
-**Lazy Multi-Raft** protocol with co-located persistence. For the single-group consensus state machine and protocol specification, see [Lazy Raft Consensus Protocol Specification](lazy-multi-raft-consensus.md).
+This document describes the architectural foundation of the distributed application framework, centering on a hierarchical consensus topology that separates cluster-wide governance (**Senate**) from partitioned application state (**Councils**) using a reactive, heartbeat-less **Lazy Multi-Raft** protocol with co-located persistence. For the single-council consensus state machine and protocol specification, see [Lazy Raft Consensus Protocol Specification](lazy-multi-raft-consensus.md).
 
 ---
 
@@ -41,81 +40,73 @@ In a standard, monolithic Raft implementation, performance degrades superlinearl
 
 ## 2. Architectural Pillars of the Lazy Multi-Raft Framework
 
-To bypass the scaling ceilings of monolithic consensus systems (such as standard Akka or Orleans clustering), this framework employs a modular, shared-nothing architecture defined by three core pillars:
+To bypass the scaling ceilings of monolithic consensus systems (such as standard Akka or Orleans clustering), this framework employs a decentralized, co-located architecture with independent per-council consensus and local storage (eliminating centralized database tiers and cluster-wide write coordination), defined by three core pillars. A `ConsensusParticipant` belonging to the `Senate`'s consensus group is called a **`Senator`**. Hosting a `Senator` and hosting `Council` `ConsensusParticipant`s are architecturally orthogonal (a node may host a `Senator`, `Council` participants, or both); the 5-node diagram below illustrates the default homogeneous deployment for small-to-medium clusters, in which every node hosts one `Senator` alongside `ConsensusParticipant`s for the subset of 3-node `Council`s assigned to it:
 
 ```
-                  +-----------------------------------+
-                  |        Global Control Raft        |
-                  |  (Topology & Shard Assignments)   |
-                  +-----------------------------------+
-                                    |
-            +-----------------------+-----------------------+
-            |                                               |
-            v (Local Replication)                           v (Local Replication)
-+-----------------------+                       +-----------------------+
-|  Node 1 (Coordinator) |                       |  Node 2 (Coordinator) |
-|                       |                       |                       |
-|  +-----------------+  |                       |  +-----------------+  |
-|  |  Lazy Shard A   |  |                       |  |  Lazy Shard B   |  |
-|  |   (Raft Leader) |  |                       |  |  (Raft Follower) |  |
-|  +-----------------+  |                       |  +-----------------+  |
-|           |           |                       |           |           |
-|           v           |                       |           v           |
-|  +-----------------+  |                       |  +-----------------+  |
-|  | Local DB (Rocks)|  |                       |  | Local DB (Rocks)|  |
-|  +-----------------+  |                       |  +-----------------+  |
-+-----------------------+                       +-----------------------+
++-------------------+   +-------------------+   +-------------------+   +-------------------+   +-------------------+
+|      Node 1       |   |      Node 2       |   |      Node 3       |   |      Node 4       |   |      Node 5       |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |
+| | Senator (L)   |<+===+>| Senator (F)   |<+===+>| Senator (F)   |<+===+>| Senator (F)   |<+===+>| Senator (F)   | |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |
+|                   |   |                   |   |                   |   |                   |   |                   |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   |                   |   |                   |
+| | Council A (L) |<+---+>| Council A (F) |<+---+>| Council A (F) | |   |                   |   |                   |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   |                   |   |                   |
+|                   |   |                   |   | +---------------+ |   | +---------------+ |   | +---------------+ |
+|                   |   |                   |   | | Council B (F) |<+---+>| Council B (L) |<+---+>| Council B (F) | |
+|                   |   |                   |   | +---------------+ |   | +---------------+ |   | +---------------+ |
+|         |         |   |         |         |   |         |         |   |         |         |   |         |         |
+|         v         |   |         v         |   |         v         |   |         v         |   |         v         |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |
+| | WAL Engine(s) | |   | | WAL Engine(s) | |   | | WAL Engine(s) | |   | | WAL Engine(s) | |   | | WAL Engine(s) | |
+| |  + State DB   | |   | |  + State DB   | |   | |  + State DB   | |   | |  + State DB   | |   | |  + State DB   | |
+| +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |   | +---------------+ |
++-------------------+   +-------------------+   +-------------------+   +-------------------+   +-------------------+
+Legend:  <===> Senate Lazy Raft (5 Senators)   <---> Council Lazy Raft (3-node subset)   (L)=Leader  (F)=Follower
 ```
 
 ### I. Reactive Lazy Consensus (Heartbeat-less)
 
 Standard Raft requires periodic background heartbeats to maintain leader status and detect node failures. The **Lazy Raft** variant eliminates background heartbeats entirely:
 
-- **Zero Idle Load:** When there is no client traffic, background network and CPU usage across inactive consensus groups is exactly zero.
-- **On-Demand Fault Detection:** Node failure and leadership loss are detected reactively upon the arrival of client commands or state inquiries (see [State Discovery Phase (
-  `HowAreYou` / Pre-Vote)](lazy-multi-raft-consensus.md#i-multi-phase-reactive-election-architecture)).
-- **Adaptive Pipelining ("First-Stitch" Recovery):** Because dormant shards emit no background heartbeats, an idle or failed shard has no active leader until client traffic arrives. When a client sends a command to a leaderless node, the
-  node does not reject the request or force the client to retry. Instead, it pauses the client's command in memory while using that very request as a trigger to run a fast, on-demand leader election
-  (see [Multi-Phase Reactive Election Architecture](lazy-multi-raft-consensus.md#i-multi-phase-reactive-election-architecture)). The moment the new leader takes office, it immediately executes the paused command in its initial replication
-  batch. To the client, the request succeeds seamlessly without error handling—the brief election process simply manifests as a few milliseconds of extra latency on that first write.
+- **Zero Idle Load:** When there is no client traffic, background network and CPU usage across inactive councils is exactly zero.
+- **On-Demand Fault Detection:** Node failure and leadership loss are detected reactively upon the arrival of client commands or state inquiries (see [State Discovery Phase (`HowAreYou` / Pre-Vote)](lazy-multi-raft-consensus.md#i-multi-phase-reactive-election-architecture)).
+- **Adaptive Pipelining ("First-Stitch" Recovery):** Because Lazy Raft emits no background heartbeats, an idle council retains its active leader without background traffic, whereas a newly started, passivated, or leader-less council (following a crash or leadership loss) has no active leader until client traffic arrives. When a client sends a command to a leaderless node, the node does not reject the request or force the client to retry. Instead, it pauses the client's command in memory while using that very request as a trigger to run a fast, on-demand leader election (see [Multi-Phase Reactive Election Architecture](lazy-multi-raft-consensus.md#i-multi-phase-reactive-election-architecture)). The moment the new leader takes office, it immediately executes the paused command in its initial replication batch. To the client, the request succeeds seamlessly without error handling—the brief election process simply manifests as a few milliseconds of extra latency on that first write.
 
-### II. Multi-Raft Sharding (Blast Radius Isolation)
+### II. Multi-Raft Councils & Entity Sharding (Blast Radius Isolation)
 
-Instead of forcing all actors or entities to coordinate through a single monolithic consensus group, the framework partitions system state into numerous **independent Raft groups** (one per Shard or Entity):
+Instead of forcing all actors or entities to coordinate through a single monolithic consensus group, the framework partitions application state across independent **Councils** (each **Council**, identified cluster-wide by a `CouncilId`, owns one Lazy Raft consensus group and replicated state machine; the `Senate` is **not** a `Council`, though both the `Senate` and each `Council` own a Lazy Raft consensus group):
 
-- **Blast Radius Isolation:** Contention, disk I/O latency, or temporary node failures within Shard A do not impact or block Shards B, C, or D.
-- **Massive Actor Scale:** Because inactive Lazy Rafts consume zero CPU and network resources while idle, the framework supports millions of individual Raft groups in memory, achieving linearizable consistency at granular entity boundaries.
+- **Consensus Group & `ConsensusParticipant` Association Model:** Each `Council` (and similarly the `Senate`) owns one Lazy Raft consensus group composed of `ConsensusParticipant` instances (its `Electorate`, tracked by the `Senate` and transitioned via `ElectorateChange`) distributed across distinct cluster nodes (at most one `ConsensusParticipant` per consensus group on any node). `ConsensusParticipant` serves as the association entity between a `Node` and a consensus group: each `Node` hosts at most one `Senator` (the `Senate`'s `ConsensusParticipant`) and zero or more `ConsensusParticipant`s for distinct `Council`s. On its hosting node, each `ConsensusParticipant` owns one logical WAL stream (identified at the persistence layer by a `WalStreamId`) and snapshot lifecycle in its assigned per-drive shared `WalEngine`, paired with one co-located `StateMachine` partition.
+- **Static Entity-to-Council Placement (`CouncilResolver`):** Application routing maps domain entities to councils via a pure, stateless, dependency-free `CouncilResolver(entityId) -> CouncilId` driven strictly by static configuration above the consensus, routing, and persistence layers. Each entity type owns its own fixed-size hash-sharded pool of councils (typically a small multiple of the planned maximum cluster size, such as 10–12 times the node count per entity type, e.g., `poolBaseId + (hash(entityId) mod poolSize)`), preserving independent `ClientCommand` and `StateMachine` types and cross-domain blast-radius isolation while idle entities passivate independently inside each council's co-located `StateMachine`. Statically addressed dedicated subsystems or coarse singleton aggregates are modeled uniformly as fixed-size pools of size `1` (constant `CouncilId`). Dynamic runtime per-entity overrides (such as promoting arbitrary entities out of a hash pool at runtime) are excluded so `CouncilResolver` never acquires runtime directory dependencies.
+- **Blast Radius Isolation:** Contention, disk I/O latency, or temporary node failures within Council A do not impact or block Councils B, C, or D.
+- **High Entity Density with Zero Idle Load:** Because inactive Lazy Raft councils emit zero background heartbeats and individual domain entities passivate within their hosting council's co-located `StateMachine`, a cluster can host hundreds to thousands of councils (and millions of passivated entities across them) with linearizable per-council consistency, zero idle coordination traffic, and a compact Senate routing table.
 
-### III. Shared-Nothing Co-localized Persistence
+### III. Co-localized Persistence (No Centralized Database Tier)
 
-Traditional actor frameworks separate compute nodes from a centralized database tier. This framework couples compute and storage on each physical node:
+Traditional actor frameworks separate compute nodes from a centralized database tier. This framework couples compute and storage on each physical node, keeping nodes independent of one another while multiplexing local councils over one shared WAL engine per dedicated physical WAL device (or independent storage volume) alongside co-located database storage (a single-drive host runs one WAL engine per node, while a multi-drive host runs one WAL engine per physical WAL drive for linear WAL throughput scaling and drive-level fault isolation):
 
-- **Zero-Network Reads:** Shard leaders read state from a co-located, embedded database on the same physical host (via memory mapping or fast IPC) with microsecond latency.
-- **Local Quorum Writes:** Network writes are restricted strictly to replicating the write-ahead log across the small quorum of nodes assigned to that specific shard (typically 3 replicas, needing only 2 votes).
+- **Zero-Network Reads:** Each node hosting a `ConsensusParticipant` of a council serves session-consistent local reads directly from its co-located, embedded database (via memory mapping or fast IPC) with microsecond latency whenever its local applied watermark satisfies the caller's target index (see [Read Consistency Architecture](lazy-multi-raft-consensus.md#v-read-consistency-architecture--omission-of-quorum-verified-reads-readindex)).
+- **Local Quorum Writes:** Network writes are restricted strictly to replicating the write-ahead log across the small quorum of `ConsensusParticipant`s in that council's consensus group (typically 3 participants across 3 nodes, needing a majority of 2).
 - **Linear Scaling:** Adding physical nodes scales compute power and I/O capacity concurrently, avoiding centralized storage bottlenecks.
 
 ---
 
-## 3. Control Plane vs. Data Plane Separation
+## 3. Senate Governance vs. Partitioned Councils
 
-The framework enforces a strict hierarchical division between control operations and application data operations:
+The framework enforces a strict hierarchical separation between cluster-wide governance and partitioned application execution:
 
-1. **Global Control Plane (Standard or Lazy Raft):** Manages shard routing tables, cluster membership, and coordinates node-level Shard Coordinators.
-2. **Data Plane (Lazy Multi-Raft):** Handles application messages, entity replication, and local state transitions within individual shard partitions.
+1. **Senate (Cluster Governance & Placement — Standard or Lazy Raft):** The singular cluster-wide governance entity backed by a cluster-wide consensus group managing cluster membership and the compact `CouncilId -> Electorate` routing directory. Cluster-wide node additions and removals on the Senate's consensus group are driven via `ElectorateChange` by an external cluster control plane or operator, while the Senate in turn acts as the membership authority governing each Council's `Electorate`.
+2. **Councils (Partitioned Application State — Lazy Multi-Raft):** Independent domain units—each backed by its own Lazy Raft consensus group—to which the Senate delegates authority over specific partitions of application state, handling application messages, entity state replication, in-council entity passivation, and local state transitions within their co-located state machines.
 
 ### Fault Tolerance & Network Partitions
 
-- **Global Raft Authority:** If a network partition isolates a Shard Coordinator in a minority partition, the Global Raft (maintaining majority quorum elsewhere) detects the loss and reassigns shard leadership in the majority partition. The
-  isolated Coordinator is blocked from modifying shard topologies (see [Participant Exclusion, Retirement Dynamics & Quiescence Protocol](lazy-multi-raft-consensus.md#1-participant-exclusion-retirement-dynamics--quiescence-protocol)
-  and [Electorate Change Protocol & Response Semantics](lazy-multi-raft-consensus.md#5-electorate-change-protocol--response-semantics)).
-- **Routing Replication Trade-off (Total vs. Subset Replication):**
-  - *Total Replication (Chosen Architecture):* The cluster routing table is replicated to all nodes in the system. Because shard topology updates are infrequent and the consensus protocol is lazy (having zero background heartbeat traffic),
-    the overhead of replicating topology changes to all nodes is negligible. All nodes can perform **Zero-RTT Routing**, redirecting client commands directly to the authoritative shard leader in a single network hop.
-  - *Quorum Response Latency Analysis:* Under standard Raft, scaling quorum size (\(N/2 + 1\)) is assumed to degrade write latency. However, because the leader dispatches replication requests in parallel over non-blocking NIO channels,
-    quorum latency is governed by **Order Statistics** (specifically the distribution of the median value). The leader does not wait for the slowest node, but for the \( (N/2 + 1)\)-th node. As \(N\) scales, the availability of competing
-    healthy nodes mitigates tail-latency spikes, keeping quorum response time nearly constant.
-  - *Availability and Blast Radius:* Relying on a small fixed subset of nodes (e.g., a 5-node control group) creates a distributed single point of failure. If 3 of those 5 nodes fail, the entire cluster halts, even if dozens of other nodes
-    are healthy. By contrast, configuring all nodes as voting members in the Global Raft offers massive resilience: in a 49-node cluster, 25 nodes must fail simultaneously to halt the control plane.
+- **Senate Authority:** If a network partition isolates a `Node` (along with any `Senator` or `Council` `ConsensusParticipant`s it hosts) in a minority partition and transport health signals, reactive RPC failures, or an external cluster control plane report the node loss, the `Senate` (maintaining majority quorum elsewhere) reassigns affected council electorates in the majority partition. Any isolated `Senator` in the minority partition cannot form a `Senate` majority quorum and is therefore blocked from committing council topology changes, while excluded `Council` participants transition through retirement to quiescence (see [Participant Exclusion, Retirement Dynamics & Quiescence Protocol](lazy-multi-raft-consensus.md#1-participant-exclusion-retirement-dynamics--quiescence-protocol) and [Electorate Change Protocol & Response Semantics](lazy-multi-raft-consensus.md#5-electorate-change-protocol--response-semantics)).
+- **Senate Electorate Sizing & Routing Replication Trade-off (Total vs. Bounded Senator Membership):**
+  - *Total Senator Membership (Recommended Default for Small-to-Medium Homogeneous Clusters, $N \lesssim 50$):* Every node in the cluster hosts one voting `Senator`, replicating the compact cluster routing table (`CouncilId -> Electorate`) locally into every node's `Senator` `StateMachine`. Because consensus units are tracked strictly at the `CouncilId` level (hundreds to low thousands of councils rather than per-entity entries), council topology updates are infrequent, and Lazy Raft emits zero background heartbeat traffic, the overhead of replicating topology changes across all `Senator`s is negligible. All nodes can apply `CouncilResolver(entityId) -> CouncilId` locally to resolve the target council's `Electorate` without a directory hop and perform **Zero-RTT Routing**, directing client commands to the leader in a single network hop via each client's cached sticky leader hint (updating automatically via `RedirectTo` if leadership has moved).
+  - *Bounded Senate Electorate & Council-Only Nodes (Large, Multi-Zone, or High-Churn Clusters):* Because `Senate` membership and `Council` membership are orthogonal `Electorate`s, larger clusters ($N \gtrsim 50\text{–}100$), asymmetric multi-zone deployments, or auto-scaling worker tiers can cap the `Senate`'s `Electorate` to a balanced subset of dedicated or co-hosted `Senator` nodes (e.g., 7–25 across failure domains) while running **Council-only nodes** that host only `Council` `ConsensusParticipant`s. This bounds $O(N)$ `Senate` replication/election fan-out, prevents elastic worker churn from serializing `Senate` `ElectorateChange` transitions, and avoids skewing failure-domain quorum majorities. Council-only nodes maintain a simple local `CouncilId -> Electorate` routing cache populated on demand from `Senator`s and refreshed upon stale redirects or evictions (similar to Akka Cluster Sharding's lazy location cache).
+  - *Quorum Response Latency Analysis:* Under standard Raft, scaling quorum size (\(N/2 + 1\)) is assumed to degrade write latency. However, because the leader dispatches replication requests in parallel over non-blocking NIO channels, quorum latency is governed by **Order Statistics** (specifically the distribution of the median value). The leader does not wait for the slowest node, but for the \( (N/2 + 1)\)-th node. As \(N\) scales within the moderate-cluster envelope, the availability of competing healthy nodes mitigates tail-latency spikes, keeping quorum response time nearly constant.
+  - *Availability and Blast Radius:* Relying on an undersized fixed subset of nodes (e.g., a 5-node `Senate` in a 49-node cluster) creates a small failure threshold where losing 3 of those 5 nodes halts the `Senate` even while dozens of other nodes remain healthy. By contrast, configuring all nodes as voting `Senator`s in a 49-node cluster requires 25 simultaneous failures to halt the `Senate` (and bounded multi-zone `Senate`s in larger clusters can be sized to match the cluster's target fault-domain tolerance).
 
 ---
 
@@ -166,10 +157,10 @@ snapshot installation without coupling the storage SPI to application identity s
 | Characteristic       | Traditional Frameworks (Akka / Orleans)                  | Matrix Lazy Multi-Raft Framework                                  |
 |:---------------------|:---------------------------------------------------------|:------------------------------------------------------------------|
 | **Idle Load**        | High (constant background Gossip & Heartbeats)           | Zero (no-traffic background quiescence)                           |
-| **Failover Pattern** | Storm-inducing (simultaneous cluster-wide elections)     | Progressive (triggered on-demand per shard upon client command)   |
-| **Data Locality**    | Network-bound (external database queries over TCP)       | Co-located (local reads via memory/IPC in microsecond latencies)  |
-| **Consistency**      | Often Eventual Consistency or CRDTs                      | Strong Consistency (Linearizable) per shard                       |
-| **Scaling Cost**     | Quadratic coordination bottleneck (\(O(N^2)\) crosstalk) | Linear (independent shard quorums, zero crosstalk between shards) |
+| **Failover Pattern** | Storm-inducing (simultaneous cluster-wide elections)     | Progressive (triggered on-demand per council upon client command)     |
+| **Data Locality**    | Network-bound (external database queries over TCP)       | Co-located (local reads via memory/IPC in microsecond latencies)      |
+| **Consistency**      | Often Eventual Consistency or CRDTs                      | Strong Consistency (Linearizable) per council                         |
+| **Scaling Cost**     | Quadratic coordination bottleneck (\(O(N^2)\) crosstalk) | Linear (independent council quorums, zero crosstalk between councils) |
 
 ---
 
@@ -177,8 +168,9 @@ snapshot installation without coupling the storage SPI to application identity s
 
 The framework ties together distinct foundation modules to achieve deterministic distributed execution:
 
-- **Single-Threaded Execution (`sequencer/core`):** Every consensus participant and shard state machine executes strictly within a dedicated single-threaded sequencer ([`Doer`](sequencer-core.md)) using causal promises for ordered mutations
-  ([CausalFence and the Decoupled Mutation Contract](adr-causal-fence-state-synchronization.md)). This eliminates thread synchronization, locks, and actor re-entrancy bugs on the hot path.
-- **Actor Runtime (`nexus/core`):** Shard coordinators and service delegates are managed as lightweight actants structured via the [Service and Component Definition Module (SDM/CDM) Patterns](adr-component-definition-module-pattern.md) with explicit supervision and lifecycle hooks.
-- **Cluster Transport (`nexus/cluster`):** Inter-node communication, channel serialization, and asynchronous connection lifecycles are handled through non-blocking NIO channels without polling.
-- **Consensus Engine (`consensus`):** Individual shard replicas and the global control group execute the reactive protocol defined in the [Lazy Raft Consensus Protocol Specification](lazy-multi-raft-consensus.md).
+- **Single-Threaded Execution (`sequencer/core`):** Every consensus participant and council state machine executes strictly within a dedicated single-threaded sequencer ([`Doer`](sequencer-core.md)) using causal promises for ordered mutations ([CausalFence and the Decoupled Mutation Contract](adr-causal-fence-state-synchronization.md)). This eliminates thread synchronization, locks, and actor re-entrancy bugs on the hot path.
+- **Actor Runtime (`nexus/core`):** Each node runs a node-local **`NodeParticipantHost`** actant supervisor (alongside service delegates structured via the [Service and Component Definition Module (SDM/CDM) Patterns](adr-component-definition-module-pattern.md)) that starts, supervises, passivates, and dismantles the `ConsensusParticipant` instances hosted on that node (both its optional `Senator` and its `Council` participants), binds each participant to its per-drive `WalEngine` (`WalStreamId`) and co-located `StateMachine`, and reacts to `Senate` placement updates.
+- **Binary Serialization (`serialization`):** Compile-time macro-derived binary codecs (`Serializer` / `Deserializer`), VLQ framing, `ProtocolVersion` schema evolution, reference deduplication, and strict out-of-line `ByteSource` capability hooks (`ByteSourceWriter` / `ByteSourceReader`), shared across both network transport and durable WAL persistence without coupling persistence to sockets or actor runtimes.
+- **NIO.2 Framed Channel Transport (`channel/nio2`):** Consensus-agnostic non-blocking NIO.2 TCP framing channels (`readren.channel.nio2`: `PipelinedTransmitter`, `Receiver`, `DualEndedCircularStorage`, `ChannelIoWatchdogMonitor`, `CoarseClock`), depending solely on `common` and `serialization`.
+- **Cluster Transport Bridge (`consensus/nio2-cluster-bridge`):** Consensus RPC framing, handshaking, correlation tracking, and asynchronous peer/client connection lifecycles (`readren.consensus.bridge.nio2`) built over `channel/nio2` and `serialization` without polling.
+- **Consensus Engine (`consensus`):** Individual `Council` members and the cluster-wide `Senate` execute the reactive protocol defined in the [Lazy Raft Consensus Protocol Specification](lazy-multi-raft-consensus.md).

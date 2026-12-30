@@ -1,9 +1,9 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.Maybe
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.{Deserializer, ProtocolVersion, Serializer}
+import readren.serialization.{Deserializer, ProtocolVersion, Serializer}
 import readren.sequencer.*
 
 import java.net.SocketAddress

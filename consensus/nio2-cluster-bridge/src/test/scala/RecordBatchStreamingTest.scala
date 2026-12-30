@@ -1,15 +1,15 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.ScalaCheckSuite
 import readren.common.*
 import readren.consensus.ConsensusWireTypesCdm
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver, RingLengthExceededException}
-import readren.nexus.cluster.misc.RingLength
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver, RingLengthExceededException}
+import readren.channel.nio2.RingLength
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 import readren.sequencer.SchedulingDoer
 
 import java.io.IOException
@@ -2372,6 +2372,11 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				}
 
 				val becameFollowerPromise = Promise[Unit]()
+				// Retain a strong reference because ConsensusParticipant registers listeners in a WeakHashMap.
+				private val listener: DefaultNotificationListener = new DefaultNotificationListener {
+					override def onBecameFollower(previous: RoleOrdinal, term: Term, leaderId: ParticipantId): Unit =
+						becameFollowerPromise.trySuccess(())
+				}
 				var participant: ConsensusParticipant = uninitialized
 				@volatile var stopped: Boolean = false
 
@@ -2379,10 +2384,6 @@ class RecordBatchStreamingTest extends ScalaCheckSuite with SchedulingDoerProvid
 				def start(): Unit = {
 					val startedPromise = Promise[Unit]()
 					sequencer.run {
-						val listener = new DefaultNotificationListener {
-							override def onBecameFollower(previous: RoleOrdinal, term: Term, leaderId: ParticipantId): Unit =
-								becameFollowerPromise.trySuccess(())
-						}
 						participant = new ConsensusParticipant(
 							bridge,
 							memStorage,

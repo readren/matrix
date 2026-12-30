@@ -5,105 +5,11 @@ import protocol.*
 import readren.common.*
 import readren.common.Trace.Context
 
-import scala.annotation.publicInBinary
 import scala.util.control.NonFatal
 
-/**
- * Component Definition Module (CDM) for consensus log persistence,
- * workspace management, and primary state operations.
- *
- * Requires [[ConsensusElectorateCdm]] for participant identification,
- * sequencer singleton access, and [[LogTermLookup]] contracts.
- */
-trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
-
-	//// PERSISTENCE SPI ////
-
-	/** Specifies the unit of work that a consensus participant requires to manage its persistent state.
-	 *
-	 * == Ownership Invariant ==
-	 * A [[Workspace]] is the sole owner of both its active snapshot ([[latestSnapshot]]) and every [[CommandRecord.command]] adopted via [[appendRecord]] or [[resetLog]].\
-	 * Implementations must release associated resources (invoking [[discardClientCommand]] or the caller-supplied retirement callback for in-memory workspaces, or unlinking WAL/staging storage for durable workspaces) when entries are truncated via [[truncateSuffix]] or [[truncatePrefix]], replaced via [[resetLog]], or purged via [[release]].\
-	 * For snapshots, [[resetLog]] and [[truncatePrefix]] must not close superseded [[SnapshotByteSource]] instances directly because post-persistence, borrow-aware retirement is managed by [[PrimaryState]]; conversely, [[release]] retains responsibility for closing the active [[latestSnapshot]] once deferred behind any active applier.
-	 *
-	 * Instances of this trait must be accessed only within a `primaryStateUpdater` passed to the
-	 * [[sequencer.CausalFence.advance]] method of the [[sequencer.CausalFence]] instance. */
-	trait Workspace {
-
-		/** The current term according to this participant.
-		 * Initial value is zero (PRE_INIT). Zero means "before the first election". */
-		def getCurrentTerm: Term
-
-		def setCurrentTerm(term: Term): Unit
-
-		/** The candidate participant id this participant voted for in [[getCurrentTerm]], or [[Maybe.empty]] if none. */
-		def getVotedFor: Maybe[ParticipantId]
-
-		/** Sets the candidate participant id this participant voted for in [[getCurrentTerm]]. */
-		def setVotedFor(votedFor: Maybe[ParticipantId]): Unit
-
-		/** Sets both the current term and the voted candidate atomically. */
-		def setTermAndVote(term: Term, votedFor: Maybe[ParticipantId]): Unit = {
-			setCurrentTerm(term)
-			setVotedFor(votedFor)
-		}
-
-		/** The index of the oldest [[Record]] stored in the log buffer. The initial value is 1. */
-		def logBufferOffset: RecordIndex
-
-		/** The index of the first empty entry in the log. The initial value is 1. */
-		def firstEmptyRecordIndex: RecordIndex
-
-		def getRecordAt(index: RecordIndex): Record
-
-		/** Returns the records in the log starting at `from` and up to `until` exclusive. */
-		def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record]
-
-		/** Appends a record, transferring ownership of any [[CommandRecord.command]] to this [[Workspace]]. */
-		def appendRecord(record: Record): Unit
-
-		/** Discards all records in the log buffer starting from the specified index (inclusive), releasing any adopted [[CommandRecord.command]] resources in the truncated suffix. */
-		def truncateSuffix(fromIndex: RecordIndex): Unit
-
-		/** Replaces the whole log with the provided snapshot and tail records while transferring ownership of `snapshot` and `tailRecords` to this [[Workspace]].\
-		 * Implementations must not close any superseded [[SnapshotByteSource]]; post-persistence, borrow-aware snapshot retirement is managed by the caller.\
-		 * In-memory implementations must route non-aliased evicted [[CommandRecord.command]] values through `retireEvictedCommand` rather than calling [[discardClientCommand]] directly, so an actively borrowed command is deferred until state-machine application settles.
-		 * @param snapshot the replacement [[SnapshotData]] establishing the new log baseline.
-		 * @param tailRecords records following `snapshot` to populate the reset log buffer.
-		 * @param retireEvictedCommand callback invoked for each non-aliased evicted command in in-memory workspaces. */
-		def resetLog(snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], retireEvictedCommand: ClientCommand => Unit = discardClientCommand): Unit
-
-		/** Truncates the log by replacing its earlier records with the provided snapshot and releasing any compacted [[CommandRecord.command]] resources.\
-		 * After this call, [[logBufferOffset]] must return `snapshot.lastIncludedRecordIndex + 1`.\
-		 * Implementations must not close any superseded [[SnapshotByteSource]]; post-persistence, borrow-aware snapshot retirement is managed by the caller.
-		 * @param snapshot the consolidated [[SnapshotData]] to replace the truncated records. */
-		def truncatePrefix(snapshot: SnapshotData[ParticipantId]): Unit
-
-		/** Returns the [[SnapshotData]] stored by the last call to [[truncatePrefix]] or [[resetLog]].
-		 * @return the active [[SnapshotData]], or [[Maybe.empty]] if no snapshot is present. */
-		def latestSnapshot: Maybe[SnapshotData[ParticipantId]]
-
-		/** Informs that this [[Workspace]] instance will not be referenced anymore and may be purged, closing any retained [[latestSnapshot]] and releasing all retained [[CommandRecord.command]] resources.\
-		 * Must never throw synchronously; implementations must report any operational failure by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
-		def release(): sequencer.Capture[Unit]
-	}
-
-	/** The concrete workspace type provided by the host environment or test harness. */
-	type WS <: Workspace
-
-	/** Defines what a consensus participant requires from a persistence service to load and save its [[Workspace]].\
-	 * Implementations may assume that all methods of this trait are invoked within the [[sequencer]] thread.\
-	 * Both [[Storage.load]] and [[Storage.save]] must never throw synchronously; implementations must report all operational failures by returning a failed [[sequencer.Capture]] (for example [[sequencer.Failed]]). */
-	trait Storage {
-		/** Loads the [[Workspace]] from persistent storage.\
-		 * Must never throw synchronously; operational failures must be returned as a failed [[sequencer.Capture]]. */
-		def load: sequencer.Capture[WS]
-
-		/** Saves the workspace to persistent storage.\
-		 * Must never throw synchronously; operational failures must be returned as a failed [[sequencer.Capture]].\
-		 * Design Note: A failure to save the workspace should restart the [[ConsensusParticipant]] as if it had crashed and lost all non-persistent variables. */
-		def save(workspace: WS): sequencer.Capture[Unit]
-	}
+/** Component Definition Module (CDM) for consensus primary-state orchestration ([[PrimaryState]] and [[FusionReport]]).\
+ * Requires [[ConsensusStorageCdm]] for the persistence SPI ([[ConsensusStorageCdm.Workspace]], [[ConsensusStorageCdm.WS]], [[ConsensusStorageCdm.Storage]], and [[ConsensusStorageCdm.sequencer]]) and [[ConsensusElectorateCdm]] for [[ConsensusElectorateCdm.LogTermLookup]] contracts. */
+trait ConsensusPrimaryStateCdm { this: ConsensusStorageCdm & ConsensusElectorateCdm =>
 
 	//// REPORTING ////
 
@@ -141,7 +47,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 	 * @param onSnapshotSourceRetired callback invoked on [[sequencer]] to retire a superseded [[SnapshotByteSource]] once replacement persistence settles.
 	 * @param onClientCommandRetired callback invoked on [[sequencer]] to retire an evicted [[ClientCommand]] from [[Workspace.resetLog]] without discarding an actively borrowed command. */
 	final class PrimaryState(
-		@publicInBinary protected val workspace: WS,
+		workspace: WS,
 		storage: Storage,
 		releaseWorkspace: WS => sequencer.Capture[Unit] = _.release(),
 		onSnapshotSourceRetired: SnapshotByteSource => Unit = _.close(),
@@ -217,21 +123,21 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 		/** @return the records in the log starting at `from` and up to `until` exclusive.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
-		inline def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record] = {
+		def getRecordsBetween(from: RecordIndex, until: RecordIndex): IArray[Record] = {
 			workspace.getRecordsBetween(from, until)
 		}
 
 		/** @return the index of the oldest [[Record]] stored in the log buffer.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
-		inline def logBufferOffset: RecordIndex = workspace.logBufferOffset
+		def logBufferOffset: RecordIndex = workspace.logBufferOffset
 
 		/** @return the index of the latest [[ElectorateChange]] record in the log or latest snapshot.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
-		inline def indexOfLatestElectorateChange: RecordIndex = _indexOfLatestElectorateChange
+		def indexOfLatestElectorateChange: RecordIndex = _indexOfLatestElectorateChange
 
 		/** @return the latest [[ElectorateChange]] in the log or latest snapshot, or [[Maybe.empty]] if none exists.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
-		inline def latestElectorateChange: Maybe[ElectorateChange[ParticipantId]] = _maybeLatestElectorateChange
+		def latestElectorateChange: Maybe[ElectorateChange[ParticipantId]] = _maybeLatestElectorateChange
 
 		/** Updates the term in the workspace, clearing the vote if the term increased.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
@@ -376,7 +282,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		 * The snapshot must be taken immediately after the last applied command of the removed records.\
 		 * Any distinct previously stored [[SnapshotByteSource]] is retired via `onSnapshotSourceRetired` only after [[Storage.save]] settles.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
-		def withLogTruncated(term: Term, lastIncludedRecordIndex: RecordIndex, stateMachineSnapshot: SnapshotByteSource)(using Trace.Context): sequencer.Capture[PrimaryState] = {
+		final def withLogTruncated(term: Term, lastIncludedRecordIndex: RecordIndex, stateMachineSnapshot: SnapshotByteSource)(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			if term > workspace.getCurrentTerm then workspace.setTermAndVote(term, Maybe.empty)
 			else workspace.setCurrentTerm(term)
 			val lastIncludedRecordTerm = getRecordTermAt(lastIncludedRecordIndex)
@@ -413,7 +319,7 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 		 * @param tailRecords records following `snapshot` to append after reset.
 		 * @param onSaveSettled optional callback invoked on [[sequencer]] when [[Storage.save]] settles (success or error), strictly before downstream [[PrimaryState]] observers run.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
-		def withLogReplaced(term: Term, snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], onSaveSettled: () => Unit = NoOpSettled)(using Trace.Context): sequencer.Capture[PrimaryState] = {
+		final def withLogReplaced(term: Term, snapshot: SnapshotData[ParticipantId], tailRecords: IArray[Record], onSaveSettled: () => Unit = NoOpSettled)(using Trace.Context): sequencer.Capture[PrimaryState] = {
 			// Capture the displaced snapshot before resetLog replaces workspace.latestSnapshot without closing it.
 			val previousSnapshotSource = workspace.latestSnapshot.map(_.stateMachineSnapshot)
 			workspace.resetLog(snapshot, tailRecords, onClientCommandRetired)
@@ -423,11 +329,11 @@ trait ConsensusPrimaryStateCdm { this: ConsensusElectorateCdm =>
 
 		/** Returns the [[SnapshotData]] stored by the last call to [[truncatePrefix]] or [[resetLog]], or [[Maybe.empty]] if none exists.
 		 * @see [[PrimaryState]] for causal observation safety invariants. */
-		inline def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = workspace.latestSnapshot
+		final def latestSnapshot: Maybe[SnapshotData[ParticipantId]] = workspace.latestSnapshot
 
 		/** Informs that this [[PrimaryState]]'s [[Workspace]] will not be referenced anymore and may be purged.
 		 * @see [[PrimaryState]] for causal mutation temporal safety invariants. */
-		def withWorkspaceReleased(): sequencer.Capture[PrimaryState] = {
+		final def withWorkspaceReleased(): sequencer.Capture[PrimaryState] = {
 			releaseWorkspace(workspace)
 			sequencer.Failed(new GracefullyReleased)
 		}

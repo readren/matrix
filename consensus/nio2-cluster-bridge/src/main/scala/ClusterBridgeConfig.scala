@@ -1,11 +1,11 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{ByteSink, Maybe}
 import readren.consensus.protocol.Record
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.misc.{DualEndedCircularStorage, RingLength}
-import readren.nexus.cluster.serialization.{AllocationLimits, ProtocolVersion}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.channel.nio2.{DualEndedCircularStorage, RingLength}
+import readren.serialization.{AllocationLimits, ProtocolVersion}
 import readren.sequencer.MilliDuration
 
 import java.nio.channels.AsynchronousChannelGroup
@@ -41,7 +41,7 @@ enum RecordBatchEncodingStrategy {
  * (`InstallSnapshot`); enforced via [[watchdogTickInterval]] and must be positive.
  * @param receiverTimeout maximum duration to await inbound network frames before timing out.
  * @param writeTimeout maximum duration to await completion of stalled outbound socket write operations under the coarse watchdog before failing the connection.
- * @param watchdogTickInterval coarse periodic watchdog tick period used by [[readren.sequencer.SchedulingExtension]] to advance [[readren.nexus.cluster.channel.CoarseClock]] and enforce outbound peer RPC timeouts ([[fastRpcTimeout]], [[snapshotRpcTimeout]]) alongside stalled handshakes, reads, and writes using a `ceil(timeoutMs / tickMs) + 1` tick threshold without per-operation kernel or sequencer timers.
+ * @param watchdogTickInterval coarse periodic watchdog tick period used by [[readren.sequencer.SchedulingExtension]] to advance [[readren.channel.nio2.CoarseClock]] and enforce outbound peer RPC timeouts ([[fastRpcTimeout]], [[snapshotRpcTimeout]]) alongside stalled handshakes, reads, and writes using a `ceil(timeoutMs / tickMs) + 1` tick threshold without per-operation kernel or sequencer timers.
  * @param channelGroup optional caller-injected [[AsynchronousChannelGroup]] shared across sockets; when [[Maybe.empty]], the bridge creates and owns a fixed daemon pool sized by [[channelGroupThreadCount]].
  * @param channelGroupThreadCount number of fixed daemon platform threads allocated when [[channelGroup]] is [[Maybe.empty]] (default `2`, preserving OpenJDK `isFixed = true`).
  * @param quiescenceAuthorizationRetryDelay backoff delay before retrying quiescence authorization upon transport rejection.

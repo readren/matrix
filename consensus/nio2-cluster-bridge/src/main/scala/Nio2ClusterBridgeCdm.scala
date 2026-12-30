@@ -1,11 +1,11 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{BlockingIoExecutor, ByteSource, Maybe}
 import readren.consensus.ConsensusClusterBridgeCdm
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.PipelinedTransmitter
-import readren.nexus.cluster.serialization.*
+import readren.channel.nio2.PipelinedTransmitter
+import readren.serialization.*
 import readren.sequencer.*
 
 import java.io.Closeable

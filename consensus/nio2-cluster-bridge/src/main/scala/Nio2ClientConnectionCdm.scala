@@ -1,9 +1,9 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.consensus.protocol.GracefullyReleased
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
+import readren.serialization.*
 
 import java.io.Closeable
 import java.nio.channels.{AsynchronousSocketChannel, ClosedChannelException}

@@ -1,8 +1,8 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
-import readren.nexus.cluster.channel.ChannelIoWatchdogMonitor
+import readren.channel.nio2.ChannelIoWatchdogMonitor
 
 import java.io.Closeable
 import java.net.SocketAddress

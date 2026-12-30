@@ -1,10 +1,10 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import protocol.*
 import readren.common.{ByteSource, ChunkedBufferByteSource}
-import readren.nexus.cluster.misc.VLQ
-import readren.nexus.cluster.serialization.*
+import readren.serialization.VLQ
+import readren.serialization.*
 
 import java.nio.ByteBuffer
 import scala.util.control.NonFatal

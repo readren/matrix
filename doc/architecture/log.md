@@ -3,8 +3,76 @@ type: "Log"
 title: "Knowledge Base Change Log"
 description: "History of modifications to the OKF bundle."
 tags: ["log", "changelog"]
-timestamp: "2026-12-17T15:10:00Z"
+timestamp: "2026-12-29T23:45:00Z"
 ---
+
+## [2026-12-29T23:45:00Z]
+
+- Updated [durable-storage-engine.md](durable-storage-engine.md) Section 1 to reflect the modularization of `WalEngine` and its `private[engine]` collaborators (`WalRequestQueue`, `WalIndexCatalog`, `GroupCommitStaging`, `ActiveSegmentAppender`, `RolloverRelocator`, `WalEngineMetrics`, `WalRecoveryScanner`, and `WalStreamIndex`) under `package readren.consensus.persistence.nio2.engine`.
+
+## [2026-12-29T17:20:00Z]
+
+- Updated [durable-storage-engine.md](durable-storage-engine.md) Sections 2 and 5 to document `WalEngine`'s exact-once settlement semantics across mid-batch rollover faults and callback exception isolation, lock-free terminal MPSC queue sealing on `WalEngine.close()`, and isolated rollover-relocation batching with exact `(segmentId, fileOffset, originWalSequence)` post-commit liveness re-verification.
+
+## [2026-12-29T15:40:00Z]
+
+- Updated [durable-storage-engine.md](durable-storage-engine.md) Section 2 (`Pre-Allocation & fdatasync`) to specify that `WalEngine` tracks the active segment's actual durable physical file size (initialized from `FileChannel.size()` on creation and recovery) rather than comparing against `WalConfig.targetSegmentSize`, ensuring `FileChannel.force(true)` flushes `i_size` growth even when `targetSegmentSize` increases across a restart on an existing smaller pre-allocated tail segment.
+
+## [2026-12-28T19:57:00Z]
+
+- Extracted the persistence SPI (`Workspace`, `WS`, `Storage`, and `sequencer: Doer`) out of `ConsensusPrimaryStateCdm` into a dedicated peer CDM (`ConsensusStorageCdm extends ConsensusWireTypesCdm`) in `consensus/core`, narrowing `ConsensusPrimaryStateCdm` strictly to primary-state orchestration (`PrimaryState` and `FusionReport`, with horizontal self-type `this: ConsensusStorageCdm & ConsensusElectorateCdm =>`) and decoupling `Nio2PersistenceCdm` to extend `ConsensusStorageCdm` directly without inheriting `PrimaryState` or declaring a `ConsensusElectorateCdm` self-type. Updated [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 8.IV and [durable-storage-engine.md](durable-storage-engine.md).
+
+## [2026-12-22T22:55:00Z]
+
+- Extracted the consensus-agnostic NIO.2 framed TCP channel transport (`PipelinedTransmitter`, `Receiver`, `DualEndedCircularStorage`, `ChannelIoWatchdogMonitor`, `CoarseClock`, `RingLength`, etc.) out of `consensus/nio2-cluster-bridge` into a standalone `channel/nio2` SBT module (`channel_nio2`, package `readren.channel.nio2`, depending strictly on `common` and `serialization`), and relocated `consensus/nio2-cluster-bridge` from `readren.consensus.nio2` to `readren.consensus.bridge.nio2` to establish strict 1-to-1 domain-first module-to-subtree containment alongside `readren.consensus.persistence.nio2`. Updated [system-architecture.md](system-architecture.md), [cluster-serialization.md](cluster-serialization.md), [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md), and [durable-storage-engine.md](durable-storage-engine.md).
+
+## [2026-12-22T21:45:00Z]
+
+- Created [durable-storage-engine.md](durable-storage-engine.md) and linked it in [index.md](index.md) to codify the Milestone B durable storage engine invariants in `consensus/nio2-persistence`: codec-agnostic `WalStreamId`-multiplexed per-WAL-device group-commit `WalEngine` with zero idle disk I/O, masked-`CRC32C` WAL and `.snap` binary framing, torn-tail truncation vs. sealed-segment fail-fast recovery, `WalSliceByteSource` automatic post-`fsync` command re-anchoring and zero-copy `Storage.load`, `SnapshotFileLifecycle` borrow-safe and crash-safe `.snap` retention (including non-deletion on post-submit WAL `write`/`force` failure), split metadata/record pin accounting with write-driven rollover relocation for dormant and aged sparse segments, and permanent `STREAM_PURGED` decommissioning via `WalEngine.purgeStream`.
+
+## [2026-12-21T23:25:00Z]
+
+- Updated [cluster-serialization.md](cluster-serialization.md) Section 8 to document the Pre-Ack Sequencer-Gated Simultaneous-Connect Tie-Breaking Invariant in `Nio2ClusterBridge` (gating outbound `PeerHandshake` and inbound `HandshakeAck` on `sequencer` prior to attachment, emitting peer-only `HandshakeSuperseded` on losing accepted handshakes, and transitioning the losing initiator into a `connectTimeout`-bounded wait without failing queued RPCs).
+
+## [2026-12-21T22:15:00Z]
+
+- Extracted the compile-time binary serialization engine (`Serializer`, `Deserializer`, `ProtocolVersion`, `VLQ`, `ByteSourceWriter`, `ByteSourceReader`, `AllocationLimits`, and derivation macros) out of `nexus/cluster` into a standalone `serialization` SBT module (`package readren.serialization`, depending strictly on `common`), relocated the active NIO.2 channel transport layer (`PipelinedTransmitter`, `Receiver`, `DualEndedCircularStorage`, `ChannelIoWatchdogMonitor`, `ChannelId`, `ChannelOrigin`) into `consensus/nio2-cluster-bridge` (`package readren.consensus.nio2.channel`), and removed the abandoned `nexus/cluster` (`ParticipantService`) module. Updated [system-architecture.md](system-architecture.md), [cluster-serialization.md](cluster-serialization.md), [cluster-serialization-guide.md](cluster-serialization-guide.md), and [adr-trailing-stream-bulk-byte-source-transfer.md](adr-trailing-stream-bulk-byte-source-transfer.md) to reflect the new module boundaries and `private[readren]` staging sub-traits.
+
+## [2026-12-21T20:12:00Z]
+
+- Removed the legacy, overloaded "Council Coordinator" term from [system-architecture.md](system-architecture.md) Sections 3 and 6: attributed cluster-wide council placement and topology authority strictly to the `Senate` (rewriting partition isolation in terms of an isolated `Node` and its hosted `Senator` and `Council` `ConsensusParticipant`s), and explicitly defined **`NodeParticipantHost`** as the node-local `nexus/core` actant supervisor managing a node's hosted `ConsensusParticipant` lifecycles and `WalEngine` (`WalStreamId`) bindings.
+
+## [2026-12-21T19:31:00Z]
+
+- Updated [system-architecture.md](system-architecture.md) Sections 2 and 3 to introduce **`Senator`** as the explicit domain term for a `ConsensusParticipant` belonging to the `Senate`'s consensus group, introduce `Senator` vs. `Council` hosting before the Section 2 topology diagram, and specify that `Senate` and `Council` hosting are architecturally orthogonal—defaulting to Total Senator Membership on small-to-medium homogeneous clusters ($N \lesssim 50$) while supporting bounded `Senate` electorates with Council-only nodes using an on-demand local `CouncilId -> Electorate` routing cache in larger, multi-zone, or high-churn clusters.
+
+## [2026-12-21T19:05:00Z]
+
+- Refined [system-architecture.md](system-architecture.md) Sections 2.II, 2.III, and 3 to clarify that the `Senate` is not a `Council` (both own a Lazy Raft consensus group rather than the Senate being a Council), model `ConsensusParticipant` explicitly as the association entity between a `Node` and a consensus group, and identify each hosted `ConsensusParticipant`'s logical WAL stream at the persistence layer by `WalStreamId`.
+
+## [2026-12-21T17:42:00Z]
+
+- Refined [system-architecture.md](system-architecture.md) Section 2.II (`Static Entity-to-Council Placement (CouncilResolver)`) to commit to one fixed-size hash-sharded council pool per entity type plus statically addressed dedicated councils of size `1` (such as subsystems or coarse singleton aggregates), excluding dynamic runtime per-entity ("VIP") overrides so `CouncilResolver` remains strictly pure, stateless, and dependency-free.
+
+## [2026-12-18T21:30:00Z]
+
+- Updated [system-architecture.md](system-architecture.md) Section 2 to expand the topology diagram to 5 cluster nodes (all 5 participating in the Senate while each Council is composed of a 3-node subset) and to specify shared WAL engine cardinality as one `WalEngine` per dedicated physical WAL device (or independent storage volume) rather than strictly one per node, supporting linear multi-drive WAL scaling and drive-level fault isolation.
+
+## [2026-12-18T20:30:00Z]
+
+- Refined [system-architecture.md](system-architecture.md) and [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) to drop overloaded "Control Plane / Data Plane" framing from the Senate and Councils (adopting **Senate Governance vs. Partitioned Councils** while reserving "control plane" for external electorate-membership authority), replace the topology diagram with co-hosted peer-to-peer Senate and multi-Council membership per node, qualify co-located persistence without claiming strict intra-node shared-nothing isolation, clarify that a Council is composed of member nodes replicating its log and `StateMachine` state, and tighten descriptions of idle leader retention, watermark-gated local reads across council members, failure reporting into a lazy Senate, and Zero-RTT routing via `CouncilId -> Electorate` plus sticky leader hints.
+
+## [2026-12-18T18:45:00Z]
+
+- Adopted **Senate** (cluster-wide control-plane consensus authority managing `CouncilId -> assigned replica set` and cluster membership) and **Council** (`CouncilId`, independent data-plane Lazy Raft consensus unit) as the canonical domain vocabulary across [system-architecture.md](system-architecture.md) and [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md), aligning node-level Council Coordinators and pluggable `CouncilResolver(entityId) -> CouncilId` placement (reserving sharding strictly for hash-sharded entity council pools alongside 1-to-1 dedicated councils).
+
+## [2026-12-17T18:55:00Z]
+
+- Refined [system-architecture.md](system-architecture.md) Sections 2.II and 3 to separate cluster-wide shard identity (`ShardId` and its Global Control Raft assigned replica set transitioned via `ElectorateChange`) from per-assigned-node runtime resources (one `ConsensusParticipant` instance, one logical WAL stream and snapshot lifecycle, and one co-located `StateMachine` partition per `ShardId` hosted on a node).
+
+## [2026-12-17T18:30:00Z]
+
+- Updated [system-architecture.md](system-architecture.md) Sections 2.II and 3 and [lazy-multi-raft-consensus.md](lazy-multi-raft-consensus.md) Section 2.V to codify the strict 1-to-1 `ShardId`-to-Lazy-Raft consensus unit with pluggable `ShardExtractor(entityId) -> ShardId` routing (hash-partitioned entity shard pools with in-shard entity passivation alongside optional 1-to-1 dedicated `ShardId`s for coarse aggregates, tenants, subsystems, or hot-spot entities), aligning Global Control Raft total routing replication with compact `ShardId -> Electorate` tables.
 
 ## [2026-12-17T15:10:00Z]
 

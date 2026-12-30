@@ -1,13 +1,14 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
 import readren.common.*
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.misc.{RingLength, VLQ}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.channel.nio2.RingLength
+import readren.serialization.VLQ
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
 import readren.sequencer.{Doer, MilliDuration, SchedulingDoer, SchedulingExtension}
 import readren.sequencer.providers.StandardSchedulingDp
 
@@ -650,6 +651,22 @@ class SequencerIsolationTest extends FunSuite with SchedulingDoerProviderSuiteSu
 				)
 			}
 			assert(failures.isEmpty, s"Unexpected failures during simultaneous connect: ${failures.toArray.mkString(", ")}")
+
+			// Verify that both directions also exchange follow-up RPCs cleanly over the converged canonical socket.
+			def sendConvergedAppend(from: InstrumentedNode, toId: String, label: String, payload: Array[Byte]): Unit = {
+				val reply = Promise[AppendResult]()
+				from.sequencer.run {
+					import from.bridge.*
+					toId.appendRecords(
+						term(1), 3L, term(1),
+						IArray(CommandRecord(term(1), BinaryPayloadCommand(label, BufferByteSource(payload)))),
+						0L, term(0)
+					).andThen(reply.success, reply.failure)
+				}
+				Await.result(reply.future, 10.seconds)
+			}
+			sendConvergedAppend(nodeA, "node-b", "a-converged", Array.fill[Byte](128)(0x2a: Byte))
+			sendConvergedAppend(nodeB, "node-a", "b-converged", Array.fill[Byte](128)(0x2b: Byte))
 
 			for i <- 0 until nodeA.receivedBatches.size(); r <- nodeA.receivedBatches.get(i)._2 do r.asInstanceOf[CommandRecord[BinaryPayloadCommand]].command.payload.close()
 			for i <- 0 until nodeB.receivedBatches.size(); r <- nodeB.receivedBatches.get(i)._2 do r.asInstanceOf[CommandRecord[BinaryPayloadCommand]].command.payload.close()

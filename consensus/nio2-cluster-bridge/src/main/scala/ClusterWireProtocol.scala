@@ -1,12 +1,12 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.InvariantIterableFactory.given
-import readren.nexus.cluster.serialization.NestedSumMatchMode.FLAT
-import readren.nexus.cluster.serialization.ValueOrReferenceTest.given
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.InvariantIterableFactory.given
+import readren.serialization.NestedSumMatchMode.FLAT
+import readren.serialization.ValueOrReferenceTest.given
 
 import scala.compiletime.deferred
 
@@ -126,7 +126,7 @@ class AdminClientWireProtocol[S <: ParticipantIdentityCdm](val participantIdenti
 	/** Serializer for outbound administrative client frames ([[ClientHandshake]] and [[SubmitElectorateChange]]). */
 	val adminClientRequestSerializer: Serializer[AdminClientRequest] = Serializer.derive[AdminClientRequest](FLAT)
 
-	/** Phase-specific deserializer accepting only handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
+	/** Phase-specific deserializer accepting only client handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
 	val handshakeResponseDeserializer: Deserializer[HandshakeResponse] = Deserializer.derive[HandshakeResponse](FLAT)
 
 	/** Phase-specific deserializer accepting only electorate-change response frames ([[SubmitElectorateChangeReply]]). */
@@ -168,7 +168,7 @@ trait BridgeWireProtocolCdm extends ConsensusWireTypesCdm { thisBridgeProtocolCd
 }
 
 /** Shared zero-codec wire message hierarchy and single-source [[DiscriminationCriteria]] schema parameterized by a [[ConsensusWireTypesCdm]].\
- * Defines all 18 protocol frames and phase-specific sub-traits so client and bridge protocols share identical discriminator bytes without sharing directional domain codecs. */
+ * Defines all 19 protocol frames and phase-specific sub-traits so client and bridge protocols share identical discriminator bytes without sharing directional domain codecs. */
 trait ClusterWireSchema[S <: ConsensusWireTypesCdm] extends ConsensusProtocolSerializers {
 
 	/** Consensus wire-types module supplying domain type aliases and [[ConsensusWireTypesCdm.ResponseToClient]] case classes. */
@@ -241,8 +241,10 @@ trait ClusterWireSchema[S <: ConsensusWireTypesCdm] extends ConsensusProtocolSer
 	sealed trait HandshakeMessage extends ClusterWireMessage
 	/** Inbound handshake request frames accepted during initial connection establishment ([[PeerHandshake]] and [[ClientHandshake]]). */
 	sealed trait HandshakeRequest extends HandshakeMessage
-	/** Handshake response frames returned by the accepting participant ([[HandshakeAck]] and [[HandshakeReject]]). */
-	sealed trait HandshakeResponse extends HandshakeMessage
+	/** Peer-to-peer handshake response frames returned by the accepting participant ([[HandshakeAck]], [[HandshakeReject]], and [[HandshakeSuperseded]]). */
+	sealed trait PeerHandshakeResponse extends HandshakeMessage
+	/** Client-facing handshake response frames returned by the accepting participant ([[HandshakeAck]] and [[HandshakeReject]]). */
+	sealed trait HandshakeResponse extends PeerHandshakeResponse
 	/** Outbound frame subset serializable by a command-only client ([[ClientHandshake]] and [[SubmitClientCommand]]). */
 	sealed trait CommandClientRequest extends ClusterWireMessage
 
@@ -262,6 +264,13 @@ trait ClusterWireSchema[S <: ConsensusWireTypesCdm] extends ConsensusProtocolSer
 	) extends HandshakeResponse
 	/** Negative handshake response terminating connection establishment with a diagnostic reason. */
 	final case class HandshakeReject(reason: String) extends HandshakeResponse
+	/** Peer-only handshake response informing a simultaneously dialing peer that this accepted socket lost the deterministic tie-breaker prior to acknowledgment, so the initiator awaits the winning inbound connection without failing queued RPCs. */
+	final case class HandshakeSuperseded() extends PeerHandshakeResponse
+
+	object HandshakeSuperseded {
+		/** Shared zero-allocation singleton instance transmitted on superseded accepted peer handshakes. */
+		val Instance: HandshakeSuperseded = new HandshakeSuperseded()
+	}
 
 	/** Steady-state frames exchanged over an established peer session ([[ConsensusRpcRequest]] and [[ConsensusRpcResponse]]). */
 	sealed trait PeerSessionMessage extends ClusterWireMessage
@@ -373,6 +382,7 @@ trait ClusterWireSchema[S <: ConsensusWireTypesCdm] extends ConsensusProtocolSer
 			case ClientHandshake => 2
 			case HandshakeAck => 3
 			case HandshakeReject => 4
+			case HandshakeSuperseded => 5
 			case HowAreYou => 10
 			case RequestBallot => 11
 			case AppendRecords => 12
@@ -406,7 +416,7 @@ class CommandClientWireProtocol[S <: ConsensusWireTypesCdm](override val cwt: S)
 	/** Serializer for outbound command-client frames ([[ClientHandshake]] and [[SubmitClientCommand]]). */
 	val commandClientRequestSerializer: Serializer[CommandClientRequest] = Serializer.derive[CommandClientRequest](FLAT)
 
-	/** Phase-specific deserializer accepting only handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
+	/** Phase-specific deserializer accepting only client handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
 	val handshakeResponseDeserializer: Deserializer[HandshakeResponse] = Deserializer.derive[HandshakeResponse](FLAT)
 
 	/** Phase-specific deserializer accepting only command-client RPC response frames ([[SubmitClientCommandReply]]). */
@@ -452,8 +462,11 @@ class BridgeWireProtocol[S <: ConsensusWireTypesCdm](override val cwt: S)(using
 	/** Phase-specific deserializer accepting only inbound handshake request frames ([[PeerHandshake]] and [[ClientHandshake]]). */
 	val handshakeRequestDeserializer: Deserializer[HandshakeRequest] = Deserializer.derive[HandshakeRequest](FLAT)
 
-	/** Phase-specific deserializer accepting only handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
+	/** Phase-specific deserializer accepting only client handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
 	val handshakeResponseDeserializer: Deserializer[HandshakeResponse] = Deserializer.derive[HandshakeResponse](FLAT)
+
+	/** Phase-specific deserializer accepting peer handshake response frames ([[HandshakeAck]], [[HandshakeReject]], and [[HandshakeSuperseded]]). */
+	val peerHandshakeResponseDeserializer: Deserializer[PeerHandshakeResponse] = Deserializer.derive[PeerHandshakeResponse](FLAT)
 
 	/** Phase-specific deserializer accepting only established peer-session frames ([[ConsensusRpcRequest]] and [[ConsensusRpcResponse]]). */
 	val peerSessionMessageDeserializer: Deserializer[PeerSessionMessage] = Deserializer.derive[PeerSessionMessage](FLAT)

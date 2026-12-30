@@ -1,5 +1,5 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.ScalaCheckSuite
 

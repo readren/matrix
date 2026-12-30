@@ -1,5 +1,5 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.{FunSuite, Location}
 import readren.sequencer.providers.{CooperativeContainedPollingSchedulerDp, CooperativeFlatPollingSchedulerDp, CooperativeHierarchicalPollingSchedulerDp, CooperativeLocalPollingSchedulerDp, CooperativeShardedPollingSchedulerDp, CooperativeThreadDrivenSchedulerDp, ShutdownAble, StandardSchedulingDp}

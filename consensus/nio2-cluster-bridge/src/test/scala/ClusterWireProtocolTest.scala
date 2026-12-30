@@ -1,15 +1,15 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import ClusterWireProtocolTest.*
 import protocol.*
 import readren.common.{BufferByteSource, ByteSource, Maybe}
 import readren.consensus.ConsensusWireTypesCdm
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.InvariantIterableFactory.given
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.InvariantIterableFactory.given
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 import munit.ScalaCheckSuite
 
 import java.net.{InetSocketAddress, SocketAddress}
@@ -387,15 +387,16 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 
 	//// 6. Discrimination Header Encoding & Header Validation Tests ////
 
-	test("DiscriminationCriteria produces distinct expected discriminator bytes for all 18 variants") {
+	test("DiscriminationCriteria produces distinct expected discriminator bytes for all 19 variants") {
 		val cases = DiscriminationCriteria.casesOf[ClusterWireMessage](NestedSumMatchMode.FLAT)
-		assertEquals(cases.size, 18)
+		assertEquals(cases.size, 19)
 
 		val expectedMapping = Map(
 			"PeerHandshake" -> 1,
 			"ClientHandshake" -> 2,
 			"HandshakeAck" -> 3,
 			"HandshakeReject" -> 4,
+			"HandshakeSuperseded" -> 5,
 			"HowAreYou" -> 10,
 			"RequestBallot" -> 11,
 			"AppendRecords" -> 12,
@@ -455,6 +456,7 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 		val clientHandshake = ClientHandshake(Set(ProtocolVersion(1)))
 		val handshakeAck = HandshakeAck("node-2", ProtocolVersion(1), 4096)
 		val handshakeReject = HandshakeReject("unsupported")
+		val handshakeSuperseded = HandshakeSuperseded.Instance
 		val howAreYou = HowAreYou(CorrelationId(1.toShort), StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
 		val howAreYouReply = HowAreYouReply(CorrelationId(1.toShort), StateInfo(term(1), ER_CANDIDATE, term(1), 0L, term(1), 0L))
 		val submitCommand = SubmitClientCommand(CorrelationId(2.toShort), "cmd", FIRST_ATTEMPT)
@@ -464,18 +466,25 @@ class ClusterWireProtocolTest extends ScalaCheckSuite {
 		assertEquals(decodeWith(encodeWithFullSerializer(clientHandshake), wireProtocol.handshakeRequestDeserializer), clientHandshake)
 		assertEquals(decodeWith(encodeWithFullSerializer(handshakeAck), wireProtocol.handshakeResponseDeserializer), handshakeAck)
 		assertEquals(decodeWith(encodeWithFullSerializer(handshakeReject), wireProtocol.handshakeResponseDeserializer), handshakeReject)
+		assertEquals(decodeWith(encodeWithFullSerializer(handshakeAck), wireProtocol.peerHandshakeResponseDeserializer), handshakeAck)
+		assertEquals(decodeWith(encodeWithFullSerializer(handshakeReject), wireProtocol.peerHandshakeResponseDeserializer), handshakeReject)
+		assertEquals(decodeWith(encodeWithFullSerializer(handshakeSuperseded), wireProtocol.peerHandshakeResponseDeserializer), handshakeSuperseded)
 		assertEquals(decodeWith(encodeWithFullSerializer(howAreYou), wireProtocol.peerSessionMessageDeserializer), howAreYou)
 		assertEquals(decodeWith(encodeWithFullSerializer(howAreYouReply), wireProtocol.peerSessionMessageDeserializer), howAreYouReply)
 		assertEquals(decodeWith(encodeWithFullSerializer(submitCommand), wireProtocol.clientRpcRequestDeserializer), submitCommand)
 		assertEquals(decodeWith(encodeWithFullSerializer(submitReply), wireProtocol.clientRpcResponseDeserializer), submitReply)
 
 		val peerHandshakeBytes = encodeWithFullSerializer(peerHandshake)
+		val handshakeSupersededBytes = encodeWithFullSerializer(handshakeSuperseded)
 		val howAreYouBytes = encodeWithFullSerializer(howAreYou)
 		val submitCommandBytes = encodeWithFullSerializer(submitCommand)
 		val submitReplyBytes = encodeWithFullSerializer(submitReply)
 
 		intercept[Deserializer.InvalidDiscriminatorException] {
 			decodeWith(howAreYouBytes, wireProtocol.handshakeRequestDeserializer)
+		}
+		intercept[Deserializer.InvalidDiscriminatorException] {
+			decodeWith(handshakeSupersededBytes, wireProtocol.handshakeResponseDeserializer)
 		}
 		intercept[Deserializer.InvalidDiscriminatorException] {
 			decodeWith(submitCommandBytes, wireProtocol.handshakeResponseDeserializer)

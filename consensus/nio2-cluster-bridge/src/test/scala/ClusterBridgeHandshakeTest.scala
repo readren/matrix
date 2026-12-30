@@ -1,19 +1,19 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.FunSuite
 import readren.common.Maybe
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.misc.RingLength
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.channel.nio2.RingLength
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 import readren.sequencer.SchedulingDoer
 
 import java.net.{InetSocketAddress, SocketAddress}
-import java.nio.channels.AsynchronousSocketChannel
+import java.nio.channels.{AsynchronousServerSocketChannel, AsynchronousSocketChannel}
 import java.util.Comparator
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CountDownLatch, TimeUnit, TimeoutException}
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, Promise}
 import scala.reflect.ClassTag
@@ -290,6 +290,70 @@ class ClusterBridgeHandshakeTest extends FunSuite with SchedulingDoerProviderSui
 		}
 		intercept[IllegalArgumentException] {
 			RingLength(-1)
+		}
+	}
+
+	testWithSchedulingProvider("Outbound initiator receiving HandshakeSuperseded without a following inbound connection expires cleanly under connectTimeout") { schedulingDoerProvider =>
+		val mockServer = AsynchronousServerSocketChannel.open().bind(new InetSocketAddress("127.0.0.1", 0))
+		val mockServerAddr = mockServer.getLocalAddress
+		val sdm = new TestSdm("node-b", new InetSocketAddress("127.0.0.1", 0), schedulingDoerProvider, Map("node-a" -> mockServerAddr)) {
+			override val bridgeConfig: ClusterBridgeConfig = ClusterBridgeConfig(
+				connectTimeout = 200L,
+				watchdogTickInterval = 50L,
+				fastRpcTimeout = 5000L
+			)
+		}
+		val bridge = new sdm.Nio2ClusterBridge("node-b")
+		bridge.start()
+		var acceptedChannel: AsynchronousSocketChannel | Null = null
+		try {
+			val rpcPromise = Promise[readren.consensus.protocol.StateInfo]()
+			sdm.sequencer.run {
+				import bridge.*
+				"node-a".howAreYou(
+					readren.consensus.protocol.StateInfo(
+						1.asInstanceOf[readren.consensus.protocol.Term],
+						readren.consensus.protocol.ER_CANDIDATE,
+						1.asInstanceOf[readren.consensus.protocol.Term],
+						0L,
+						1.asInstanceOf[readren.consensus.protocol.Term],
+						0L
+					)
+				).andThen(rpcPromise.success, rpcPromise.failure)
+			}
+
+			acceptedChannel = mockServer.accept().get(5, TimeUnit.SECONDS)
+			val ch = acceptedChannel.nn
+			val ctx = new Receiver.Context with PipelinedTransmitter.Context {
+				override def myAddress: SocketAddress = mockServerAddr
+				override def oPeerAddress: Maybe[SocketAddress] = Maybe.empty
+				override def channelId: ChannelId = new ChannelId(ChannelOrigin.ACCEPTED, Maybe.empty)
+				override def showPeerAddress: String = "unknown"
+			}
+			val rx = new Receiver(ch, ctx)
+			val tx = new PipelinedTransmitter[sdm.wireProtocol.ClusterWireMessage](ch, ctx)
+			val hsPromise = Promise[sdm.wireProtocol.HandshakeRequest]()
+			rx.receive[sdm.wireProtocol.HandshakeRequest](ProtocolVersion.OF_THIS_PROJECT, 5, TimeUnit.SECONDS) {
+				case req: sdm.wireProtocol.HandshakeRequest => hsPromise.success(req)
+				case fault: Receiver.Fault => hsPromise.failure(new RuntimeException(s"Unexpected fault: $fault"))
+			}(using sdm.wireProtocol.handshakeRequestDeserializer)
+			assert(Await.result(hsPromise.future, 5.seconds).isInstanceOf[sdm.wireProtocol.PeerHandshake])
+
+			val sentLatch = new CountDownLatch(1)
+			tx.transmit(sdm.wireProtocol.HandshakeSuperseded.Instance, ProtocolVersion.OF_THIS_PROJECT) { _ =>
+				sentLatch.countDown()
+			}(using sdm.wireProtocol.clusterWireMessageSerializer)
+			assert(sentLatch.await(5, TimeUnit.SECONDS))
+			ch.close()
+
+			// Must NOT fail immediately with an IOException; instead it waits for the expected winning inbound socket and times out cleanly under connectTimeout.
+			intercept[TimeoutException] {
+				Await.result(rpcPromise.future, 5.seconds)
+			}
+		} finally {
+			if acceptedChannel != null then try acceptedChannel.nn.close() catch { case _: Throwable => () }
+			try mockServer.close() catch { case _: Throwable => () }
+			bridge.close()
 		}
 	}
 }

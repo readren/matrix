@@ -1,5 +1,5 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import munit.ScalaCheckSuite
 import org.scalacheck.Gen
@@ -7,12 +7,12 @@ import org.scalacheck.Prop.forAll
 import protocol.*
 import readren.common.{BufferByteSource, ByteSink, ByteSource, FileByteSink, FileByteSource, Maybe}
 import readren.consensus.ConsensusWireTypesCdm
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.misc.VLQ
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.InvariantIterableFactory.given
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.serialization.VLQ
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.InvariantIterableFactory.given
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 
 import java.io.IOException
 import java.net.{InetSocketAddress, SocketAddress}

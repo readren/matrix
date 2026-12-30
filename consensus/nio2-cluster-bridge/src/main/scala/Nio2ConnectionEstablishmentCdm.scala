@@ -1,10 +1,10 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{BlockingIoExecutor, Maybe}
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.service.ChannelOrigin
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
+import readren.serialization.*
+import readren.channel.nio2.ChannelOrigin
 
 import java.io.IOException
 import java.net.SocketAddress
@@ -123,8 +123,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 									}(using clusterWireMessageSerializer)
 								} else {
 									val agreedVersion = agreedOpt.get
-									val ack = HandshakeAck(boundParticipantId, agreedVersion, bridgeConfig.localReceiverControlCapacity)
-									endpoints.transmitter.transmit(ack, agreedVersion) { _ => () }(using clusterWireMessageSerializer)
+									// Defer HandshakeAck until sequencer resolves simultaneous-connect tie-breaking so a losing socket never carries application RPCs.
 									sequencer.run {
 										hatchAcceptedPeer(remotePeerId, socketChannel, endpoints, monitor, agreedVersion, remoteMaxInboundControlBytes)
 									}
@@ -164,7 +163,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			}
 		}
 
-		/** Attaches an accepted peer channel to the canonical [[PeerConnection]] for `remotePeerId` via [[attachPeerWithTieBreaking]]. */
+		/** Resolves simultaneous-connect tie-breaking on [[sequencer]] before emitting [[HandshakeAck]] or [[HandshakeSuperseded]], attaching the accepted channel only if it wins so losing sockets never trigger application RPC transmission. */
 		private def hatchAcceptedPeer(
 			remotePeerId: ParticipantId,
 			socketChannel: AsynchronousSocketChannel,
@@ -179,40 +178,189 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 			} else {
 				watchdog.ensureStarted()
 				val conn = peerRegistry.getOrCreate(remotePeerId)
-				attachPeerWithTieBreaking(remotePeerId, conn, socketChannel, endpoints, watchdogMonitor, agreedVersion, remoteMaxInboundControlBytes, ChannelOrigin.ACCEPTED)
+				val shouldAttach = if conn.isConnected || conn.isOutboundHandshakeInFlight then {
+					// Total-order tie-breaker: when boundParticipantId > peerId, the accepted channel wins so both peers retain the exact same socket.
+					participantIdComparator.compare(boundParticipantId, remotePeerId) > 0
+				} else {
+					true
+				}
+				if shouldAttach then {
+					// Enqueue HandshakeAck strictly before conn.attach drains outboundBacklog so the peer receives HandshakeAck before any RPC frames.
+					val ack = HandshakeAck(boundParticipantId, agreedVersion, bridgeConfig.localReceiverControlCapacity)
+					endpoints.transmitter.transmit(ack, agreedVersion) {
+						case PipelinedTransmitter.Delivered => ()
+						case _: PipelinedTransmitter.NotDelivered =>
+							transportRuntime.closeChannelAsync(socketChannel)
+					}(using clusterWireMessageSerializer)
+					val transport = conn.attach(socketChannel, endpoints.receiver, endpoints.transmitter, watchdogMonitor, agreedVersion, remoteMaxInboundControlBytes, ChannelOrigin.ACCEPTED)
+					peerRegistry.rememberParticipant(remotePeerId)
+					conn.startReceiving(transport)
+				} else {
+					// Notify the simultaneously dialing peer before closing so it awaits our winning inbound connection without failing queued RPCs.
+					endpoints.transmitter.transmit(HandshakeSuperseded.Instance, agreedVersion) { _ =>
+						transportRuntime.closeChannelAsync(socketChannel)
+					}(using clusterWireMessageSerializer)
+				}
 			}
 		}
 
-		/** Resolves simultaneous-connect tie-breaking when `conn` already has an active transport, attaching the winning socket and closing the loser. */
-		private def attachPeerWithTieBreaking(
+		/** Attaches a handshaked outbound [[ChannelOrigin.INITIATED]] channel if `connectAttemptId` is still the active unattached attempt, or closes it quietly if an accepted channel already superseded it. */
+		private def attachInitiatedPeer(
 			peerId: ParticipantId,
 			conn: PeerConnection,
+			connectAttemptId: Int,
 			socketChannel: AsynchronousSocketChannel,
 			endpoints: TransportEndpoints[ClusterWireMessage],
 			watchdogMonitor: ChannelIoWatchdogMonitor,
 			agreedVersion: ProtocolVersion,
-			remoteMaxInboundControlBytes: Int,
-			origin: ChannelOrigin
+			remoteMaxInboundControlBytes: Int
 		): Unit = {
 			assert(sequencer.isInSequence)
-			val shouldAttach = if conn.isConnected then {
-				// Total-order tie-breaker: when boundParticipantId > peerId, the accepted channel wins so both peers retain the exact same socket.
-				val cmp = participantIdComparator.compare(boundParticipantId, peerId)
-				origin match {
-					case ChannelOrigin.ACCEPTED => cmp > 0
-					case ChannelOrigin.INITIATED => cmp <= 0
-				}
+			if !conn.isActiveOutboundConnectAttempt(connectAttemptId) then {
+				// An accepted channel already superseded this attempt (or it already failed/closed); discard quietly.
+				transportRuntime.closeChannelAsync(socketChannel)
 			} else {
-				true
-			}
-			if shouldAttach then {
-				val transport = conn.attach(socketChannel, endpoints.receiver, endpoints.transmitter, watchdogMonitor, agreedVersion, remoteMaxInboundControlBytes, origin)
+				val transport = conn.attach(socketChannel, endpoints.receiver, endpoints.transmitter, watchdogMonitor, agreedVersion, remoteMaxInboundControlBytes, ChannelOrigin.INITIATED)
 				peerRegistry.rememberParticipant(peerId)
 				conn.startReceiving(transport)
+			}
+		}
+
+		/** Handles [[HandshakeSuperseded]] on [[sequencer]] by transitioning the losing outbound attempt into a watchdog-bounded wait for the peer's winning inbound connection without failing queued RPCs. */
+		private def onOutboundHandshakeSuperseded(peerId: ParticipantId, conn: PeerConnection, connectAttemptId: Int): Unit = {
+			assert(sequencer.isInSequence)
+			if isBridgeClosed() then {
+				conn.markConnectAttemptStopped()
+				peerRegistry.remove(peerId, conn)
+				conn.failAllPending(new ClosedChannelException())
+			} else if conn.isActiveOutboundConnectAttempt(connectAttemptId) then {
+				val waitHandshake = watchdog.registerHandshake(
+					null,
+					timeoutExc => {
+						sequencer.run {
+							if !isBridgeClosed() then peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, timeoutExc)
+						}
+					}
+				)
+				if !conn.tryBeginAwaitingInboundAfterSuperseded(connectAttemptId, waitHandshake) then {
+					waitHandshake.tryComplete()
+				}
+			}
+		}
+
+		/** Gates outbound [[PeerHandshake]] transmission on [[sequencer]] after TCP connect succeeds so an accepted channel that hatched in the meantime avoids triggering a second simultaneous handshake. */
+		private def onOutboundTcpConnected(
+			peerId: ParticipantId,
+			conn: PeerConnection,
+			connectAttemptId: Int,
+			clientChannel: AsynchronousSocketChannel,
+			endpoints: TransportEndpoints[ClusterWireMessage],
+			monitor: ChannelIoWatchdogMonitor,
+			handshake: watchdog.PendingHandshake
+		): Unit = {
+			assert(sequencer.isInSequence)
+			if isBridgeClosed() then {
+				handshake.tryComplete()
+				handshake.detachChannelIfMatches(clientChannel)
+				transportRuntime.closeChannelAsync(clientChannel)
+				peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new ClosedChannelException())
+			} else if !handshake.isActive || !conn.tryPromoteToOutboundHandshake(connectAttemptId) then {
+				handshake.tryComplete()
+				handshake.detachChannelIfMatches(clientChannel)
+				transportRuntime.closeChannelAsync(clientChannel)
 			} else {
-				transportRuntime.closeChannelAsync(socketChannel)
-				if origin == ChannelOrigin.INITIATED then {
-					conn.onOutboundConnectLostTieBreaker()
+				try {
+					val handshakeMessage = PeerHandshake(boundParticipantId, bridgeConfig.supportedVersions, bridgeConfig.localReceiverControlCapacity)
+					endpoints.transmitter.transmit(handshakeMessage, ProtocolVersion.OF_THIS_PROJECT) {
+						case PipelinedTransmitter.Delivered => ()
+						case notDelivered: PipelinedTransmitter.NotDelivered =>
+							val wonCompletion = handshake.tryComplete()
+							handshake.detachChannelIfMatches(clientChannel)
+							transportRuntime.closeChannelAsync(clientChannel)
+							if wonCompletion then {
+								val cause = extractNotDeliveredCause(notDelivered)
+								val failureExc: Throwable = cause match {
+									case te: TimeoutException => te
+									case other => new IOException(s"Failed to transmit outbound handshake to $peerId: $notDelivered", other)
+								}
+								sequencer.run {
+									peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, failureExc)
+								}
+							}
+					}(using clusterWireMessageSerializer)
+
+					// Reuse the handshake Receiver and PipelinedTransmitter directly with timeout = 0 under the coarse watchdog.
+					endpoints.receiver.receive[PeerHandshakeResponse](
+						ProtocolVersion.OF_THIS_PROJECT,
+						0L,
+						TimeUnit.MILLISECONDS
+					) {
+						case HandshakeAck(_, agreedVersion, remoteMaxInboundControlBytes) =>
+							if !handshake.tryComplete() then {
+								transportRuntime.closeChannelAsync(clientChannel)
+							} else {
+								handshake.detachChannelIfMatches(clientChannel)
+								if !bridgeConfig.supportedVersions.contains(agreedVersion) then {
+									transportRuntime.closeChannelAsync(clientChannel)
+									sequencer.run {
+										peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new IOException(s"Peer $peerId agreed on unsupported protocol version: $agreedVersion"))
+									}
+								} else {
+									sequencer.run {
+										if isBridgeClosed() then {
+											transportRuntime.closeChannelAsync(clientChannel)
+											conn.markConnectAttemptStopped()
+											peerRegistry.remove(peerId, conn)
+											conn.failAllPending(new ClosedChannelException())
+										} else {
+											attachInitiatedPeer(peerId, conn, connectAttemptId, clientChannel, endpoints, monitor, agreedVersion, remoteMaxInboundControlBytes)
+										}
+									}
+								}
+							}
+
+						case _: HandshakeSuperseded =>
+							val wonCompletion = handshake.tryComplete()
+							handshake.detachChannelIfMatches(clientChannel)
+							transportRuntime.closeChannelAsync(clientChannel)
+							if wonCompletion then {
+								sequencer.run {
+									onOutboundHandshakeSuperseded(peerId, conn, connectAttemptId)
+								}
+							}
+
+						case HandshakeReject(reason) =>
+							val wonCompletion = handshake.tryComplete()
+							handshake.detachChannelIfMatches(clientChannel)
+							transportRuntime.closeChannelAsync(clientChannel)
+							if wonCompletion then {
+								sequencer.run {
+									peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new IOException(s"Peer $peerId rejected handshake: $reason"))
+								}
+							}
+
+						case fault: Receiver.Fault =>
+							val wonCompletion = handshake.tryComplete()
+							handshake.detachChannelIfMatches(clientChannel)
+							transportRuntime.closeChannelAsync(clientChannel)
+							if wonCompletion then {
+								val faultExc: Throwable = fault match {
+									case Receiver.ReceptionFailure(_, _, _, te: TimeoutException) => te
+									case other => new IOException(s"Peer $peerId connection fault during handshake: $other")
+								}
+								sequencer.run {
+									peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, faultExc)
+								}
+							}
+					}(using peerHandshakeResponseDeserializer)
+				} catch {
+					case NonFatal(exc) =>
+						val wonCompletion = handshake.tryComplete()
+						handshake.detachChannelIfMatches(clientChannel)
+						transportRuntime.closeChannelAsync(clientChannel)
+						if wonCompletion then {
+							peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, exc)
+						}
 				}
 			}
 		}
@@ -225,7 +373,6 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 				conn.failAllPending(new ClosedChannelException())
 			} else {
 				watchdog.ensureStarted()
-				conn.markConnectAttemptStarted()
 				val handshake = watchdog.registerHandshake(
 					null,
 					timeoutExc => {
@@ -234,6 +381,7 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 						}
 					}
 				)
+				conn.markConnectAttemptStarted(handshake)
 				BlockingIoExecutor.executeStrictly(
 					transportRuntime.blockingIoExecutor,
 					() => initiateOutboundConnectAsync(peerId, conn, connectAttemptId, handshake)
@@ -290,87 +438,11 @@ private[nio2] trait Nio2ConnectionEstablishmentCdm { thisCdm: Nio2ClusterBridgeC
 										val monitor = handshake.watchdogMonitor
 										val endpoints = transportRuntime.createTransportEndpoints(clientChannel, ChannelOrigin.INITIATED, monitor)
 										if !handshake.isActive then {
+											handshake.detachChannelIfMatches(clientChannel)
 											transportRuntime.closeChannelAsync(clientChannel)
 										} else {
-											try {
-												val handshakeMessage = PeerHandshake(boundParticipantId, bridgeConfig.supportedVersions, bridgeConfig.localReceiverControlCapacity)
-												endpoints.transmitter.transmit(handshakeMessage, ProtocolVersion.OF_THIS_PROJECT) {
-													case PipelinedTransmitter.Delivered => ()
-													case notDelivered: PipelinedTransmitter.NotDelivered =>
-														val wonCompletion = handshake.tryComplete()
-														handshake.detachChannelIfMatches(clientChannel)
-														transportRuntime.closeChannelAsync(clientChannel)
-														if wonCompletion then {
-															val cause = extractNotDeliveredCause(notDelivered)
-															val failureExc: Throwable = cause match {
-																case te: TimeoutException => te
-																case other => new IOException(s"Failed to transmit outbound handshake to $peerId: $notDelivered", other)
-															}
-															sequencer.run {
-																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, failureExc)
-															}
-														}
-												}(using clusterWireMessageSerializer)
-
-												// Reuse the handshake Receiver and PipelinedTransmitter directly with timeout = 0 under the coarse watchdog.
-												endpoints.receiver.receive[HandshakeResponse](
-													ProtocolVersion.OF_THIS_PROJECT,
-													0L,
-													TimeUnit.MILLISECONDS
-												) {
-													case HandshakeAck(_, agreedVersion, remoteMaxInboundControlBytes) =>
-														if !handshake.tryComplete() then {
-															transportRuntime.closeChannelAsync(clientChannel)
-														} else if !bridgeConfig.supportedVersions.contains(agreedVersion) then {
-															transportRuntime.closeChannelAsync(clientChannel)
-															sequencer.run {
-																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new IOException(s"Peer $peerId agreed on unsupported protocol version: $agreedVersion"))
-															}
-														} else {
-															sequencer.run {
-																if isBridgeClosed() then {
-																	transportRuntime.closeChannelAsync(clientChannel)
-																	conn.markConnectAttemptStopped()
-																	peerRegistry.remove(peerId, conn)
-																	conn.failAllPending(new ClosedChannelException())
-																} else {
-																	attachPeerWithTieBreaking(peerId, conn, clientChannel, endpoints, monitor, agreedVersion, remoteMaxInboundControlBytes, ChannelOrigin.INITIATED)
-																}
-															}
-														}
-
-													case HandshakeReject(reason) =>
-														val wonCompletion = handshake.tryComplete()
-														transportRuntime.closeChannelAsync(clientChannel)
-														if wonCompletion then {
-															sequencer.run {
-																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, new IOException(s"Peer $peerId rejected handshake: $reason"))
-															}
-														}
-
-													case fault: Receiver.Fault =>
-														val wonCompletion = handshake.tryComplete()
-														transportRuntime.closeChannelAsync(clientChannel)
-														if wonCompletion then {
-															val faultExc: Throwable = fault match {
-																case Receiver.ReceptionFailure(_, _, _, te: TimeoutException) => te
-																case other => new IOException(s"Peer $peerId connection fault during handshake: $other")
-															}
-															sequencer.run {
-																peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, faultExc)
-															}
-														}
-												}(using handshakeResponseDeserializer)
-											} catch {
-												case NonFatal(exc) =>
-													val wonCompletion = handshake.tryComplete()
-													handshake.detachChannelIfMatches(clientChannel)
-													transportRuntime.closeChannelAsync(clientChannel)
-													if wonCompletion then {
-														sequencer.run {
-															peerRegistry.failOutboundConnectAttempt(peerId, conn, connectAttemptId, exc)
-														}
-													}
+											sequencer.run {
+												onOutboundTcpConnected(peerId, conn, connectAttemptId, clientChannel, endpoints, monitor, handshake)
 											}
 										}
 									}

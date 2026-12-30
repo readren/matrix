@@ -1,8 +1,8 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{BlockingIoExecutor, Maybe}
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, CoarseClock}
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, CoarseClock}
 import readren.sequencer.{MilliDuration, SchedulingDoer}
 
 import java.io.Closeable
@@ -16,6 +16,12 @@ import scala.util.control.NonFatal
 private[nio2] trait WatchedSocketChannel {
 	def channel: AsynchronousSocketChannel
 	def watchdogMonitor: ChannelIoWatchdogMonitor
+}
+
+/** Common cancellation contract implemented by [[ConnectionWatchdog.PendingHandshake]] so peer connections can cancel superseded outbound connect attempts or post-superseded waits without path-dependent [[ConnectionWatchdog]] types. */
+private[nio2] trait CancellableHandshake {
+	def tryComplete(): Boolean
+	def takeChannel(): AsynchronousSocketChannel | Null
 }
 
 /** Companion object hosting handshake lifecycle state constants and tick-conversion helpers for [[ConnectionWatchdog]]. */
@@ -91,7 +97,7 @@ private[nio2] final class ConnectionWatchdog(
 	final class PendingHandshake private[ConnectionWatchdog] (
 		val deadlineTick: Long,
 		private[ConnectionWatchdog] val onTimeout: TimeoutException => Unit
-	) {
+	) extends CancellableHandshake {
 		/** Atomic state word (`HandshakeActive`, `HandshakeCompleted`, or `HandshakeTimedOut`) ensuring single-owner teardown vs. completion. */
 		private val state: AtomicInteger = new AtomicInteger(HandshakeActive)
 

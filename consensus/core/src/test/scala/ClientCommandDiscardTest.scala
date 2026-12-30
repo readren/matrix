@@ -14,7 +14,7 @@ import scala.collection.mutable.ArrayBuffer
 import scala.compiletime.uninitialized
 import scala.util.{Success, Try}
 
-/** Deterministic unit tests verifying the [[ConsensusWireTypesCdm.discardClientCommand]] and [[ConsensusPrimaryStateCdm.Workspace]] ownership contract across unadopted rejections, partial-fusion duplicate skips, suffix truncations, compactions, snapshot replacements, and deferred workspace releases. */
+/** Deterministic unit tests verifying the [[ConsensusWireTypesCdm.discardClientCommand]] and [[ConsensusStorageCdm.Workspace]] ownership contract across unadopted rejections, partial-fusion duplicate skips, suffix truncations, compactions, snapshot replacements, and deferred workspace releases. */
 class ClientCommandDiscardTest extends FunSuite {
 
 	private final class TrackedCommand(val label: String) {

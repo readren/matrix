@@ -1,9 +1,9 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{ByteSource, ChunkedBufferByteSource}
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.*
+import readren.serialization.*
 
 import java.nio.ByteBuffer
 

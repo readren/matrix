@@ -1,12 +1,12 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.Maybe
 import readren.common.collections.ShortSequenceRingMap
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.service.ChannelOrigin
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
+import readren.serialization.*
+import readren.channel.nio2.ChannelOrigin
 import readren.sequencer.*
 
 import java.io.{Closeable, IOException}
@@ -216,32 +216,81 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 	) {
 		/** Currently attached transport generation, or `null` when disconnected or awaiting connection completion. */
 		private var activeTransport: PeerTransport | Null = null
-		/** `true` while an outbound connection attempt is in progress for this peer. */
+		/** `true` while an outbound connection attempt (or post-superseded inbound wait) is in progress for this peer. */
 		private var isConnecting: Boolean = false
 		/** Monotonic identifier distinguishing outbound connect attempts so stale async connect completions/failures are ignored. */
 		private var activeConnectAttemptId: Int = 0
+		/** Connect-attempt identifier whose outbound [[ClusterWireSchema.PeerHandshake]] has already been committed on [[sequencer]], or `0` when no outbound handshake is in flight. */
+		private var outboundHandshakeSentAttemptId: Int = 0
+		/** Active [[CancellableHandshake]] associated with the current outbound connect attempt or post-superseded inbound wait, cancelled immediately if an accepted transport wins. */
+		private var activeOutboundHandshake: CancellableHandshake | Null = null
 		/** Incremented on every [[attach]] or [[closeSilently]] so delayed async callbacks from superseded sockets are ignored. */
 		private var connectionGeneration: Int = 0
 
 		/** Returns `true` when a [[PeerTransport]] is currently bound to this peer connection. */
 		inline def isConnected: Boolean = activeTransport != null
 
-		/** Records that an outbound TCP connect attempt is now in progress. */
-		def markConnectAttemptStarted(): Unit = isConnecting = true
+		/** Returns `true` while an outbound [[ClusterWireSchema.PeerHandshake]] is in flight awaiting a [[ClusterWireSchema.PeerHandshakeResponse]]. */
+		inline def isOutboundHandshakeInFlight: Boolean =
+			!isConnected && isConnecting && activeConnectAttemptId != 0 && outboundHandshakeSentAttemptId == activeConnectAttemptId
+
+		/** Returns `true` when this connection is still disconnected and awaiting completion of `connectAttemptId`. */
+		inline def isActiveOutboundConnectAttempt(connectAttemptId: Int): Boolean =
+			!isConnected && isConnecting && activeConnectAttemptId == connectAttemptId
+
+		/** Records that an outbound TCP connect attempt tracked by `handshake` is now in progress. */
+		def markConnectAttemptStarted(handshake: CancellableHandshake): Unit = {
+			isConnecting = true
+			outboundHandshakeSentAttemptId = 0
+			activeOutboundHandshake = handshake
+		}
+
+		/** Promotes a completed outbound TCP connect for `connectAttemptId` into the handshake-in-flight phase on [[sequencer]], returning `false` if an accepted transport already won or the attempt is stale. */
+		def tryPromoteToOutboundHandshake(connectAttemptId: Int): Boolean = {
+			if !isConnected && isConnecting && activeConnectAttemptId == connectAttemptId then {
+				outboundHandshakeSentAttemptId = connectAttemptId
+				true
+			} else {
+				false
+			}
+		}
+
+		/** Transitions a losing outbound connect attempt (after receiving [[ClusterWireSchema.HandshakeSuperseded]]) into a watchdog-bounded wait for the peer's winning inbound connection without failing queued RPCs. */
+		def tryBeginAwaitingInboundAfterSuperseded(connectAttemptId: Int, waitHandshake: CancellableHandshake): Boolean = {
+			if !isConnected && isConnecting && activeConnectAttemptId == connectAttemptId then {
+				outboundHandshakeSentAttemptId = 0
+				activeOutboundHandshake = waitHandshake
+				true
+			} else {
+				false
+			}
+		}
+
+		/** Cancels any active outbound connect/handshake or post-superseded wait timer and closes its unattached socket asynchronously. */
+		private def cancelActiveOutboundHandshake(): Unit = {
+			val pending = activeOutboundHandshake
+			activeOutboundHandshake = null
+			outboundHandshakeSentAttemptId = 0
+			if pending ne null then {
+				pending.tryComplete()
+				val ch = pending.takeChannel()
+				if ch ne null then transportRuntime.closeChannelAsync(ch)
+			}
+		}
 
 		/** Clears the outbound connect-attempt flag without altering pending requests or transport attachment. */
-		def markConnectAttemptStopped(): Unit = isConnecting = false
-
-		/** Clears the outbound connect-attempt flag after losing a simultaneous-connect tie-breaker and drains queued requests onto the surviving transport. */
-		def onOutboundConnectLostTieBreaker(): Unit = {
+		def markConnectAttemptStopped(): Unit = {
 			isConnecting = false
-			drainOutboundBacklog()
+			outboundHandshakeSentAttemptId = 0
+			activeOutboundHandshake = null
 		}
 
 		/** Clears [[isConnecting]] and returns `true` only when disconnected and still on `connectAttemptId`. */
 		def tryClearFailedConnectAttempt(connectAttemptId: Int): Boolean = {
 			if !isConnected && activeConnectAttemptId == connectAttemptId then {
 				isConnecting = false
+				outboundHandshakeSentAttemptId = 0
+				activeOutboundHandshake = null
 				true
 			} else {
 				false
@@ -371,6 +420,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 				remoteMaxInboundControlPackageBytes = newRemoteMaxInboundControlBytes,
 				origin = newOrigin
 			)
+			cancelActiveOutboundHandshake()
 			activeTransport = transport
 			watchdog.trackPeerTransport(transport)
 			isConnecting = false
@@ -1061,6 +1111,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 
 		/** Detaches the active transport, removes it from watchdog tracking, offloads socket closure onto [[TransportRuntime.blockingIoExecutor]], and advances [[connectionGeneration]] without touching pending requests. */
 		private def closeSilently(): Unit = {
+			cancelActiveOutboundHandshake()
 			val oldTransport = activeTransport
 			activeTransport = null
 			isConnecting = false
@@ -1073,6 +1124,7 @@ private[nio2] trait Nio2PeerConnectionCdm { thisPeerConnectionCdm: Nio2ClusterBr
 
 		/** Fails all pending and queued RPCs with [[ClosedChannelException]] and returns any active channel handle for ordered teardown during [[Nio2ClusterBridge.close]]. */
 		def detachAndFailAllPendingForShutdown(): Maybe[Closeable] = {
+			cancelActiveOutboundHandshake()
 			failAllPending(new ClosedChannelException())
 			val oldTransport = activeTransport
 			activeTransport = null

@@ -1,12 +1,12 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.collections.ShortSequenceRingMap
 import readren.common.{BlockingIoExecutor, Maybe}
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.{Deserializer, ProtocolVersion, Serializer}
-import readren.nexus.cluster.service.ChannelOrigin
+import readren.channel.nio2.{ChannelIoWatchdogMonitor, PipelinedTransmitter, Receiver}
+import readren.serialization.{Deserializer, ProtocolVersion, Serializer}
+import readren.channel.nio2.ChannelOrigin
 import readren.sequencer.*
 
 import java.io.{Closeable, IOException}

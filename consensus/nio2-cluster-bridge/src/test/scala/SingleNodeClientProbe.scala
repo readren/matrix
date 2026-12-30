@@ -1,11 +1,11 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.common.{BlockingIoExecutor, Maybe}
 import readren.consensus.protocol.*
-import readren.nexus.cluster.channel.{PipelinedTransmitter, Receiver}
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.service.{ChannelId, ChannelOrigin}
+import readren.channel.nio2.{PipelinedTransmitter, Receiver}
+import readren.serialization.*
+import readren.channel.nio2.{ChannelId, ChannelOrigin}
 import readren.sequencer.MilliDuration
 
 import java.io.IOException

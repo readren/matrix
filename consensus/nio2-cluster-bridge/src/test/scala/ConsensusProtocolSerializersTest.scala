@@ -1,13 +1,13 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import ConsensusProtocolSerializers.given
 import protocol.*
 import readren.common.{BufferByteSource, ByteSource, FileByteSource}
 import readren.consensus.ConsensusWireTypesCdm
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.ValueOrReferenceTest.given
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.ValueOrReferenceTest.given
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets

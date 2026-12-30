@@ -1,11 +1,11 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.InvariantIterableFactory.given
-import readren.nexus.cluster.serialization.ValueOrReferenceTest.given
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.InvariantIterableFactory.given
+import readren.serialization.ValueOrReferenceTest.given
 
 import scala.collection.immutable.ListSet
 

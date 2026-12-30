@@ -18,6 +18,7 @@ timestamp: "2026-12-06T18:52:00Z"
 - [Sequencer Core](sequencer-core.md)
 - [Cluster Binary Serialization & Macro Derivation](cluster-serialization.md)
 - [Cluster Binary Serialization Developer Guide](cluster-serialization-guide.md)
+- [Durable Co-located Storage Engine (consensus/nio2-persistence)](durable-storage-engine.md)
 - [Consensus Simulation & Test Framework](consensus-test-framework.md)
 
 ## Guidelines

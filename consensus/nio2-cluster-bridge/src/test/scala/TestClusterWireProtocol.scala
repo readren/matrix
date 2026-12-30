@@ -1,12 +1,12 @@
 package readren.consensus
-package nio2
+package bridge.nio2
 
 import readren.consensus.protocol.*
-import readren.nexus.cluster.serialization.*
-import readren.nexus.cluster.serialization.CommonSerializers.given
-import readren.nexus.cluster.serialization.InvariantIterableFactory.given
-import readren.nexus.cluster.serialization.NestedSumMatchMode.FLAT
-import readren.nexus.cluster.serialization.ValueOrReferenceTest.given
+import readren.serialization.*
+import readren.serialization.CommonSerializers.given
+import readren.serialization.InvariantIterableFactory.given
+import readren.serialization.NestedSumMatchMode.FLAT
+import readren.serialization.ValueOrReferenceTest.given
 
 /** Test-only full bidirectional 6-codec wire protocol providing all bridge and client codecs for [[SingleNodeClientProbe]] and round-trip serialization test suites. */
 class TestClusterWireProtocol[S <: ConsensusWireTypesCdm](override val cwt: S)(using
@@ -51,8 +51,11 @@ class TestClusterWireProtocol[S <: ConsensusWireTypesCdm](override val cwt: S)(u
 	/** Phase-specific deserializer accepting only inbound handshake request frames ([[PeerHandshake]] and [[ClientHandshake]]). */
 	val handshakeRequestDeserializer: Deserializer[HandshakeRequest] = Deserializer.derive[HandshakeRequest](FLAT)
 
-	/** Phase-specific deserializer accepting only handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
+	/** Phase-specific deserializer accepting only client handshake response frames ([[HandshakeAck]] and [[HandshakeReject]]). */
 	val handshakeResponseDeserializer: Deserializer[HandshakeResponse] = Deserializer.derive[HandshakeResponse](FLAT)
+
+	/** Phase-specific deserializer accepting peer handshake response frames ([[HandshakeAck]], [[HandshakeReject]], and [[HandshakeSuperseded]]). */
+	val peerHandshakeResponseDeserializer: Deserializer[PeerHandshakeResponse] = Deserializer.derive[PeerHandshakeResponse](FLAT)
 
 	/** Phase-specific deserializer accepting only established peer-session frames ([[ConsensusRpcRequest]] and [[ConsensusRpcResponse]]). */
 	val peerSessionMessageDeserializer: Deserializer[PeerSessionMessage] = Deserializer.derive[PeerSessionMessage](FLAT)
@@ -66,6 +69,6 @@ class TestClusterWireProtocol[S <: ConsensusWireTypesCdm](override val cwt: S)(u
 	/** Phase-specific deserializer accepting all client RPC response frames ([[SubmitClientCommandReply]] and [[SubmitElectorateChangeReply]]). */
 	val clientRpcResponseDeserializer: Deserializer[ClientRpcResponse] = Deserializer.derive[ClientRpcResponse](FLAT)
 
-	/** Full bidirectional deserializer over all 18 [[ClusterWireMessage]] variants. */
+	/** Full bidirectional deserializer over all 19 [[ClusterWireMessage]] variants. */
 	given clusterWireMessageDeserializer: Deserializer[ClusterWireMessage] = Deserializer.derive[ClusterWireMessage](FLAT)
 }

@@ -15,7 +15,7 @@ The cluster serialization module provides compile-time derivation for binary ser
 Derivation requires importing the type classes and writer/reader primitives:
 
 ```scala
-import cluster.serialization.{Serializer, Deserializer, Writer, Reader}
+import readren.serialization.{Serializer, Deserializer, Writer, Reader}
 
 case class Ping(sequence: Long) derives Serializer, Deserializer
 ```
@@ -247,7 +247,7 @@ message match {
 When derived with `NestedSumMatchMode.TREE`, the macro emits a discriminator at each level of the inheritance tree:
 
 ```scala
-import cluster.serialization.NestedSumMatchMode
+import readren.serialization.NestedSumMatchMode
 
 given Serializer[Command] = Serializer.derive[Command](NestedSumMatchMode.TREE)
 given Deserializer[Command] = Deserializer.derive[Command](NestedSumMatchMode.TREE)
@@ -285,7 +285,7 @@ In the absence of a `DiscriminationCriteria` in scope, discriminators are assign
 To maintain backwards wire compatibility or assign explicit numerical codes to variants, define a `DiscriminationCriteria` using a Scala 3 match type:
 
 ```scala
-import cluster.serialization.DiscriminationCriteria
+import readren.serialization.DiscriminationCriteria
 
 sealed trait Status
 case object Pending extends Status
@@ -367,7 +367,7 @@ When an intermediate sum trait has an explicit `given Serializer` and `Deseriali
 3. **Independent inner mode**: The inner `Serializer[CarPart]` executes according to its own configured `NestedSumMatchMode` (e.g., `TREE`) and queries its own `DiscriminationCriteria[CarPart]`.
 
 ```scala
-import cluster.serialization.NestedSumMatchMode.{FLAT, TREE}
+import readren.serialization.NestedSumMatchMode.{FLAT, TREE}
 
 // 1. Inner sum type configured with TREE mode and its own criteria:
 given DiscriminationCriteria[CarPart] {
